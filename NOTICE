@@ -41,6 +41,6 @@ SOFTWARE.
 Ziggurat
 https://github.com/zigpy/ziggurat
 
-vendor/ziggurat-spinel is a modified copy of Ziggurat's ziggurat-spinel crate,
-licensed under the Apache License, Version 2.0 (vendor/ziggurat-spinel/LICENSE.md).
+The crates under vendor/ziggurat-spinel and vendor/ziggurat-phy-spinel are
+modified copies of Ziggurat crates, licensed under the Apache License, Version 2.0.
 The changes are listed in vendor/ziggurat-spinel/ZHUB-CHANGES.md.

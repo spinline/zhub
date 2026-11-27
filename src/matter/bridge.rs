@@ -1114,23 +1114,23 @@ impl bridged::ClusterAsyncHandler for &Cl<'_> {
     }
 
     async fn vendor_name<P: TLVBuilderParent>(&self, _ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
-        builder.set(&truncate(&self.bridge.info(self.endpoint)?.vendor, 32))
+        builder.set(&truncate(&self.bridge.info(self.endpoint)?.vendor, 32)).map_err(Into::into)
     }
 
     async fn product_name<P: TLVBuilderParent>(&self, _ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
-        builder.set(&truncate(&self.bridge.info(self.endpoint)?.product, 32))
+        builder.set(&truncate(&self.bridge.info(self.endpoint)?.product, 32)).map_err(Into::into)
     }
 
     async fn node_label<P: TLVBuilderParent>(&self, _ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
-        builder.set(&truncate(&self.bridge.info(self.endpoint)?.name, 32))
+        builder.set(&truncate(&self.bridge.info(self.endpoint)?.name, 32)).map_err(Into::into)
     }
 
     async fn serial_number<P: TLVBuilderParent>(&self, _ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
-        builder.set(&truncate(&self.bridge.info(self.endpoint)?.serial, 32))
+        builder.set(&truncate(&self.bridge.info(self.endpoint)?.serial, 32)).map_err(Into::into)
     }
 
     async fn unique_id<P: TLVBuilderParent>(&self, _ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
-        builder.set(&truncate(&self.bridge.info(self.endpoint)?.serial.replace(':', ""), 32))
+        builder.set(&truncate(&self.bridge.info(self.endpoint)?.serial.replace(':', ""), 32)).map_err(Into::into)
     }
 
     async fn reachable(&self, _ctx: impl ReadContext) -> Result<bool, Error> {
@@ -1235,7 +1235,7 @@ impl power_source::ClusterAsyncHandler for &Cl<'_> {
     }
 
     async fn description<P: TLVBuilderParent>(&self, _ctx: impl ReadContext, builder: Utf8StrBuilder<P>) -> Result<P, Error> {
-        builder.set("Battery")
+        builder.set("Battery").map_err(Into::into)
     }
 
     async fn endpoint_list<P: TLVBuilderParent>(
@@ -1244,10 +1244,10 @@ impl power_source::ClusterAsyncHandler for &Cl<'_> {
         builder: ArrayAttributeRead<ToTLVArrayBuilder<P, EndptId>, ToTLVBuilder<P, EndptId>>,
     ) -> Result<P, Error> {
         match builder {
-            ArrayAttributeRead::ReadAll(builder) => builder.push(&self.endpoint)?.end(),
-            ArrayAttributeRead::ReadOne(0, builder) => builder.set(&self.endpoint),
+            ArrayAttributeRead::ReadAll(builder) => builder.push(&self.endpoint)?.end().map_err(Into::into),
+            ArrayAttributeRead::ReadOne(0, builder) => builder.set(&self.endpoint).map_err(Into::into),
             ArrayAttributeRead::ReadOne(_, _) => Err(ErrorCode::ConstraintError.into()),
-            ArrayAttributeRead::ReadNone(builder) => builder.end(),
+            ArrayAttributeRead::ReadNone(builder) => builder.end().map_err(Into::into),
         }
     }
 

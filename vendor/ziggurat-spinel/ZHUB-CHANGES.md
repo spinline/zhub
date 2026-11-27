@@ -1,12 +1,13 @@
-# Changes in zhub's copy
+# Changes in Zhub's Spinel integration
 
-Copied from https://github.com/zigpy/ziggurat at 08f89eafa0cb5606aa2d49e7f7c9b72da2695aaa
-(`crates/ziggurat-spinel`, Apache-2.0, see LICENSE.md) and used through `[patch]` in
-zhub's Cargo.toml.
+The copies of `ziggurat-spinel` and `ziggurat-phy-spinel` come from
+[Ziggurat 81ec8c0](https://github.com/zigpy/ziggurat/tree/81ec8c0519149bd52f7cd114a78ba5c726f23636/crates)
+and are used through `[patch]` in Zhub's Cargo.toml. Both crates are Apache-2.0.
 
-- `src/client.rs`: a transmit (`STREAM_RAW`) waits `TX_TIMEOUT` (250 ms) for the RCP's
-  TX-done status instead of the 2 s command timeout, unless it is a delayed (CSL)
-  transmit. Other commands keep 2 s. The client tracks the count and most recent time
-  of command timeouts for the network health view.
-- `Cargo.toml`: workspace fields made concrete; the one workspace dependency comes from
-  the same git revision; dev-dependencies (tests not copied) dropped.
+- `ziggurat-spinel/src/client.rs` records timeout counts and monotonic timing
+  for Zhub's network health view across transport reconnects. All command
+  responses use Ziggurat's upstream timeout of 2 s.
+- `ziggurat-phy-spinel/src/lib.rs` exposes the client for firmware information,
+  transmit power, diagnostics, and promiscuous mode.
+- The manifests resolve workspace fields and dependencies against the same
+  upstream revision and omit dev-dependencies.

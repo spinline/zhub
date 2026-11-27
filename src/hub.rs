@@ -14,19 +14,18 @@ use serde_json::{Value as Json, json};
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tracing::{debug, info, warn};
 
-use ziggurat_driver::runtime::TokioSpawner;
+use ziggurat_driver::runtime::{TokioRuntime, TokioSpawner};
 use ziggurat_driver::zigbee_stack::{
     ApsAck, DeviceLeaveReason, NetworkConfig, NwkDeviceType, RouteDirective, Tunables,
     TxPriority, ZigbeeNotification, ZigbeeStack,
 };
-use ziggurat_driver::ziggurat_ieee_802154::types::{Eui64, Nwk, PanId};
+use ziggurat_driver::ziggurat_ieee_802154::{Psdu, types::{Eui64, Nwk, PanId}};
 use ziggurat_driver::ziggurat_zigbee::constants::WELL_KNOWN_LINK_KEY;
 use ziggurat_phy::{ExclusiveRadio, RadioPhy, TxFrame};
-use ziggurat_phy_spinel::SpinelPhy;
-use ziggurat_spinel::client::SpinelClient;
 use ziggurat_protocol as proto;
 
 use crate::devices::{self, Card, CommandFrame, Feature, Kind, Source, TimeBase, Write};
+use crate::radio::RcpPhy;
 use crate::store::{
     self, Child, Device, LinkKey, NetworkData, Persisted, eui64_to_string, key_to_string,
     parse_eui64, parse_key,
@@ -162,9 +161,9 @@ enum PendingKey {
 }
 
 pub struct Hub {
-    stack: Arc<ZigbeeStack<SpinelPhy>>,
+    stack: Arc<ZigbeeStack<RcpPhy, TokioRuntime>>,
     /// For raw frames and channel changes (Hue reset); normal traffic goes through the stack
-    phy: Arc<SpinelPhy>,
+    phy: Arc<RcpPhy>,
     ieee: Eui64,
     state_path: PathBuf,
     data: Mutex<Persisted>,
@@ -186,7 +185,6 @@ pub struct Hub {
     /// The last action frame per device (cluster, ZCL sequence), to drop repeats
     last_action_seq: Mutex<HashMap<String, (u16, u8)>>,
     /// For radio properties the stack does not manage at runtime (TX power)
-    spinel: Arc<SpinelClient>,
     /// The RCP firmware's version string
     ncp_version: Option<String>,
     started: Instant,
@@ -305,7 +303,8 @@ fn network_config(network: &NetworkData) -> Result<NetworkConfig> {
         tc_link_key: WELL_KNOWN_LINK_KEY,
         tclk_seed: None,
         tx_power: network.tx_power,
-        source_routing: false,
+        concentrator: false,
+        depth: 0,
     })
 }
 
@@ -553,7 +552,8 @@ impl Hub {
         mut data: Persisted,
         radio: crate::radio::Radio,
     ) -> Result<Arc<Self>> {
-        let crate::radio::Radio { phy, spinel, ieee: radio_ieee } = radio;
+        let crate::radio::Radio { phy, ieee: radio_ieee } = radio;
+        let spinel = phy.client();
         info!("Radio ready: {}", eui64_to_string(&radio_ieee));
         let ncp_version = match spinel.prop_value_get(ziggurat_spinel::SpinelPropertyId::NcpVersion).await {
             Ok(bytes) => {
@@ -616,7 +616,7 @@ impl Hub {
             // Disable the radio's filter so frames without a destination or for another
             // PAN show too. Ziggurat restores the setting if the radio resets.
             spinel
-                .prop_value_set(ziggurat_spinel::SpinelPropertyId::MacPromiscuousMode, vec![2])
+                .prop_value_set(ziggurat_spinel::SpinelPropertyId::MacPromiscuousMode, &[2])
                 .await
                 .map_err(|e| anyhow!("cannot enable promiscuous mode: {e:?}"))?;
             warn!("DIAGNOSTICS: radio in promiscuous mode, logging MAC command frames");
@@ -662,7 +662,6 @@ impl Hub {
             writing: Mutex::new(HashSet::new()),
             eager_writes: Mutex::new(HashSet::new()),
             last_action_seq: Mutex::new(HashMap::new()),
-            spinel,
             ncp_version,
             started: Instant::now(),
             serial_port: opts.device,
@@ -823,15 +822,25 @@ impl Hub {
         self.read_attributes(device.nwk, ep, cluster_id, None, attrs).await.map(drop)
     }
 
-    /// Reads the attribute behind a feature (Zigbee2MQTT's `/get`)
+    /// Reads a feature for MQTT `/get`. Tuya reports datapoints asynchronously.
     pub async fn read_feature(&self, ieee: &str, key: &str) -> Result<()> {
         let device = self.device(ieee).context("device not found")?;
         let feature = devices::features(&device).into_iter().find(|f| f.key == key).with_context(|| format!("unknown feature: {key}"))?;
-        let Source::Attr { cluster, attr, manufacturer, .. } = feature.source else {
-            bail!("{} cannot be read", feature.label);
-        };
-        let ep = device.endpoint_with(cluster).context("the device does not have this cluster")?;
-        self.read_attributes(device.nwk, ep, cluster, manufacturer, &[attr]).await.map(drop)
+        match feature.source {
+            Source::Attr { cluster, attr, manufacturer, .. } => {
+                let ep = device.endpoint_with(cluster).context("the device does not have this cluster")?;
+                self.read_attributes(device.nwk, ep, cluster, manufacturer, &[attr]).await.map(drop)
+            }
+            Source::Tuya { .. } if feature.access != devices::Access::Write => {
+                // MQTT republishes known state. Only query the MCU if the datapoint is missing.
+                if device.state.get(key).is_some_and(|value| !value.is_null()) {
+                    return Ok(());
+                }
+                let ep = device.endpoint_with(tuya::CLUSTER).context("the device has no Tuya cluster")?;
+                self.queue_tuya_command(device.nwk, ep, tuya::cmd::DATA_QUERY, &[])
+            }
+            _ => bail!("{} cannot be read", feature.label),
+        }
     }
 
     /// Zigbee2MQTT's device options the hub takes; null removes one
@@ -1032,12 +1041,12 @@ impl Hub {
         if !TX_POWER_RANGE.contains(&dbm) {
             bail!("transmit power must be {}..{} dBm", TX_POWER_RANGE.start(), TX_POWER_RANGE.end());
         }
-        self.spinel
-            .prop_value_set(ziggurat_spinel::SpinelPropertyId::PhyTxPower, vec![dbm as u8])
+        self.phy.client()
+            .prop_value_set(ziggurat_spinel::SpinelPropertyId::PhyTxPower, &[dbm as u8])
             .await
             .map_err(|e| anyhow!("the radio refused the transmit power: {e:?}"))?;
         // The radio may round to a level it supports
-        let actual = match self.spinel.prop_value_get(ziggurat_spinel::SpinelPropertyId::PhyTxPower).await {
+        let actual = match self.phy.client().prop_value_get(ziggurat_spinel::SpinelPropertyId::PhyTxPower).await {
             Ok(bytes) => bytes.first().map_or(dbm, |&b| b as i8),
             Err(_) => dbm,
         };
@@ -1059,7 +1068,10 @@ impl Hub {
     }
 
     pub fn network_health(&self) -> Json {
-        let (radio_timeouts, last_radio_timeout) = self.spinel.command_timeouts();
+        let (radio_timeouts, elapsed) = self.phy.client().command_timeouts();
+        let last_radio_timeout = elapsed.and_then(|elapsed| {
+            SystemTime::now().checked_sub(elapsed)?.duration_since(UNIX_EPOCH).ok().map(|time| time.as_secs())
+        });
         let data = self.data.lock().unwrap();
         let offline_devices = data.devices.values().filter(|device| offline(&data.settings, device)).count();
         json!({
@@ -1646,15 +1658,19 @@ impl Hub {
     }
 
     fn send_tuya(&self, nwk: u16, ep: u8, command: u8, body: &[u8]) {
+        if let Err(e) = self.queue_tuya_command(nwk, ep, command, body) {
+            warn!("cannot send Tuya command 0x{command:02x}: {e:#}");
+        }
+    }
+
+    fn queue_tuya_command(&self, nwk: u16, ep: u8, command: u8, body: &[u8]) -> Result<()> {
         let frame = zcl::frame(
             zcl::FC_CLUSTER_SPECIFIC | zcl::FC_DISABLE_DEFAULT_RESPONSE,
             self.next_seq(),
             command,
             body,
         );
-        if let Err(e) = self.send(nwk, HA_PROFILE, tuya::CLUSTER, HUB_ENDPOINT, ep, frame, true) {
-            warn!("cannot send Tuya command 0x{command:02x}: {e:#}");
-        }
+        self.send(nwk, HA_PROFILE, tuya::CLUSTER, HUB_ENDPOINT, ep, frame, true)
     }
 
     fn apply_records(&self, ieee: &str, cluster_id: u16, manufacturer: Option<u16>, records: &[zcl::AttributeRecord]) {
@@ -2475,6 +2491,10 @@ impl Hub {
                 &extended_pan_id,
                 &numbers,
             );
+            let Ok(psdu) = Psdu::from_slice(&psdu) else {
+                result = Err(anyhow!("Hue reset frame is too long"));
+                break;
+            };
             // Broadcasts are not acknowledged; send twice per channel to be safe
             for _ in 0..2 {
                 let frame = TxFrame {
@@ -2484,6 +2504,7 @@ impl Hub {
                     max_frame_retries: 0,
                     max_csma_backoffs: 4,
                     security_processed: true,
+                    tx_at: None,
                 };
                 if let Err(e) = radio.transmit(frame).await {
                     warn!("Hue reset on channel {channel}: send failed: {e}");
@@ -3071,7 +3092,7 @@ impl Hub {
                     permit_joining: 2,
                     // The coordinator is at depth 0, its neighbors at 1
                     depth: 1,
-                    lqi: e.lqa().unwrap_or(0),
+                    lqi: e.lqas.median().unwrap_or(0),
                 })
                 .collect();
             let own_routes = if routes {
@@ -3341,7 +3362,7 @@ impl Hub {
 
 /// Restores the link keys, children and address mappings of the previous run into the
 /// stack. Without the child table, sleepy sensors drop off on restart.
-fn restore_tables(stack: &ZigbeeStack<SpinelPhy>, data: &Persisted) {
+fn restore_tables(stack: &ZigbeeStack<RcpPhy, TokioRuntime>, data: &Persisted) {
     let keys: Vec<proto::KeyEntry> = data
         .link_keys
         .iter()

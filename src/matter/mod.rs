@@ -33,8 +33,7 @@ use rs_matter::pairing::qr::{CommFlowType, NoOptionalData, Qr, QrPayload, no_opt
 use rs_matter::persist::DirKvBlobStore;
 use rs_matter::respond::DefaultResponder;
 use rs_matter::sc::pase::{CommWindowState, Spake2pVerifierPassword, Spake2pVerifierPasswordRef};
-use rs_matter::transport::MATTER_SOCKET_BIND_ADDR;
-use rs_matter::transport::exchange::MatterBuffers;
+use rs_matter::transport::{MATTER_SOCKET_BIND_ADDR, MatterBuffers};
 use rs_matter::utils::futures::Coalesce;
 use rs_matter::{BasicCommData, DevCommData, MATTER_PORT, Matter};
 use serde::Serialize;
