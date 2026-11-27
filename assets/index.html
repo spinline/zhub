@@ -63,7 +63,12 @@
     #menuBtn { display: block; }
     /* while joining is open the drawer is closed: show it up here */
     #permitBadge { display: block; padding: 5px 10px; font-size: 13px; }
-    .topbar { padding: 10px 12px; }
+    :root { --mobile-topbar-height: 50px; }
+    .content { padding-top: var(--mobile-topbar-height); }
+    .topbar {
+      position: fixed; top: 0; left: 0; right: 0;
+      height: var(--mobile-topbar-height); padding: 0 12px;
+    }
   }
   button {
     font: inherit; border: 1px solid var(--line); background: var(--card); color: var(--text);
@@ -128,8 +133,15 @@
   .slot span { color: var(--muted); }
 
   html.dialog-open { overflow: hidden; overscroll-behavior: none; }
-  html.dialog-open .layout {
-    position: fixed; top: var(--dialog-page-offset); left: 0; right: 0; overflow: hidden;
+  @media (min-width: 801px) {
+    /* Keep the desktop scrollbar space and the sticky navigation in the page. */
+    html { scrollbar-gutter: stable; }
+  }
+  @media (max-width: 800px) {
+    /* Keep the background still in mobile browsers that allow viewport scrolling. */
+    html.dialog-open .layout {
+      position: fixed; inset: 0; min-height: 0; overflow: hidden;
+    }
   }
   dialog {
     width: min(720px, calc(100% - 24px)); max-height: calc(100% - 24px); padding: 0;
@@ -445,6 +457,16 @@ const el = (tag, props = {}, ...children) => {
   return node;
 };
 
+// Keep the mobile header outside the fixed scroll container browsers use behind a dialog.
+const mobileLayout = matchMedia("(max-width: 800px)");
+const topbar = $(".topbar");
+function placeTopbar() {
+  const parent = mobileLayout.matches ? document.body : $(".content");
+  if (topbar.parentElement !== parent) parent.prepend(topbar);
+}
+mobileLayout.addEventListener("change", placeTopbar);
+placeTopbar();
+
 const dialogs = [];
 let dialogPageScroll = 0;
 
@@ -459,8 +481,10 @@ function openDialog(dialog) {
   const root = document.documentElement;
   if (!root.classList.contains("dialog-open")) {
     dialogPageScroll = window.scrollY;
-    root.style.setProperty("--dialog-page-offset", `${-dialogPageScroll}px`);
     root.classList.add("dialog-open");
+    const layout = $(".layout");
+    // On phones the fixed layout owns scrolling while the page is locked.
+    if (getComputedStyle(layout).position === "fixed") layout.scrollTop = dialogPageScroll;
   }
   dialog.showModal();
   const previous = dialogs.indexOf(dialog);
@@ -480,7 +504,6 @@ for (const dialog of document.querySelectorAll("dialog")) {
     const root = document.documentElement;
     if (!dialogs.some(item => item.open) && root.classList.contains("dialog-open")) {
       root.classList.remove("dialog-open");
-      root.style.removeProperty("--dialog-page-offset");
       window.scrollTo({ top: dialogPageScroll, behavior: "instant" });
     }
   });
@@ -1019,13 +1042,18 @@ const hex = (n, width = 4) => "0x" + n.toString(16).padStart(width, "0");
 const detail = { ieee: null, tab: "about", view: null, signature: null };
 
 function openDetail(ieee) {
+  if (!devices.has(ieee)) return;
   detail.ieee = ieee;
+  detail.tab = "about";
   detail.signature = null;
   renderDetail();
   openDialog($("#detail"));
+  $("#dlgTabs").scrollLeft = 0;
 }
 
-$("#detail").addEventListener("close", () => { detail.ieee = null; });
+$("#detail").addEventListener("close", () => {
+  if (!$("#detail").open) detail.ieee = null;
+});
 function closeOnBackdrop(dialog) {
   dialog.addEventListener("click", e => {
     if (e.target !== dialog) return;
@@ -1053,9 +1081,14 @@ function renderDetail() {
       return b;
     }));
   }
+  const supportsScenes = d.endpoints.some(ep => ep.in_clusters.includes(5));
+  if (detail.tab === "scenes" && !supportsScenes) {
+    detail.tab = "about";
+    $("#dlgTabs").scrollLeft = 0;
+  }
   for (const b of $("#dlgTabs").children) {
     b.classList.toggle("active", b.dataset.tab === detail.tab);
-    b.hidden = b.dataset.tab === "scenes" && !d.endpoints.some(ep => ep.in_clusters.includes(5));
+    b.hidden = b.dataset.tab === "scenes" && !supportsScenes;
   }
   // Rebuild a tab only when its structure changes; otherwise just update its values
   const reportFields = detail.tab === "reporting"
@@ -1569,9 +1602,35 @@ $("#hueReset").onclick = () => {
 
 const scenePanels = new Set();
 const sceneCache = new Map();
+// A group-wide setting must be accepted by every selected member endpoint.
+function sceneFields(target, ep) {
+  const members = ep != null
+    ? [{ ieee: target, ep }]
+    : groups.find(g => `group:${g.id}` === target)?.members ?? [];
+  const endpoints = members.map(m => {
+    const device = devices.get(m.ieee);
+    return { device, endpoint: device?.endpoints.find(e => e.id === m.ep) };
+  });
+  const supports = (cluster, hasFeature) => endpoints.length > 0 &&
+    endpoints.every(({ device, endpoint }) => endpoint?.in_clusters.includes(cluster) && hasFeature(device, endpoint));
+  return {
+    state: supports(0x0006, d => writable(feature(d, "on"))),
+    brightness: supports(0x0008, d => writable(feature(d, "level"))),
+    color_temp: supports(0x0300, d => writable(feature(d, "color_temp"))),
+    color: supports(0x0300, (d, endpoint) =>
+      ["color", "color_xy", "color_hs"].some(key => writable(feature(d, key))) ||
+      // The Color Control cluster also occurs on temperature-only lights.
+      (!d.definition && (
+        (endpoint.profile === 0x0104 && [0x0102, 0x010d].includes(endpoint.device_id)) ||
+        (endpoint.profile === 0xc05e && [0x0200, 0x0210].includes(endpoint.device_id))))),
+  };
+}
+
+const sceneCanTransition = fields => fields.brightness || fields.color_temp || fields.color;
+
 function scenePanel(target, ep = null) {
   const node = el("div");
-  const note = el("p", { className: "desc", textContent: "Scenes are stored on the lights. A group recalls each member’s own settings with one command. Saving does not change the current light output." });
+  const note = el("p", { className: "desc", textContent: "Scenes are stored on supported devices. A group recalls each member’s saved settings with one command. Saving keeps the current device output." });
   const list = el("div");
   const status = el("div", { className: "desc", role: "status", style: "margin:8px 0" });
   const groupSelect = el("select");
@@ -1621,7 +1680,7 @@ function scenePanel(target, ep = null) {
     }
     list.replaceChildren(...(rows.length ? rows.map(s => {
       const name = el("div", { className: "scene-name" }, el("div", { textContent: `${s.id} · ${s.name}` }),
-        el("div", { className: "desc", textContent: `${s.installed}/${s.members} devices${s.complete ? "" : " · incomplete"} · ${s.entries.map(e => e.transition).filter((v,i,a) => a.indexOf(v) === i).join(" / ")} s transition` }));
+        el("div", { className: "desc", textContent: `${s.installed}/${s.members} devices${s.complete ? "" : " · incomplete"}${canTransition ? ` · ${[...new Set(s.entries.map(e => e.transition))].join(" / ")} s transition` : ""}` }));
       const recall = button("Recall", () => send("scene_recall", { ID: s.id }).then(() => toast("Scene sent")));
       recall.dataset.incomplete = String(!s.complete);
       const rename = button("Rename", async () => { const name = prompt("Scene name", s.name); if (name?.trim()) await send("scene_rename", { ID: s.id, name }); });
@@ -1678,25 +1737,39 @@ function scenePanel(target, ep = null) {
   const brightness = el("input", { type: "number", min: 0, max: 254, step: 1, placeholder: "Unchanged" });
   const ct = el("input", { type: "number", min: 0, max: 65534, step: 1, placeholder: "Unchanged" });
   const color = el("input", { type: "text", placeholder: "#RRGGBB", pattern: "#[0-9a-fA-F]{6}" });
-  const transition = el("input", { type: "number", min: 0, max: 65534, step: 0.1, value: "0" });
+  const supported = sceneFields(target, ep);
+  const canTransition = sceneCanTransition(supported);
+  const transition = canTransition ? el("input", { type: "number", min: 0, max: 65534, step: 0.1, value: "0" }) : null;
+  const fields = [
+    { key: "state", title: "State", input: state, value: () => state.value },
+    { key: "brightness", title: "Brightness (0–254)", input: brightness, value: () => Number(brightness.value) },
+    { key: "color_temp", title: "Color temperature", input: ct, value: () => Number(ct.value) },
+    { key: "color", title: "Color (optional)", input: color, value: () => color.value },
+  ];
+  const available = fields.filter(field => supported[field.key]);
   const add = button("Save specified values", async () => {
     const v = entry();
-    if (![brightness, ct, color, transition].every(i => i.reportValidity())) throw new Error("Check the scene values");
-    if (ct.value && color.value) throw new Error("Choose color temperature or color, not both");
-    v.transition = Number(transition.value || 0);
-    if (state.value) v.state = state.value;
-    if (brightness.value !== "") v.brightness = Number(brightness.value);
-    if (ct.value !== "") v.color_temp = Number(ct.value);
-    if (color.value) v.color = color.value;
+    if (!available.every(field => field.input.reportValidity()) || (transition && !transition.reportValidity())) throw new Error("Check the scene values");
+    const current = sceneFields(target, ep);
+    if (transition && sceneCanTransition(current)) v.transition = Number(transition.value || 0);
+    for (const field of available) {
+      if (field.input.value === "") continue;
+      if (!current[field.key]) throw new Error(`${field.title} is no longer supported by the target`);
+      v[field.key] = field.value();
+    }
+    if (v.color_temp != null && v.color) throw new Error("Choose either color temperature or color");
     if (overwrite(v)) await send("scene_add", v);
   });
-  const specific = el("details", {}, el("summary", { textContent: "Specify values and transition" }),
-    el("p", { className: "desc", textContent: "Only specified attributes are changed when recalled. Temperature is in mireds (250 = 4000 K). Fractional transitions use tenths of a second, up to 6553.4 s." }),
-    el("div", { className: "scene-form" }, label("State", state), label("Brightness (0–254)", brightness), label("Color temperature", ct), label("Color (optional)", color), label("Transition (seconds)", transition)), add);
+  const specific = available.length ? el("details", {}, el("summary", { textContent: canTransition ? "Specify values and transition" : "Specify values" }),
+    el("p", { className: "desc", textContent: "Only specified attributes are changed when recalled." +
+      (supported.color_temp ? " Color temperature is in mireds (250 = 4000 K)." : "") +
+      (canTransition ? " Fractional transitions use tenths of a second, up to 6553.4 s." : "") }),
+    el("div", { className: "scene-form" }, ...available.map(field => label(field.title, field.input)),
+      transition ? label("Transition (seconds)", transition) : null), add) : null;
   node.append(note);
   if (ep != null) { groupSelect.onchange = () => run(refresh()); node.append(label("Scene scope", groupSelect)); }
   node.append(el("div", { className: "actions" }, read, removeAll), status, list,
-    el("div", { className: "scene-form" }, label("Scene ID (0–255)", id), label("Scene name", name)), store, specific,
+    el("div", { className: "scene-form" }, label("Scene ID (0–255)", id), label("Scene name", name)), store, ...(specific ? [specific] : []),
     el("p", { className: "desc", textContent: "Device scene 0 is reserved. Scene names and per-device installation status are kept by zhub. A failed group operation may have succeeded on some members; read the devices or retry." }));
   const panel = { node, refresh }; scenePanels.add(panel); run(refresh()); return panel;
 }
@@ -2439,9 +2512,24 @@ $("#restart").onclick = () => {
   if (confirm("Restart the hub?")) run(api("/api/hub/restart").then(() => toast("Restarting; the page reconnects in about 10 s.")));
 };
 
-// Live log: new lines every 2 s while the settings page is open
+// Live log: new lines every 2 s while the Logs page is open
 let logAfter = 0, logTimer = null;
 const LOG_KEEP = 500;
+const LOG_IEEE = /(^|[^\da-f:])(?:Eui64\(([\da-f]{2}(?::[\da-f]{2}){7})\)|([\da-f]{2}(?::[\da-f]{2}){7})(?![\da-f:]))/gi;
+
+function formatLogLine(text) {
+  return text.replace(LOG_IEEE, (match, prefix, wrapped, plain) => {
+    const address = wrapped ?? plain;
+    const name = devices.get(address.toLowerCase())?.name;
+    return name ? `${prefix}${name} [${address}]` : match;
+  });
+}
+
+function refreshLogDeviceNames() {
+  for (const row of $("#log").children) {
+    row.textContent = formatLogLine(row.dataset.originalText);
+  }
+}
 
 async function fetchLogs() {
   const { lines } = await api(`/api/logs?after=${logAfter}`, null, "GET");
@@ -2450,7 +2538,9 @@ async function fetchLogs() {
   const box = $("#log");
   const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 30;
   for (const line of lines) {
-    box.append(el("div", { className: / (WARN|ERROR) /.test(line.text) ? "warn" : "", textContent: line.text }));
+    const row = el("div", { className: / (WARN|ERROR) /.test(line.text) ? "warn" : "", textContent: formatLogLine(line.text) });
+    row.dataset.originalText = line.text;
+    box.append(row);
     logAfter = line.id;
   }
   while (box.childElementCount > LOG_KEEP) box.firstChild.remove();
@@ -2483,6 +2573,7 @@ async function load() {
   }
   devices.clear();
   for (const d of state.devices) devices.set(d.ieee, d);
+  refreshLogDeviceNames();
   for (const ieee of [...cards.keys()]) if (!devices.has(ieee)) cards.delete(ieee);
   permitUntil = Date.now() + state.permit_join * 1000;
   if (state.settings) hubSettings = state.settings;
@@ -2534,9 +2625,11 @@ function connect() {
         toast(d.definition ? `${d.name} is ready: ${d.definition.vendor} ${d.model || ""} (${d.definition.description})` : `${d.name} joined, but ${d.model || "its model"} is not supported`);
       }
       devices.set(d.ieee, d);
+      if (before?.name !== d.name) refreshLogDeviceNames();
       render();
     } else if (event.type === "removed") {
       devices.delete(event.ieee);
+      refreshLogDeviceNames();
       cards.delete(event.ieee);
       render();
     } else if (event.type === "permit_join") {
