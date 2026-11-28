@@ -1,0 +1,7 @@
+{
+  "name": "zhub-tuya-catalog",
+  "private": true,
+  "type": "module",
+  "devDependencies": { "typescript": "5.9.3" },
+  "scripts": { "test": "node --test" }
+}

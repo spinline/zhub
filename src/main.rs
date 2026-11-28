@@ -20,7 +20,7 @@ mod zcl;
 mod zdo;
 
 use std::io::IsTerminal;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -88,6 +88,12 @@ fn main() -> Result<()> {
 
 async fn run(args: Args, logging: std::sync::Arc<logging::Logging>) -> Result<()> {
     backup::apply_pending(&args.state).context("cannot complete backup restore")?;
+    let data_dir = args.state.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    match devices::catalog::load_local(data_dir) {
+        Ok(Some(count)) => info!("Loaded {count} local device profiles"),
+        Ok(None) => {}
+        Err(error) => tracing::warn!("Using bundled device profiles: {error:#}"),
+    }
     let mut saved = store::Persisted::load(&args.state)?;
     if args.reset_ui_password && saved.settings.ui_auth.take().is_some() {
         saved.save(&args.state)?;

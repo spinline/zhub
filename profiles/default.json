@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "profiles": [
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE200_g9a3awaj",
+      "name": "Thermostat",
+      "description": "Wall-mount thermostat",
+      "card": "thermostat",
+      "features": [
+        {
+          "key": "temperature", "label": "Local temperature", "dp": 24, "place": "card", "writable": true,
+          "kind": {"type": "number", "unit": "°C", "divisor": 10},
+          "description": "Current temperature measured on the device"
+        },
+        {
+          "key": "setpoint", "label": "Heating setpoint", "dp": 16, "place": "card", "writable": true,
+          "kind": {"type": "number", "unit": "°C", "divisor": 10, "min": 5.0, "max": 95.0, "step": 0.5, "range_keys": ["min_temperature", "max_temperature"]},
+          "description": "Temperature setpoint"
+        },
+        {
+          "key": "system_mode", "label": "System mode", "dp": 1, "place": "card", "writable": true,
+          "kind": {"type": "enum", "wire": "bool", "options": [{"raw": 0, "value": "off"}, {"raw": 1, "value": "heat"}]},
+          "description": "Mode of this device"
+        },
+        {
+          "key": "preset", "label": "Preset", "dp": 2, "place": "card", "writable": true,
+          "kind": {"type": "enum", "wire": "enum", "options": [{"raw": 1, "value": "manual"}, {"raw": 0, "value": "program"}]},
+          "description": "manual: hold the setpoint. program: follow the weekly schedule"
+        },
+        {
+          "key": "heating", "label": "Running state", "dp": 36, "place": "card",
+          "kind": {"type": "binary", "wire": "enum", "on": 1, "off": 0},
+          "description": "The current running state: heating or idle"
+        },
+        {
+          "key": "battery", "label": "Battery", "dp": 9, "place": "card",
+          "kind": {"type": "number", "unit": "%"},
+          "description": "Remaining battery in %"
+        },
+        {
+          "key": "frost", "label": "Frost protection", "dp": 10, "place": "config", "writable": true,
+          "kind": {"type": "binary", "wire": "bool", "on": 1, "off": 0},
+          "description": "Antifreeze function"
+        },
+        {
+          "key": "child_lock", "label": "Child lock", "dp": 40, "place": "config", "writable": true,
+          "kind": {"type": "binary", "wire": "bool", "on": 1, "off": 0},
+          "description": "Enables/disables physical input on the device"
+        },
+        {
+          "key": "working_week", "label": "Working week", "dp": 31, "place": "config", "writable": true,
+          "kind": {"type": "enum", "wire": "enum", "options": [{"raw": 0, "value": "5_2"}, {"raw": 1, "value": "6_1"}, {"raw": 2, "value": "7"}]},
+          "description": "How the weekly schedule splits the week: 5 workdays + 2, 6 + 1, or the same 7 days"
+        },
+        {
+          "key": "temperature_calibration", "label": "Local temperature calibration", "dp": 109, "place": "config", "writable": true,
+          "kind": {"type": "number", "unit": "°C", "divisor": 10, "min": -9.9, "max": 9.9, "step": 0.1},
+          "description": "Offset to add/subtract to the local temperature"
+        },
+        {
+          "key": "min_temperature", "label": "Minimum setpoint", "dp": 18, "place": "config", "writable": true,
+          "kind": {"type": "number", "unit": "°C", "divisor": 10, "min": 5.0, "max": 20.0, "step": 1.0},
+          "description": "Lowest heating setpoint the thermostat accepts"
+        },
+        {
+          "key": "max_temperature", "label": "Maximum setpoint", "dp": 19, "place": "config", "writable": true,
+          "kind": {"type": "number", "unit": "°C", "divisor": 10, "min": 21.0, "max": 95.0, "step": 1.0},
+          "description": "Highest heating setpoint the thermostat accepts"
+        },
+        {
+          "key": "schedule", "label": "Weekly schedule", "dp": 67, "place": "config", "writable": true,
+          "kind": {"type": "schedule", "min": 5.0, "max": 95.0, "step": 0.5, "divisor": 10.0},
+          "description": "From each time on, the thermostat targets the given temperature (used in the program preset)"
+        },
+        {
+          "key": "fault", "label": "Fault", "dp": 45, "place": "diagnostic",
+          "kind": {"type": "bitmap"},
+          "description": "Fault bitmap reported by the device; 0 means no fault"
+        },
+        {
+          "key": "product_info", "label": "Product info", "dp": 105, "place": "diagnostic",
+          "kind": {"type": "text"},
+          "description": "Product identifier reported by the device"
+        }
+      ]
+    }
+  ]
+}

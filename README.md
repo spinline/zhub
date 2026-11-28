@@ -311,6 +311,32 @@ archive is kept as `.last-restore/before-restore.zip` beside the state file. A Z
 ZIP can be restored with Matter disabled. If the destination has Matter disabled, a
 restore leaves it disabled and keeps any Matter records included in the archive.
 
+## Tuya device support
+
+The [Tuya profile catalog](profiles/radars.json) contains 64 profiles for
+relays, environmental sensors and presence radars. Zhub matches each profile
+using the Zigbee model and manufacturer identifier. The catalog lists the
+exact identifiers and the features available for each.
+
+On the Zhub host, copy the catalog beside `state.json` as
+`device-profiles.json` and restart Zhub. If you maintain a custom catalog,
+merge profiles by model and manufacturer before copying. On Keenetic, the
+default data directory is `/opt/var/lib/zhub`.
+
+```sh
+cp profiles/radars.json /opt/var/lib/zhub/device-profiles.json
+/opt/etc/init.d/S99zhub restart
+```
+
+Local entries take precedence over built-in definitions with the same
+identifiers. Carry the catalog alongside your backup when moving to another
+hub.
+
+Catalog mappings are derived from
+[Zigbee2MQTT definitions](https://github.com/Koenkk/zigbee-herdsman-converters/blob/1cfe81de2659a0dffdef61a2f0f584c6757ea050/src/devices/tuya.ts).
+Data-point reads and writes are checked in simulation. Hardware testing
+coverage varies by model.
+
 ## Roadmap
 
 - **OTA firmware updates**: an OTA server (ZCL cluster 0x0019) that serves images from

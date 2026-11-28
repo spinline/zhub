@@ -1,15 +1,20 @@
 //! Tuya devices. Datapoint maps come from zigbee-herdsman-converters `tuya.ts`, and from
 //! tuya-local where it has more detail.
 
-use super::common::{self, numeric};
-use super::{Card, Conv, Definition, Feature, Fingerprint, Kind, Place, Source, TimeBase, Write};
+use super::common;
+use super::{Card, Conv, Definition, Feature, Fingerprint, Kind, Place, TimeBase, Write};
+#[cfg(test)]
+use super::{Source, common::numeric};
+#[cfg(test)]
 use crate::tuya::dp_type;
 use crate::zcl::{cluster, types};
 
+#[cfg(test)]
 const fn dp(dp: u8, dp_type: u8, conv: Conv) -> Source {
     Source::Tuya { dp, dp_type, conv }
 }
 
+#[cfg(test)]
 const fn tenths() -> Conv {
     Conv::Number {
         divisor: 10.0,
@@ -17,6 +22,7 @@ const fn tenths() -> Conv {
     }
 }
 
+#[cfg(test)]
 const fn whole() -> Conv {
     Conv::Number {
         divisor: 1.0,
@@ -29,12 +35,17 @@ const BOOL: Conv = Conv::Bool { on: 1, off: 0 };
 // ---- RTI-Tek T5Z / Tuya ZWT07 wall thermostat (`_TZE200_g9a3awaj`) ----
 // tuya-local: rtitek_t5z_thermostat.yaml
 
+#[cfg(test)]
 const MODES: &[(i64, &str)] = &[(0, "off"), (1, "heat")];
+#[cfg(test)]
 const PRESETS: &[(i64, &str)] = &[(1, "manual"), (0, "program")];
+#[cfg(test)]
 const WORKING_WEEK: &[(i64, &str)] = &[(0, "5_2"), (1, "6_1"), (2, "7")];
 
-pub static ZWT07: Definition = Definition {
-    fingerprint: &[Fingerprint::Manufacturer("_TZE200_g9a3awaj")],
+/// The previous compiled definition, kept as a regression fixture for profile migration.
+#[cfg(test)]
+static ZWT07: Definition = Definition {
+    fingerprint: &[Fingerprint::ModelManufacturer("TS0601", "_TZE200_g9a3awaj")],
     vendor: "Tuya",
     description: "Wall-mount thermostat",
     name: Some("Thermostat"),
@@ -255,8 +266,36 @@ mod tests {
 
     fn thermostat() -> Device {
         let mut device = Device::new("a4:c1:38:dd:3d:d3:35:0b".into(), 0x254a);
+        device.model = Some("TS0601".into());
         device.manufacturer = Some("_TZE200_g9a3awaj".into());
         device
+    }
+
+    #[test]
+    fn bundled_thermostat_preserves_feature_metadata_and_datapoint_encoding() {
+        let device = thermostat();
+        let profile = crate::devices::definition(&device).unwrap();
+        assert_eq!(profile.name, ZWT07.name);
+        assert_eq!(profile.card, ZWT07.card);
+        assert_eq!(profile.tuya_time_since_2000, ZWT07.tuya_time_since_2000);
+        assert_eq!(json!(profile.features), json!(ZWT07.features));
+        for (new, old) in profile.features.iter().zip(ZWT07.features) {
+            match (new.source, old.source) {
+                (Source::Tuya { dp, dp_type, .. }, Source::Tuya { dp: old_dp, dp_type: old_type, .. }) => {
+                    assert_eq!((dp, dp_type), (old_dp, old_type), "{}", new.key);
+                    for raw in [-55, 0, 1, 2, 225] {
+                        assert_eq!(new.decode_int(raw), old.decode_int(raw), "{}", new.key);
+                    }
+                    for value in [json!(22.5), json!(true), json!("heat"), json!("program"), json!("6_1")] {
+                        assert_eq!(new.encode(&value).ok(), old.encode(&value).ok(), "{}", new.key);
+                    }
+                }
+                (Source::TuyaSchedule { dp, divisor }, Source::TuyaSchedule { dp: old_dp, divisor: old_divisor }) => {
+                    assert_eq!((dp, divisor), (old_dp, old_divisor));
+                }
+                _ => panic!("changed source for {}", new.key),
+            }
+        }
     }
 
     fn plug() -> Device {

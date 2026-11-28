@@ -1,0 +1,5658 @@
+{
+  "version": 1,
+  "profiles": [
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE200_ysm4dsb1",
+      "name": "RSH-HS06",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          },
+          "description": "Measured temperature"
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%"
+          },
+          "description": "Measured relative humidity"
+        },
+        {
+          "key": "battery",
+          "label": "Battery",
+          "dp": 4,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%"
+          },
+          "description": "Remaining battery"
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          },
+          "description": "Unit shown on the device"
+        },
+        {
+          "key": "temperature_calibration",
+          "label": "Temperature calibration",
+          "dp": 23,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10,
+            "min": -2,
+            "max": 2,
+            "step": 0.1
+          },
+          "description": "Offset applied to the temperature reading"
+        },
+        {
+          "key": "humidity_calibration",
+          "label": "Humidity calibration",
+          "dp": 24,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "min": -30,
+            "max": 30,
+            "step": 1
+          },
+          "description": "Offset applied to the relative humidity reading"
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE284_gnpflcoq",
+      "name": "TS0601_TZE284_gnpflcoq",
+      "description": "4-in-1 mmWave presence sensor",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "presence",
+          "label": "Presence",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "binary",
+            "wire": "enum",
+            "on": 0,
+            "off": 1
+          },
+          "description": "Whether presence is detected"
+        },
+        {
+          "key": "battery",
+          "label": "Battery",
+          "dp": 4,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%"
+          },
+          "description": "Remaining battery"
+        },
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 7,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          },
+          "description": "Measured temperature"
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 8,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%"
+          },
+          "description": "Measured relative humidity"
+        },
+        {
+          "key": "sensitivity",
+          "label": "Radar sensitivity",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "middle"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          },
+          "description": "Radar sensitivity"
+        },
+        {
+          "key": "illuminance",
+          "label": "Illuminance",
+          "dp": 11,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "lx"
+          },
+          "description": "Measured illuminance"
+        },
+        {
+          "key": "fading_time",
+          "label": "Vacant delay",
+          "dp": 12,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "number",
+            "unit": "s",
+            "min": 10,
+            "max": 180,
+            "step": 1
+          },
+          "description": "Delay before reporting vacant"
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE200_yjjdcqsq",
+      "name": "ZTH01",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE200_utkemkbs",
+      "name": "SZTH02",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE200_9yapgbuv",
+      "name": "ZTH02",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE200_nvups4nh",
+      "name": "1005005194831629",
+      "description": "Contact, temperature and humidity sensor",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "contact",
+          "label": "Contact",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 0,
+            "off": 1
+          }
+        },
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 7,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 8,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery",
+          "label": "Battery",
+          "dp": 2,
+          "place": "diagnostic",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE200_myd45weu",
+      "name": "TS0601_soil",
+      "description": "Soil sensor",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 5,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "soil_moisture",
+          "label": "Soil moisture",
+          "dp": 3,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        },
+        {
+          "key": "battery",
+          "label": "Battery",
+          "dp": 15,
+          "place": "diagnostic",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 14,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE204_hiith90n",
+      "name": "R3 Smart Switch",
+      "description": "Circuit Breaker/Switch",
+      "card": "outlet",
+      "features": [
+        {
+          "key": "on",
+          "label": "State",
+          "dp": 16,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE204_upagmta9",
+      "name": "ZTH05",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE204_d7lpruvi",
+      "name": "ZTH08",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE204_cirvgep4",
+      "name": "ZTH08-E",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE204_kwi6bbk4",
+      "name": "ZTH13",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE284_myd45weu",
+      "name": "TS0601_soil",
+      "description": "Soil sensor",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 5,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "soil_moisture",
+          "label": "Soil moisture",
+          "dp": 3,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        },
+        {
+          "key": "battery",
+          "label": "Battery",
+          "dp": 15,
+          "place": "diagnostic",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 14,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE284_oitavov2",
+      "name": "TS0601_soil",
+      "description": "Soil sensor",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 5,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "soil_moisture",
+          "label": "Soil moisture",
+          "dp": 3,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        },
+        {
+          "key": "battery",
+          "label": "Battery",
+          "dp": 15,
+          "place": "diagnostic",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 14,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0201",
+      "manufacturer": "_TZE200_iq4ygaai",
+      "name": "THS317-ET-TY",
+      "description": "Temperature sensor with probe",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "battery",
+          "label": "Battery",
+          "dp": 4,
+          "place": "diagnostic",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0201",
+      "manufacturer": "_TZE200_01fvxamo",
+      "name": "THS317-ET-EY",
+      "description": "Temperature sensor with probe",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "battery",
+          "label": "Battery",
+          "dp": 4,
+          "place": "diagnostic",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE200_nh9m9emk",
+      "name": "MG-ZG02W",
+      "description": "2 gang switch",
+      "card": "outlet",
+      "tuya_endpoint": 1,
+      "features": [
+        {
+          "key": "state_l1",
+          "label": "Relay 1",
+          "dp": 1,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l2",
+          "label": "Relay 2",
+          "dp": 2,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE204_2imwyigp",
+      "name": "MG-ZG03W",
+      "description": "3 gang switch",
+      "card": "outlet",
+      "tuya_endpoint": 1,
+      "features": [
+        {
+          "key": "state_l1",
+          "label": "Relay 1",
+          "dp": 1,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l2",
+          "label": "Relay 2",
+          "dp": 2,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l3",
+          "label": "Relay 3",
+          "dp": 3,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE200_2imwyigp",
+      "name": "MG-ZG03W",
+      "description": "3 gang switch",
+      "card": "outlet",
+      "tuya_endpoint": 1,
+      "features": [
+        {
+          "key": "state_l1",
+          "label": "Relay 1",
+          "dp": 1,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l2",
+          "label": "Relay 2",
+          "dp": 2,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l3",
+          "label": "Relay 3",
+          "dp": 3,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE200_go3tvswy",
+      "name": "MG-ZG03W",
+      "description": "3 gang switch",
+      "card": "outlet",
+      "tuya_endpoint": 1,
+      "features": [
+        {
+          "key": "state_l1",
+          "label": "Relay 1",
+          "dp": 1,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l2",
+          "label": "Relay 2",
+          "dp": 2,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l3",
+          "label": "Relay 3",
+          "dp": 3,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE200_aqnazj70",
+      "name": "TS0601_switch_4_gang_1",
+      "description": "4 gang switch",
+      "card": "outlet",
+      "tuya_endpoint": 1,
+      "features": [
+        {
+          "key": "state_l1",
+          "label": "Relay 1",
+          "dp": 1,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l2",
+          "label": "Relay 2",
+          "dp": 2,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l3",
+          "label": "Relay 3",
+          "dp": 3,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l4",
+          "label": "Relay 4",
+          "dp": 4,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE200_di3tfv5b",
+      "name": "TS0601_switch_4_gang_1",
+      "description": "4 gang switch",
+      "card": "outlet",
+      "tuya_endpoint": 1,
+      "features": [
+        {
+          "key": "state_l1",
+          "label": "Relay 1",
+          "dp": 1,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l2",
+          "label": "Relay 2",
+          "dp": 2,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l3",
+          "label": "Relay 3",
+          "dp": 3,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l4",
+          "label": "Relay 4",
+          "dp": 4,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE200_mexisfik",
+      "name": "TS0601_switch_4_gang_1",
+      "description": "4 gang switch",
+      "card": "outlet",
+      "tuya_endpoint": 1,
+      "features": [
+        {
+          "key": "state_l1",
+          "label": "Relay 1",
+          "dp": 1,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l2",
+          "label": "Relay 2",
+          "dp": 2,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l3",
+          "label": "Relay 3",
+          "dp": 3,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l4",
+          "label": "Relay 4",
+          "dp": 4,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE204_mexisfik",
+      "name": "MG-ZG04W",
+      "description": "4 gang switch",
+      "card": "outlet",
+      "tuya_endpoint": 1,
+      "features": [
+        {
+          "key": "state_l1",
+          "label": "Relay 1",
+          "dp": 1,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l2",
+          "label": "Relay 2",
+          "dp": 2,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l3",
+          "label": "Relay 3",
+          "dp": 3,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l4",
+          "label": "Relay 4",
+          "dp": 4,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE204_6wi2mope",
+      "name": "TS0601_switch_4_gang_1",
+      "description": "4 gang switch",
+      "card": "outlet",
+      "tuya_endpoint": 1,
+      "features": [
+        {
+          "key": "state_l1",
+          "label": "Relay 1",
+          "dp": 1,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l2",
+          "label": "Relay 2",
+          "dp": 2,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l3",
+          "label": "Relay 3",
+          "dp": 3,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l4",
+          "label": "Relay 4",
+          "dp": 4,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE200_6wi2mope",
+      "name": "TS0601_switch_4_gang_1",
+      "description": "4 gang switch",
+      "card": "outlet",
+      "tuya_endpoint": 1,
+      "features": [
+        {
+          "key": "state_l1",
+          "label": "Relay 1",
+          "dp": 1,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l2",
+          "label": "Relay 2",
+          "dp": 2,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l3",
+          "label": "Relay 3",
+          "dp": 3,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l4",
+          "label": "Relay 4",
+          "dp": 4,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE204_iik0pquw",
+      "name": "TY-04Z",
+      "description": "4 gang switch",
+      "card": "outlet",
+      "tuya_endpoint": 1,
+      "features": [
+        {
+          "key": "state_l1",
+          "label": "Relay 1",
+          "dp": 1,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l2",
+          "label": "Relay 2",
+          "dp": 2,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l3",
+          "label": "Relay 3",
+          "dp": 3,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l4",
+          "label": "Relay 4",
+          "dp": 4,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE204_aagrxlbd",
+      "name": "TS0601_switch_4_gang_1",
+      "description": "4 gang switch",
+      "card": "outlet",
+      "tuya_endpoint": 1,
+      "features": [
+        {
+          "key": "state_l1",
+          "label": "Relay 1",
+          "dp": 1,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l2",
+          "label": "Relay 2",
+          "dp": 2,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l3",
+          "label": "Relay 3",
+          "dp": 3,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l4",
+          "label": "Relay 4",
+          "dp": 4,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE204_f5efvtbv",
+      "name": "WSMD-4",
+      "description": "4 gang switch",
+      "card": "outlet",
+      "tuya_endpoint": 1,
+      "features": [
+        {
+          "key": "state_l1",
+          "label": "Relay 1",
+          "dp": 1,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l2",
+          "label": "Relay 2",
+          "dp": 2,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l3",
+          "label": "Relay 3",
+          "dp": 3,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l4",
+          "label": "Relay 4",
+          "dp": 4,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE284_f5efvtbv",
+      "name": "WSMD-4",
+      "description": "4 gang switch",
+      "card": "outlet",
+      "tuya_endpoint": 1,
+      "features": [
+        {
+          "key": "state_l1",
+          "label": "Relay 1",
+          "dp": 1,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l2",
+          "label": "Relay 2",
+          "dp": 2,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l3",
+          "label": "Relay 3",
+          "dp": 3,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l4",
+          "label": "Relay 4",
+          "dp": 4,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE204_lbhh5o6z",
+      "name": "ZWSMD-4",
+      "description": "4 gang switch",
+      "card": "outlet",
+      "tuya_endpoint": 1,
+      "features": [
+        {
+          "key": "state_l1",
+          "label": "Relay 1",
+          "dp": 1,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l2",
+          "label": "Relay 2",
+          "dp": 2,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l3",
+          "label": "Relay 3",
+          "dp": 3,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l4",
+          "label": "Relay 4",
+          "dp": 4,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE284_lbhh5o6z",
+      "name": "ZWSMD-4",
+      "description": "4 gang switch",
+      "card": "outlet",
+      "tuya_endpoint": 1,
+      "features": [
+        {
+          "key": "state_l1",
+          "label": "Relay 1",
+          "dp": 1,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l2",
+          "label": "Relay 2",
+          "dp": 2,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l3",
+          "label": "Relay 3",
+          "dp": 3,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l4",
+          "label": "Relay 4",
+          "dp": 4,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE28C1000000_lbhh5o6z",
+      "name": "ZWSMD-4",
+      "description": "4 gang switch",
+      "card": "outlet",
+      "tuya_endpoint": 1,
+      "features": [
+        {
+          "key": "state_l1",
+          "label": "Relay 1",
+          "dp": 1,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l2",
+          "label": "Relay 2",
+          "dp": 2,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l3",
+          "label": "Relay 3",
+          "dp": 3,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l4",
+          "label": "Relay 4",
+          "dp": 4,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE204_58of2pfn",
+      "name": "DIY-DC-04",
+      "description": "4 gang switch",
+      "card": "outlet",
+      "tuya_endpoint": 1,
+      "features": [
+        {
+          "key": "state_l1",
+          "label": "Relay 1",
+          "dp": 1,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l2",
+          "label": "Relay 2",
+          "dp": 2,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l3",
+          "label": "Relay 3",
+          "dp": 3,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "state_l4",
+          "label": "Relay 4",
+          "dp": 4,
+          "place": "card",
+          "writable": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE284_9yapgbuv",
+      "name": "TS0601_temperature_humidity_sensor_2",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE204_utkemkbs",
+      "name": "SZTH02",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE284_utkemkbs",
+      "name": "SZTH02",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE204_9yapgbuv",
+      "name": "ZTH02",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE200_cirvgep4",
+      "name": "ZTH08-E",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE200_upagmta9",
+      "name": "ZTH05",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE204_yjjdcqsq",
+      "name": "ZTH01",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE204_jygvp6fk",
+      "name": "TS0601_temperature_humidity_sensor_2",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE284_yjjdcqsq",
+      "name": "ZTH01",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE200_d7lpruvi",
+      "name": "TS0601_temperature_humidity_sensor_2",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE284_hdyjyqjm",
+      "name": "ZTH08",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE284_d7lpruvi",
+      "name": "ZTH08",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE284_upagmta9",
+      "name": "ZTH05",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE204_ksz749x8",
+      "name": "TS0601_temperature_humidity_sensor_2",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE204_1wnh8bqp",
+      "name": "TS0601_temperature_humidity_sensor_2",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE284_1wnh8bqp",
+      "name": "TS0601_temperature_humidity_sensor_2",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE284_ksz749x8",
+      "name": "ZTH02",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "tuya_time_since_2000": false,
+      "query_on_announce": true,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 2,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 3,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE200_ga1maeof",
+      "name": "TS0601_soil",
+      "description": "Soil sensor",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 5,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "soil_moisture",
+          "label": "Soil moisture",
+          "dp": 3,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        },
+        {
+          "key": "battery",
+          "label": "Battery",
+          "dp": 15,
+          "place": "diagnostic",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 14,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE200_2se8efxh",
+      "name": "TS0601_soil",
+      "description": "Soil sensor",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 5,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "soil_moisture",
+          "label": "Soil moisture",
+          "dp": 3,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        },
+        {
+          "key": "battery",
+          "label": "Battery",
+          "dp": 15,
+          "place": "diagnostic",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 14,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE284_2nhqasjh",
+      "name": "TS0601_soil",
+      "description": "Soil sensor",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 5,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "soil_moisture",
+          "label": "Soil moisture",
+          "dp": 3,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        },
+        {
+          "key": "battery",
+          "label": "Battery",
+          "dp": 15,
+          "place": "diagnostic",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 14,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE284_2se8efxh",
+      "name": "TS0601_soil",
+      "description": "Soil sensor",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 5,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "soil_moisture",
+          "label": "Soil moisture",
+          "dp": 3,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        },
+        {
+          "key": "battery",
+          "label": "Battery",
+          "dp": 15,
+          "place": "diagnostic",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 14,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE200_9cqcpkgb",
+      "name": "TS0601_soil",
+      "description": "Soil sensor",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 5,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "soil_moisture",
+          "label": "Soil moisture",
+          "dp": 3,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "temperature_unit",
+          "label": "Temperature unit",
+          "dp": 9,
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          }
+        },
+        {
+          "key": "battery",
+          "label": "Battery",
+          "dp": 15,
+          "place": "diagnostic",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "battery_state",
+          "label": "Battery state",
+          "dp": 14,
+          "place": "diagnostic",
+          "kind": {
+            "type": "enum",
+            "wire": "number",
+            "options": [
+              {
+                "raw": 0,
+                "value": "low"
+              },
+              {
+                "raw": 1,
+                "value": "medium"
+              },
+              {
+                "raw": 2,
+                "value": "high"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE284_pzm3wab5",
+      "name": "ZX24",
+      "description": "Human presence sensor (millimeter wave radar)",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "presence",
+          "label": "Presence",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "binary",
+            "wire": "number",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "distance",
+          "label": "Distance",
+          "dp": 9,
+          "place": "card",
+          "description": "Object distance",
+          "kind": {
+            "type": "number",
+            "unit": "m",
+            "divisor": 100
+          }
+        },
+        {
+          "key": "illuminance",
+          "label": "Illuminance",
+          "dp": 102,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "lx",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "move_sensitivity",
+          "label": "Move sensitivity",
+          "dp": 2,
+          "place": "config",
+          "writable": true,
+          "description": "Mobility sensitivity",
+          "kind": {
+            "type": "number",
+            "unit": "",
+            "divisor": 1,
+            "step": 1,
+            "max": 10,
+            "min": 1
+          }
+        },
+        {
+          "key": "presence_sensitivity",
+          "label": "Presence sensitivity",
+          "dp": 103,
+          "place": "config",
+          "writable": true,
+          "description": "Presence sensitivity",
+          "kind": {
+            "type": "number",
+            "unit": "",
+            "divisor": 1,
+            "step": 1,
+            "max": 10,
+            "min": 1
+          }
+        },
+        {
+          "key": "presence_timeout",
+          "label": "Presence timeout",
+          "dp": 101,
+          "place": "config",
+          "writable": true,
+          "description": "Presence state timeout time",
+          "kind": {
+            "type": "number",
+            "unit": "s",
+            "divisor": 1,
+            "step": 1,
+            "max": 600,
+            "min": 1
+          }
+        },
+        {
+          "key": "detection_distance_max",
+          "label": "Detection distance max",
+          "dp": 4,
+          "place": "config",
+          "writable": true,
+          "description": "Maximum detection distance",
+          "kind": {
+            "type": "number",
+            "unit": "m",
+            "divisor": 100,
+            "step": 0.75,
+            "max": 9,
+            "min": 0.75
+          }
+        },
+        {
+          "key": "state",
+          "label": "State",
+          "dp": 104,
+          "place": "config",
+          "writable": true,
+          "description": "Function",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "living_room",
+          "label": "Living room",
+          "dp": 105,
+          "place": "config",
+          "writable": true,
+          "description": "Living room",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "bedroom",
+          "label": "Bedroom",
+          "dp": 106,
+          "place": "config",
+          "writable": true,
+          "description": "Bedroom",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "bathroom",
+          "label": "Bathroom",
+          "dp": 107,
+          "place": "config",
+          "writable": true,
+          "description": "Bathroom",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "sleep",
+          "label": "Sleep",
+          "dp": 108,
+          "place": "config",
+          "writable": true,
+          "description": "Sleep",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "radar_switch",
+          "label": "Radar switch",
+          "dp": 109,
+          "place": "config",
+          "writable": true,
+          "description": "Radar switch",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE284_twybxdzl",
+      "name": "ZF24",
+      "description": "Human presence sensor (millimeter wave radar)",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "presence",
+          "label": "Presence",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "binary",
+            "wire": "number",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "distance",
+          "label": "Distance",
+          "dp": 9,
+          "place": "card",
+          "description": "Object distance",
+          "kind": {
+            "type": "number",
+            "unit": "m",
+            "divisor": 100
+          }
+        },
+        {
+          "key": "illuminance",
+          "label": "Illuminance",
+          "dp": 102,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "lx",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "move_sensitivity",
+          "label": "Move sensitivity",
+          "dp": 2,
+          "place": "config",
+          "writable": true,
+          "description": "Mobility sensitivity",
+          "kind": {
+            "type": "number",
+            "unit": "",
+            "divisor": 1,
+            "step": 1,
+            "max": 10,
+            "min": 1
+          }
+        },
+        {
+          "key": "presence_sensitivity",
+          "label": "Presence sensitivity",
+          "dp": 103,
+          "place": "config",
+          "writable": true,
+          "description": "Presence sensitivity",
+          "kind": {
+            "type": "number",
+            "unit": "",
+            "divisor": 1,
+            "step": 1,
+            "max": 10,
+            "min": 1
+          }
+        },
+        {
+          "key": "presence_timeout",
+          "label": "Presence timeout",
+          "dp": 101,
+          "place": "config",
+          "writable": true,
+          "description": "Presence state timeout time",
+          "kind": {
+            "type": "number",
+            "unit": "s",
+            "divisor": 1,
+            "step": 1,
+            "max": 600,
+            "min": 1
+          }
+        },
+        {
+          "key": "detection_distance_max",
+          "label": "Detection distance max",
+          "dp": 4,
+          "place": "config",
+          "writable": true,
+          "description": "Maximum detection distance",
+          "kind": {
+            "type": "number",
+            "unit": "m",
+            "divisor": 100,
+            "step": 0.75,
+            "max": 9,
+            "min": 0.75
+          }
+        },
+        {
+          "key": "state",
+          "label": "State",
+          "dp": 104,
+          "place": "config",
+          "writable": true,
+          "description": "Function",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "living_room",
+          "label": "Living room",
+          "dp": 105,
+          "place": "config",
+          "writable": true,
+          "description": "Living room",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "bedroom",
+          "label": "Bedroom",
+          "dp": 106,
+          "place": "config",
+          "writable": true,
+          "description": "Bedroom",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "bathroom",
+          "label": "Bathroom",
+          "dp": 107,
+          "place": "config",
+          "writable": true,
+          "description": "Bathroom",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "sleep",
+          "label": "Sleep",
+          "dp": 108,
+          "place": "config",
+          "writable": true,
+          "description": "Sleep",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "radar_switch",
+          "label": "Radar switch",
+          "dp": 109,
+          "place": "config",
+          "writable": true,
+          "description": "Radar switch",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE284_hgeqeyuv",
+      "name": "ZT24",
+      "description": "Human presence sensor (millimeter wave radar)",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "presence",
+          "label": "Presence",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "binary",
+            "wire": "number",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "distance",
+          "label": "Distance",
+          "dp": 9,
+          "place": "card",
+          "description": "Object distance",
+          "kind": {
+            "type": "number",
+            "unit": "m",
+            "divisor": 100
+          }
+        },
+        {
+          "key": "illuminance",
+          "label": "Illuminance",
+          "dp": 102,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "lx",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "move_sensitivity",
+          "label": "Move sensitivity",
+          "dp": 2,
+          "place": "config",
+          "writable": true,
+          "description": "Mobility sensitivity",
+          "kind": {
+            "type": "number",
+            "unit": "",
+            "divisor": 1,
+            "step": 1,
+            "max": 10,
+            "min": 1
+          }
+        },
+        {
+          "key": "presence_sensitivity",
+          "label": "Presence sensitivity",
+          "dp": 103,
+          "place": "config",
+          "writable": true,
+          "description": "Presence sensitivity",
+          "kind": {
+            "type": "number",
+            "unit": "",
+            "divisor": 1,
+            "step": 1,
+            "max": 10,
+            "min": 1
+          }
+        },
+        {
+          "key": "presence_timeout",
+          "label": "Presence timeout",
+          "dp": 101,
+          "place": "config",
+          "writable": true,
+          "description": "Presence state timeout time",
+          "kind": {
+            "type": "number",
+            "unit": "s",
+            "divisor": 1,
+            "step": 1,
+            "max": 600,
+            "min": 1
+          }
+        },
+        {
+          "key": "detection_distance_max",
+          "label": "Detection distance max",
+          "dp": 4,
+          "place": "config",
+          "writable": true,
+          "description": "Maximum detection distance",
+          "kind": {
+            "type": "number",
+            "unit": "m",
+            "divisor": 100,
+            "step": 0.75,
+            "max": 9,
+            "min": 0.75
+          }
+        },
+        {
+          "key": "state",
+          "label": "State",
+          "dp": 104,
+          "place": "config",
+          "writable": true,
+          "description": "Function",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "living_room",
+          "label": "Living room",
+          "dp": 105,
+          "place": "config",
+          "writable": true,
+          "description": "Living room",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "bedroom",
+          "label": "Bedroom",
+          "dp": 106,
+          "place": "config",
+          "writable": true,
+          "description": "Bedroom",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "bathroom",
+          "label": "Bathroom",
+          "dp": 107,
+          "place": "config",
+          "writable": true,
+          "description": "Bathroom",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "sleep",
+          "label": "Sleep",
+          "dp": 108,
+          "place": "config",
+          "writable": true,
+          "description": "Sleep",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "radar_switch",
+          "label": "Radar switch",
+          "dp": 109,
+          "place": "config",
+          "writable": true,
+          "description": "Radar switch",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE28C1000000_twybxdzl",
+      "name": "ZF24",
+      "description": "Human presence sensor (millimeter wave radar)",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "presence",
+          "label": "Presence",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "binary",
+            "wire": "number",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "distance",
+          "label": "Distance",
+          "dp": 9,
+          "place": "card",
+          "description": "Object distance",
+          "kind": {
+            "type": "number",
+            "unit": "m",
+            "divisor": 100
+          }
+        },
+        {
+          "key": "illuminance",
+          "label": "Illuminance",
+          "dp": 102,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "lx",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "move_sensitivity",
+          "label": "Move sensitivity",
+          "dp": 2,
+          "place": "config",
+          "writable": true,
+          "description": "Mobility sensitivity",
+          "kind": {
+            "type": "number",
+            "unit": "",
+            "divisor": 1,
+            "step": 1,
+            "max": 10,
+            "min": 1
+          }
+        },
+        {
+          "key": "presence_sensitivity",
+          "label": "Presence sensitivity",
+          "dp": 103,
+          "place": "config",
+          "writable": true,
+          "description": "Presence sensitivity",
+          "kind": {
+            "type": "number",
+            "unit": "",
+            "divisor": 1,
+            "step": 1,
+            "max": 10,
+            "min": 1
+          }
+        },
+        {
+          "key": "presence_timeout",
+          "label": "Presence timeout",
+          "dp": 101,
+          "place": "config",
+          "writable": true,
+          "description": "Presence state timeout time",
+          "kind": {
+            "type": "number",
+            "unit": "s",
+            "divisor": 1,
+            "step": 1,
+            "max": 600,
+            "min": 1
+          }
+        },
+        {
+          "key": "detection_distance_max",
+          "label": "Detection distance max",
+          "dp": 4,
+          "place": "config",
+          "writable": true,
+          "description": "Maximum detection distance",
+          "kind": {
+            "type": "number",
+            "unit": "m",
+            "divisor": 100,
+            "step": 0.75,
+            "max": 9,
+            "min": 0.75
+          }
+        },
+        {
+          "key": "state",
+          "label": "State",
+          "dp": 104,
+          "place": "config",
+          "writable": true,
+          "description": "Function",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "living_room",
+          "label": "Living room",
+          "dp": 105,
+          "place": "config",
+          "writable": true,
+          "description": "Living room",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "bedroom",
+          "label": "Bedroom",
+          "dp": 106,
+          "place": "config",
+          "writable": true,
+          "description": "Bedroom",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "bathroom",
+          "label": "Bathroom",
+          "dp": 107,
+          "place": "config",
+          "writable": true,
+          "description": "Bathroom",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "sleep",
+          "label": "Sleep",
+          "dp": 108,
+          "place": "config",
+          "writable": true,
+          "description": "Sleep",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "radar_switch",
+          "label": "Radar switch",
+          "dp": 109,
+          "place": "config",
+          "writable": true,
+          "description": "Radar switch",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE28C1000000_hgeqeyuv",
+      "name": "ZT24",
+      "description": "Human presence sensor (millimeter wave radar)",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "presence",
+          "label": "Presence",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "binary",
+            "wire": "number",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "distance",
+          "label": "Distance",
+          "dp": 9,
+          "place": "card",
+          "description": "Object distance",
+          "kind": {
+            "type": "number",
+            "unit": "m",
+            "divisor": 100
+          }
+        },
+        {
+          "key": "illuminance",
+          "label": "Illuminance",
+          "dp": 102,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "lx",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "move_sensitivity",
+          "label": "Move sensitivity",
+          "dp": 2,
+          "place": "config",
+          "writable": true,
+          "description": "Mobility sensitivity",
+          "kind": {
+            "type": "number",
+            "unit": "",
+            "divisor": 1,
+            "step": 1,
+            "max": 10,
+            "min": 1
+          }
+        },
+        {
+          "key": "presence_sensitivity",
+          "label": "Presence sensitivity",
+          "dp": 103,
+          "place": "config",
+          "writable": true,
+          "description": "Presence sensitivity",
+          "kind": {
+            "type": "number",
+            "unit": "",
+            "divisor": 1,
+            "step": 1,
+            "max": 10,
+            "min": 1
+          }
+        },
+        {
+          "key": "presence_timeout",
+          "label": "Presence timeout",
+          "dp": 101,
+          "place": "config",
+          "writable": true,
+          "description": "Presence state timeout time",
+          "kind": {
+            "type": "number",
+            "unit": "s",
+            "divisor": 1,
+            "step": 1,
+            "max": 600,
+            "min": 1
+          }
+        },
+        {
+          "key": "detection_distance_max",
+          "label": "Detection distance max",
+          "dp": 4,
+          "place": "config",
+          "writable": true,
+          "description": "Maximum detection distance",
+          "kind": {
+            "type": "number",
+            "unit": "m",
+            "divisor": 100,
+            "step": 0.75,
+            "max": 9,
+            "min": 0.75
+          }
+        },
+        {
+          "key": "state",
+          "label": "State",
+          "dp": 104,
+          "place": "config",
+          "writable": true,
+          "description": "Function",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "living_room",
+          "label": "Living room",
+          "dp": 105,
+          "place": "config",
+          "writable": true,
+          "description": "Living room",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "bedroom",
+          "label": "Bedroom",
+          "dp": 106,
+          "place": "config",
+          "writable": true,
+          "description": "Bedroom",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "bathroom",
+          "label": "Bathroom",
+          "dp": 107,
+          "place": "config",
+          "writable": true,
+          "description": "Bathroom",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "sleep",
+          "label": "Sleep",
+          "dp": 108,
+          "place": "config",
+          "writable": true,
+          "description": "Sleep",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "radar_switch",
+          "label": "Radar switch",
+          "dp": 109,
+          "place": "config",
+          "writable": true,
+          "description": "Radar switch",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE28C1000000_pzm3wab5",
+      "name": "ZX24",
+      "description": "Human presence sensor (millimeter wave radar)",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "presence",
+          "label": "Presence",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "binary",
+            "wire": "number",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "distance",
+          "label": "Distance",
+          "dp": 9,
+          "place": "card",
+          "description": "Object distance",
+          "kind": {
+            "type": "number",
+            "unit": "m",
+            "divisor": 100
+          }
+        },
+        {
+          "key": "illuminance",
+          "label": "Illuminance",
+          "dp": 102,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "lx",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "move_sensitivity",
+          "label": "Move sensitivity",
+          "dp": 2,
+          "place": "config",
+          "writable": true,
+          "description": "Mobility sensitivity",
+          "kind": {
+            "type": "number",
+            "unit": "",
+            "divisor": 1,
+            "step": 1,
+            "max": 10,
+            "min": 1
+          }
+        },
+        {
+          "key": "presence_sensitivity",
+          "label": "Presence sensitivity",
+          "dp": 103,
+          "place": "config",
+          "writable": true,
+          "description": "Presence sensitivity",
+          "kind": {
+            "type": "number",
+            "unit": "",
+            "divisor": 1,
+            "step": 1,
+            "max": 10,
+            "min": 1
+          }
+        },
+        {
+          "key": "presence_timeout",
+          "label": "Presence timeout",
+          "dp": 101,
+          "place": "config",
+          "writable": true,
+          "description": "Presence state timeout time",
+          "kind": {
+            "type": "number",
+            "unit": "s",
+            "divisor": 1,
+            "step": 1,
+            "max": 600,
+            "min": 1
+          }
+        },
+        {
+          "key": "detection_distance_max",
+          "label": "Detection distance max",
+          "dp": 4,
+          "place": "config",
+          "writable": true,
+          "description": "Maximum detection distance",
+          "kind": {
+            "type": "number",
+            "unit": "m",
+            "divisor": 100,
+            "step": 0.75,
+            "max": 9,
+            "min": 0.75
+          }
+        },
+        {
+          "key": "state",
+          "label": "State",
+          "dp": 104,
+          "place": "config",
+          "writable": true,
+          "description": "Function",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "living_room",
+          "label": "Living room",
+          "dp": 105,
+          "place": "config",
+          "writable": true,
+          "description": "Living room",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "bedroom",
+          "label": "Bedroom",
+          "dp": 106,
+          "place": "config",
+          "writable": true,
+          "description": "Bedroom",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "bathroom",
+          "label": "Bathroom",
+          "dp": 107,
+          "place": "config",
+          "writable": true,
+          "description": "Bathroom",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "sleep",
+          "label": "Sleep",
+          "dp": 108,
+          "place": "config",
+          "writable": true,
+          "description": "Sleep",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "radar_switch",
+          "label": "Radar switch",
+          "dp": 109,
+          "place": "config",
+          "writable": true,
+          "description": "Radar switch",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE28C1000000_vosmoqsg",
+      "name": "ZF24Pro",
+      "description": "Tuya Temperature & Humidity Human Presence Sensor",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "presence",
+          "label": "Presence",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "binary",
+            "wire": "number",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "distance",
+          "label": "Distance",
+          "dp": 9,
+          "place": "card",
+          "description": "Object distance",
+          "kind": {
+            "type": "number",
+            "unit": "m",
+            "divisor": 100
+          }
+        },
+        {
+          "key": "illuminance",
+          "label": "Illuminance",
+          "dp": 102,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "lx",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 22,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 23,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "move_sensitivity",
+          "label": "Move sensitivity",
+          "dp": 2,
+          "place": "config",
+          "writable": true,
+          "description": "Mobility sensitivity",
+          "kind": {
+            "type": "number",
+            "unit": "",
+            "divisor": 1,
+            "step": 1,
+            "max": 10,
+            "min": 1
+          }
+        },
+        {
+          "key": "presence_sensitivity",
+          "label": "Presence sensitivity",
+          "dp": 103,
+          "place": "config",
+          "writable": true,
+          "description": "Presence sensitivity",
+          "kind": {
+            "type": "number",
+            "unit": "",
+            "divisor": 1,
+            "step": 1,
+            "max": 10,
+            "min": 1
+          }
+        },
+        {
+          "key": "presence_timeout",
+          "label": "Presence timeout",
+          "dp": 101,
+          "place": "config",
+          "writable": true,
+          "description": "Presence state timeout time",
+          "kind": {
+            "type": "number",
+            "unit": "s",
+            "divisor": 1,
+            "step": 1,
+            "max": 600,
+            "min": 1
+          }
+        },
+        {
+          "key": "detection_distance_max",
+          "label": "Detection distance max",
+          "dp": 4,
+          "place": "config",
+          "writable": true,
+          "description": "Maximum detection distance",
+          "kind": {
+            "type": "number",
+            "unit": "m",
+            "divisor": 100,
+            "step": 0.75,
+            "max": 9,
+            "min": 0.75
+          }
+        },
+        {
+          "key": "temperature_correction",
+          "label": "Temperature correction",
+          "dp": 110,
+          "place": "config",
+          "writable": true,
+          "description": "temperature_correction",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10,
+            "step": 0.5,
+            "max": 1.5,
+            "min": -1.5
+          }
+        },
+        {
+          "key": "humidity_correction",
+          "label": "Humidity correction",
+          "dp": 111,
+          "place": "config",
+          "writable": true,
+          "description": "humidity_correction",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1,
+            "step": 1,
+            "max": 10,
+            "min": -10
+          }
+        },
+        {
+          "key": "state",
+          "label": "State",
+          "dp": 104,
+          "place": "config",
+          "writable": true,
+          "description": "Function",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "living_room",
+          "label": "Living room",
+          "dp": 105,
+          "place": "config",
+          "writable": true,
+          "description": "Living room",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "bedroom",
+          "label": "Bedroom",
+          "dp": 106,
+          "place": "config",
+          "writable": true,
+          "description": "Bedroom",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "bathroom",
+          "label": "Bathroom",
+          "dp": 107,
+          "place": "config",
+          "writable": true,
+          "description": "Bathroom",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "sleep",
+          "label": "Sleep",
+          "dp": 108,
+          "place": "config",
+          "writable": true,
+          "description": "Sleep",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "radar_switch",
+          "label": "Radar switch",
+          "dp": 109,
+          "place": "config",
+          "writable": true,
+          "description": "Radar switch",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE28C1000000_ewn672ef",
+      "name": "ZT24Pro",
+      "description": "Tuya Temperature & Humidity Human Presence Sensor",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "presence",
+          "label": "Presence",
+          "dp": 1,
+          "place": "card",
+          "kind": {
+            "type": "binary",
+            "wire": "number",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "distance",
+          "label": "Distance",
+          "dp": 9,
+          "place": "card",
+          "description": "Object distance",
+          "kind": {
+            "type": "number",
+            "unit": "m",
+            "divisor": 100
+          }
+        },
+        {
+          "key": "illuminance",
+          "label": "Illuminance",
+          "dp": 102,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "lx",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "dp": 22,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "dp": 23,
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1
+          }
+        },
+        {
+          "key": "move_sensitivity",
+          "label": "Move sensitivity",
+          "dp": 2,
+          "place": "config",
+          "writable": true,
+          "description": "Mobility sensitivity",
+          "kind": {
+            "type": "number",
+            "unit": "",
+            "divisor": 1,
+            "step": 1,
+            "max": 10,
+            "min": 1
+          }
+        },
+        {
+          "key": "presence_sensitivity",
+          "label": "Presence sensitivity",
+          "dp": 103,
+          "place": "config",
+          "writable": true,
+          "description": "Presence sensitivity",
+          "kind": {
+            "type": "number",
+            "unit": "",
+            "divisor": 1,
+            "step": 1,
+            "max": 10,
+            "min": 1
+          }
+        },
+        {
+          "key": "presence_timeout",
+          "label": "Presence timeout",
+          "dp": 101,
+          "place": "config",
+          "writable": true,
+          "description": "Presence state timeout time",
+          "kind": {
+            "type": "number",
+            "unit": "s",
+            "divisor": 1,
+            "step": 1,
+            "max": 600,
+            "min": 1
+          }
+        },
+        {
+          "key": "detection_distance_max",
+          "label": "Detection distance max",
+          "dp": 4,
+          "place": "config",
+          "writable": true,
+          "description": "Maximum detection distance",
+          "kind": {
+            "type": "number",
+            "unit": "m",
+            "divisor": 100,
+            "step": 0.75,
+            "max": 9,
+            "min": 0.75
+          }
+        },
+        {
+          "key": "temperature_correction",
+          "label": "Temperature correction",
+          "dp": 110,
+          "place": "config",
+          "writable": true,
+          "description": "temperature_correction",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 10,
+            "step": 0.5,
+            "max": 1.5,
+            "min": -1.5
+          }
+        },
+        {
+          "key": "humidity_correction",
+          "label": "Humidity correction",
+          "dp": 111,
+          "place": "config",
+          "writable": true,
+          "description": "humidity_correction",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 1,
+            "step": 1,
+            "max": 10,
+            "min": -10
+          }
+        },
+        {
+          "key": "state",
+          "label": "State",
+          "dp": 104,
+          "place": "config",
+          "writable": true,
+          "description": "Function",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "living_room",
+          "label": "Living room",
+          "dp": 105,
+          "place": "config",
+          "writable": true,
+          "description": "Living room",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "bedroom",
+          "label": "Bedroom",
+          "dp": 106,
+          "place": "config",
+          "writable": true,
+          "description": "Bedroom",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "bathroom",
+          "label": "Bathroom",
+          "dp": 107,
+          "place": "config",
+          "writable": true,
+          "description": "Bathroom",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "sleep",
+          "label": "Sleep",
+          "dp": 108,
+          "place": "config",
+          "writable": true,
+          "description": "Sleep",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        },
+        {
+          "key": "radar_switch",
+          "label": "Radar switch",
+          "dp": 109,
+          "place": "config",
+          "writable": true,
+          "description": "Radar switch",
+          "mqtt_on_off": true,
+          "kind": {
+            "type": "binary",
+            "wire": "bool",
+            "on": 1,
+            "off": 0
+          }
+        }
+      ]
+    }
+  ]
+}

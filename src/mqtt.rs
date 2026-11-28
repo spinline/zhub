@@ -25,7 +25,7 @@ use tracing::{debug, info, warn};
 
 use crate::devices::{Access, Card, Feature, Kind, Place, Source};
 use crate::hub::{DeviceView, Event, Hub};
-use crate::store::{Group, MqttSettings};
+use crate::store::{Device, Group, MqttSettings};
 use crate::z2m_light;
 
 /// Keys a light or climate entity already covers
@@ -34,8 +34,17 @@ const CLIMATE_KEYS: &[&str] = &["temperature", "setpoint", "system_mode", "heati
 /// Binary features Zigbee2MQTT publishes as words (on, off) rather than true/false
 const BINARY_WORDS: &[(&str, &str, &str)] = &[("child_lock", "LOCK", "UNLOCK"), ("open_window", "ON", "OFF")];
 
-fn binary_words(key: &str) -> Option<(&'static str, &'static str)> {
-    BINARY_WORDS.iter().find(|(k, _, _)| *k == key).map(|&(_, on, off)| (on, off))
+fn relay_channel(key: &str) -> Option<&str> {
+    let channel = key.strip_prefix("state_")?;
+    matches!(channel, "l1" | "l2" | "l3" | "l4").then_some(channel)
+}
+
+fn binary_words(key: &str, device: Option<&Device>) -> Option<(&'static str, &'static str)> {
+    if relay_channel(key).is_some() || device.is_some_and(|device| crate::devices::catalog::mqtt_on_off(device, key)) {
+        Some(("ON", "OFF"))
+    } else {
+        BINARY_WORDS.iter().find(|(k, _, _)| *k == key).map(|&(_, on, off)| (on, off))
+    }
 }
 
 const HA_MODES: &[&str] = &["off", "heat", "auto", "cool", "heat_cool", "dry", "fan_only"];
@@ -622,8 +631,8 @@ pub fn device_payload(view: &DeviceView) -> Json {
     if view.device.state.contains_key("color_temp") {
         out.insert("color_mode".into(), json!("color_temp"));
     }
-    for (key, on, off) in BINARY_WORDS {
-        if let Some(value) = out.get_mut(*key)
+    for (key, value) in &mut out {
+        if let Some((on, off)) = binary_words(key, Some(&view.device))
             && let Some(b) = value.as_bool()
         {
             *value = json!(if b { on } else { off });
@@ -826,7 +835,7 @@ fn device_discovery(view: &DeviceView, cfg: &MqttSettings, state_topic: &str) ->
         }
         let value = format!("value_json.{}", f.key);
         // A binary feature's truth, for those published as words
-        let truthy = binary_words(f.key).map_or(value.clone(), |(on, _)| format!("{value} == '{on}'"));
+        let truthy = binary_words(f.key, Some(&view.device)).map_or(value.clone(), |(on, _)| format!("{value} == '{on}'"));
         let mut config = Map::new();
         config.insert("name".into(), json!(f.label));
         config.insert("object_id".into(), json!(format!("{}_{}", topic_name(&view.device.name), f.key)));
@@ -879,6 +888,7 @@ fn device_discovery(view: &DeviceView, cfg: &MqttSettings, state_topic: &str) ->
                 let class = match f.key {
                     "temperature" => Some("temperature"),
                     "humidity" => Some("humidity"),
+                    "illuminance" => Some("illuminance"),
                     "battery" => Some("battery"),
                     "voltage" => Some("voltage"),
                     "power" => Some("power"),
@@ -911,8 +921,12 @@ fn device_discovery(view: &DeviceView, cfg: &MqttSettings, state_topic: &str) ->
             }
             (Kind::Binary, _, _) => {
                 config.insert("value_template".into(), json!(format!("{{{{ 'ON' if {truthy} else 'OFF' }}}}")));
-                if f.key == "battery_low" {
-                    config.insert("device_class".into(), json!("battery"));
+                if let Some(class) = match f.key {
+                    "battery_low" => Some("battery"),
+                    "presence" => Some("occupancy"),
+                    _ => None,
+                } {
+                    config.insert("device_class".into(), json!(class));
                 }
                 add("binary_sensor", f.key, config);
             }
@@ -1030,11 +1044,18 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
     }
     for f in view.features.iter().filter(|f| !covered.contains(&f.key)) {
         let base = |kind: &str| json!({"type": kind, "name": f.key, "property": f.key, "label": f.label, "access": access(f)});
-        out.push(match f.kind {
+        let mut expose = match f.kind {
             Kind::Numeric { .. } => numeric(f, f.key),
             Kind::Binary => {
+                if let Some(endpoint) = relay_channel(f.key) && f.access == Access::ReadWrite {
+                    out.push(json!({"type": "switch", "endpoint": endpoint, "features": [{
+                        "type": "binary", "name": "state", "property": f.key, "label": f.label,
+                        "access": 3, "value_on": "ON", "value_off": "OFF",
+                    }]}));
+                    continue;
+                }
                 let mut e = base("binary");
-                let (on, off) = binary_words(f.key).map_or((json!(true), json!(false)), |(on, off)| (json!(on), json!(off)));
+                let (on, off) = binary_words(f.key, Some(&view.device)).map_or((json!(true), json!(false)), |(on, off)| (json!(on), json!(off)));
                 e["value_on"] = on;
                 e["value_off"] = off;
                 e
@@ -1057,7 +1078,11 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
             }
             // Edited in the hub's UI
             Kind::Schedule { .. } => continue,
-        });
+        };
+        if !f.description.is_empty() {
+            expose["description"] = json!(f.description);
+        }
+        out.push(expose);
     }
     out.push(json!({"type": "numeric", "name": "linkquality", "property": "linkquality", "label": "Linkquality", "access": 1, "unit": "lqi", "value_min": 0, "value_max": 255}));
     out
@@ -1318,7 +1343,7 @@ pub async fn apply_to(hub: &Arc<Hub>, destination: ControlTarget<'_>, mut comman
     let mut last_error = None;
     let mut done_any = false;
     let run_rest = async |done_any: &mut bool, last_error: &mut Option<anyhow::Error>| {
-        for (key, value) in translate_rest(rest.clone()) {
+        for (key, value) in translate_rest(rest.clone(), target.map(|device| &device.device)) {
             let result = match (value, &target, &group) {
                 (Err(e), _, _) => Err(e),
                 (Ok(value), Some(d), _) => hub.set(&d.device.ieee, &key, value).await.map(drop),
@@ -1404,7 +1429,7 @@ async fn run_light(hub: &Arc<Hub>, target: &Option<&DeviceView>, group: &Option<
 }
 
 /// Zigbee2MQTT's names and words for the hub's other features
-fn translate_rest(command: Map<String, Json>) -> Vec<(String, anyhow::Result<Json>)> {
+fn translate_rest(command: Map<String, Json>, device: Option<&Device>) -> Vec<(String, anyhow::Result<Json>)> {
     // Zigbee2MQTT's weekly_schedule_<day> keys become one schedule write, so the days that
     // share a schedule go out in one command (as Zigbee2MQTT batches them). The hub checks
     // the device's own limits; here only the text form is read.
@@ -1430,7 +1455,7 @@ fn translate_rest(command: Map<String, Json>) -> Vec<(String, anyhow::Result<Jso
                 "current_heating_setpoint" | "occupied_heating_setpoint" => "setpoint".to_owned(),
                 _ => key,
             };
-            if let Some((on, off)) = binary_words(&key)
+            if let Some((on, off)) = binary_words(&key, device)
                 && let Some(word) = value.as_str()
             {
                 value = match word {
@@ -1456,9 +1481,10 @@ async fn get(hub: &Arc<Hub>, name: &str, keys: Vec<String>) -> anyhow::Result<()
     };
     let mut last_error = None;
     for key in keys {
-        let result = match z2m_light::get_reads(&key) {
+        let catalog_field = target.is_some_and(|view| crate::devices::catalog::mqtt_on_off(&view.device, &key));
+        let result = match z2m_light::get_reads(&key).filter(|_| !catalog_field) {
             Some((cluster, attrs)) => hub.read_attrs(&reader, cluster, attrs).await,
-            None => hub.read_feature(&reader, &translate_rest(Map::from_iter([(key, Json::Null)]))[0].0).await,
+            None => hub.read_feature(&reader, &translate_rest(Map::from_iter([(key, Json::Null)]), None)[0].0).await,
         };
         if let Err(e) = result {
             last_error = Some(e);
@@ -1475,7 +1501,6 @@ async fn get(hub: &Arc<Hub>, name: &str, keys: Vec<String>) -> anyhow::Result<()
 mod tests {
     use super::*;
     use crate::devices;
-    use crate::store::Device;
 
     fn view(model: &str, state: Json) -> DeviceView {
         view_with_manufacturer(model, None, state)
@@ -1518,6 +1543,40 @@ mod tests {
         assert_eq!(p["brightness"], 138.0);
         assert_eq!(p["color_mode"], "color_temp");
         assert!(p.get("action").is_none());
+    }
+
+    #[test]
+    fn relay_channels_have_separate_state_exposes_and_discovery_commands() {
+        let mut device = view("TS0601", json!({"state_l1": true, "state_l2": false, "state_l3": true, "state_l4": false}));
+        device.card = Card::Outlet;
+        device.features = ["state_l1", "state_l2", "state_l3", "state_l4"].into_iter().enumerate().map(|(i, key)| {
+            Feature::new(key, key, Kind::Binary, Place::Card,
+                Source::Tuya { dp: i as u8 + 1, dp_type: crate::tuya::dp_type::BOOL, conv: devices::Conv::Bool { on: 1, off: 0 } })
+        }).collect();
+        let payload = device_payload(&device);
+        assert_eq!(payload["state_l1"], "ON");
+        assert_eq!(payload["state_l2"], "OFF");
+        assert_eq!(payload["state_l3"], "ON");
+        assert_eq!(payload["state_l4"], "OFF");
+        let exposed = exposes(&device);
+        assert_eq!(exposed[1]["type"], "switch");
+        assert_eq!(exposed[1]["endpoint"], "l2");
+        assert_eq!(exposed[1]["features"][0]["property"], "state_l2");
+        assert_eq!(exposed[3]["endpoint"], "l4");
+        assert_eq!(exposed[3]["features"][0]["property"], "state_l4");
+        let discovery = device_discovery(&device, &cfg(), "zigbee2mqtt/relay");
+        assert_eq!(discovery.len(), 4);
+        let second = discovery.iter().find(|(topic, _)| topic.ends_with("/state_l2/config")).unwrap().1;
+        assert_eq!(second["payload_on"], r#"{"state_l2": true}"#);
+        let fourth = discovery.iter().find(|(topic, _)| topic.ends_with("/state_l4/config")).unwrap().1;
+        assert_eq!(fourth["payload_on"], r#"{"state_l4": true}"#);
+        let fields = translate_rest(Map::from_iter([("state_l2".into(), json!("ON")), ("state_l3".into(), json!("OFF")), ("state_l4".into(), json!("ON"))]), None);
+        assert_eq!(fields[0].0, "state_l2");
+        assert_eq!(fields[0].1.as_ref().unwrap(), &json!(true));
+        assert_eq!(fields[1].0, "state_l3");
+        assert_eq!(fields[1].1.as_ref().unwrap(), &json!(false));
+        assert_eq!(fields[2].0, "state_l4");
+        assert_eq!(fields[2].1.as_ref().unwrap(), &json!(true));
     }
 
     #[test]
@@ -1565,14 +1624,14 @@ mod tests {
     #[test]
     fn weekly_schedule_in_zigbee2mqtt_form() {
         let command = json!({"weekly_schedule_monday": "00:00/18 17:00/22 22:00/19 22:00/19", "weekly_schedule_sunday": "00:00/20", "child_lock": "LOCK"});
-        let mut keys = translate_rest(command.as_object().unwrap().clone());
+        let mut keys = translate_rest(command.as_object().unwrap().clone(), None);
         keys.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(keys[0].0, "child_lock");
         assert_eq!(keys[1].0, "weekly_schedule");
         let week = keys[1].1.as_ref().unwrap();
         assert_eq!(week["monday"].as_array().unwrap().len(), 3);
         assert_eq!(week["sunday"], json!([{"time": "00:00", "temperature": 20.0}]));
-        let bad = translate_rest(json!({"weekly_schedule_monday": "00:00/20.3"}).as_object().unwrap().clone());
+        let bad = translate_rest(json!({"weekly_schedule_monday": "00:00/20.3"}).as_object().unwrap().clone(), None);
         assert!(format!("{:#}", bad[0].1.as_ref().unwrap_err()).contains("monday"));
 
         // The saved schedule goes out as Zigbee2MQTT's text per day

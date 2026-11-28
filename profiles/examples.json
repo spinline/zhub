@@ -1,0 +1,88 @@
+{
+  "version": 1,
+  "profiles": [
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE200_ysm4dsb1",
+      "name": "RSH-HS06",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "temperature", "label": "Temperature", "dp": 1, "place": "card",
+          "kind": {"type": "number", "unit": "°C", "divisor": 10},
+          "description": "Measured temperature"
+        },
+        {
+          "key": "humidity", "label": "Humidity", "dp": 2, "place": "card",
+          "kind": {"type": "number", "unit": "%"},
+          "description": "Measured relative humidity"
+        },
+        {
+          "key": "battery", "label": "Battery", "dp": 4, "place": "card",
+          "kind": {"type": "number", "unit": "%"},
+          "description": "Remaining battery"
+        },
+        {
+          "key": "temperature_unit", "label": "Temperature unit", "dp": 9, "place": "config", "writable": true,
+          "kind": {"type": "enum", "wire": "number", "options": [{"raw": 0, "value": "celsius"}, {"raw": 1, "value": "fahrenheit"}]},
+          "description": "Unit shown on the device"
+        },
+        {
+          "key": "temperature_calibration", "label": "Temperature calibration", "dp": 23, "place": "config", "writable": true,
+          "kind": {"type": "number", "unit": "°C", "divisor": 10, "min": -2.0, "max": 2.0, "step": 0.1},
+          "description": "Offset applied to the temperature reading"
+        },
+        {
+          "key": "humidity_calibration", "label": "Humidity calibration", "dp": 24, "place": "config", "writable": true,
+          "kind": {"type": "number", "unit": "%", "min": -30, "max": 30, "step": 1},
+          "description": "Offset applied to the relative humidity reading"
+        }
+      ]
+    },
+    {
+      "model": "TS0601",
+      "manufacturer": "_TZE284_gnpflcoq",
+      "name": "TS0601_TZE284_gnpflcoq",
+      "description": "4-in-1 mmWave presence sensor",
+      "card": "sensor",
+      "features": [
+        {
+          "key": "presence", "label": "Presence", "dp": 1, "place": "card",
+          "kind": {"type": "binary", "wire": "enum", "on": 0, "off": 1},
+          "description": "Whether presence is detected"
+        },
+        {
+          "key": "battery", "label": "Battery", "dp": 4, "place": "card",
+          "kind": {"type": "number", "unit": "%"},
+          "description": "Remaining battery"
+        },
+        {
+          "key": "temperature", "label": "Temperature", "dp": 7, "place": "card",
+          "kind": {"type": "number", "unit": "°C", "divisor": 10},
+          "description": "Measured temperature"
+        },
+        {
+          "key": "humidity", "label": "Humidity", "dp": 8, "place": "card",
+          "kind": {"type": "number", "unit": "%"},
+          "description": "Measured relative humidity"
+        },
+        {
+          "key": "sensitivity", "label": "Radar sensitivity", "dp": 9, "place": "config", "writable": true,
+          "kind": {"type": "enum", "wire": "enum", "options": [{"raw": 0, "value": "low"}, {"raw": 1, "value": "middle"}, {"raw": 2, "value": "high"}]},
+          "description": "Radar sensitivity"
+        },
+        {
+          "key": "illuminance", "label": "Illuminance", "dp": 11, "place": "card",
+          "kind": {"type": "number", "unit": "lx"},
+          "description": "Measured illuminance"
+        },
+        {
+          "key": "fading_time", "label": "Vacant delay", "dp": 12, "place": "config", "writable": true,
+          "kind": {"type": "number", "unit": "s", "min": 10, "max": 180, "step": 1},
+          "description": "Delay before reporting vacant"
+        }
+      ]
+    }
+  ]
+}

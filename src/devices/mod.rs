@@ -6,13 +6,14 @@
 //! Definitions are ported from zigbee-herdsman-converters (and from tuya-local where it
 //! has more detail).
 
+pub mod catalog;
 pub mod common;
 pub mod philips;
 pub mod sonoff;
 pub mod tuya;
 
 use anyhow::{Context, Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 
 use crate::store::Device;
@@ -28,7 +29,7 @@ pub enum Access {
 }
 
 /// Where the feature appears in the UI
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Place {
     /// On the card: primary values and frequently used controls
@@ -477,12 +478,11 @@ impl Feature {
 #[derive(Debug, Clone, Copy)]
 pub enum Fingerprint {
     Model(&'static str),
-    Manufacturer(&'static str),
     ModelManufacturer(&'static str, &'static str),
 }
 
 /// The card layout in the UI
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Card {
     Light,
@@ -533,20 +533,18 @@ const DEFINITIONS: &[&Definition] = &[
     &sonoff::SNZB_02D,
     &sonoff::SNZB_02P,
     &sonoff::TRVZB,
-    &tuya::ZWT07,
     &tuya::TS011F,
 ];
 
 pub fn definition(device: &Device) -> Option<&'static Definition> {
-    DEFINITIONS.iter().copied().find(|def| {
+    catalog::definition(device).or_else(|| DEFINITIONS.iter().copied().find(|def| {
         def.fingerprint.iter().any(|fp| match fp {
             Fingerprint::Model(model) => device.model.as_deref() == Some(model),
-            Fingerprint::Manufacturer(name) => device.manufacturer.as_deref() == Some(name),
             Fingerprint::ModelManufacturer(model, name) => {
                 device.model.as_deref() == Some(model) && device.manufacturer.as_deref() == Some(name)
             }
         })
-    })
+    }))
 }
 
 pub fn definition_info(device: &Device) -> Option<DefinitionInfo> {
