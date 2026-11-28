@@ -1,0 +1,292 @@
+{
+  "version": 1,
+  "profiles": [
+    {
+      "model": "SNZB-02P",
+      "vendor": "SONOFF",
+      "description": "Temperature and humidity sensor",
+      "card": "sensor",
+      "binds": [32],
+      "tuya_time_since_2000": false,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "description": "Measured temperature value",
+          "place": "card",
+          "kind": { "type": "number", "unit": "°C", "divisor": 100, "invalid": -32768 },
+          "zcl": {
+            "cluster": 1026,
+            "attribute": 0,
+            "data_type": 41,
+            "report": { "min": 30, "max": 1800, "change": 20 }
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "description": "Measured relative humidity",
+          "place": "card",
+          "kind": { "type": "number", "unit": "%", "divisor": 100, "invalid": 65535 },
+          "zcl": {
+            "cluster": 1029,
+            "attribute": 0,
+            "data_type": 33,
+            "report": { "min": 30, "max": 1800, "change": 100 }
+          }
+        },
+        {
+          "key": "battery",
+          "label": "Battery",
+          "description": "Remaining battery in %, can take up to 24 hours before reported",
+          "place": "card",
+          "kind": { "type": "battery_half_percent" },
+          "zcl": {
+            "cluster": 1,
+            "attribute": 33,
+            "data_type": 32,
+            "report": { "min": 3600, "max": 21600, "change": 2 }
+          }
+        },
+        {
+          "key": "temperature_calibration",
+          "label": "Temperature calibration",
+          "description": "Offset to add/subtract to the reported temperature",
+          "place": "config",
+          "writable": true,
+          "kind": { "type": "number", "unit": "°C", "divisor": 100, "min": -50, "max": 50, "step": 0.1 },
+          "zcl": { "cluster": 64529, "attribute": 8195, "data_type": 41 }
+        },
+        {
+          "key": "humidity_calibration",
+          "label": "Humidity calibration",
+          "description": "Offset to add/subtract to the reported relative humidity",
+          "place": "config",
+          "writable": true,
+          "kind": { "type": "number", "unit": "%", "divisor": 100, "min": -50, "max": 50, "step": 0.1 },
+          "zcl": { "cluster": 64529, "attribute": 8196, "data_type": 41 }
+        }
+      ]
+    },
+    {
+      "model": "SNZB-02D",
+      "vendor": "SONOFF",
+      "description": "Temperature and humidity sensor with screen",
+      "card": "sensor",
+      "binds": [
+        32
+      ],
+      "tuya_time_since_2000": false,
+      "features": [
+        {
+          "key": "temperature",
+          "label": "Temperature",
+          "description": "Measured temperature value",
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 100,
+            "invalid": -32768
+          },
+          "zcl": {
+            "cluster": 1026,
+            "attribute": 0,
+            "data_type": 41,
+            "report": {
+              "min": 30,
+              "max": 1800,
+              "change": 20
+            }
+          }
+        },
+        {
+          "key": "humidity",
+          "label": "Humidity",
+          "description": "Measured relative humidity",
+          "place": "card",
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 100,
+            "invalid": 65535
+          },
+          "zcl": {
+            "cluster": 1029,
+            "attribute": 0,
+            "data_type": 33,
+            "report": {
+              "min": 30,
+              "max": 1800,
+              "change": 100
+            }
+          }
+        },
+        {
+          "key": "battery",
+          "label": "Battery",
+          "description": "Remaining battery in %, can take up to 24 hours before reported",
+          "place": "card",
+          "kind": {
+            "type": "battery_half_percent"
+          },
+          "zcl": {
+            "cluster": 1,
+            "attribute": 33,
+            "data_type": 32,
+            "report": {
+              "min": 3600,
+              "max": 21600,
+              "change": 2
+            }
+          }
+        },
+        {
+          "key": "comfort_temperature_min",
+          "label": "Comfort temperature min",
+          "description": "Minimum temperature that is considered comfortable. The device will display ❄️ when the temperature is lower than this value. Note: wake up the device by pressing the button on the back before changing this value.",
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 100,
+            "min": -10,
+            "max": 60,
+            "step": 0.1
+          },
+          "zcl": {
+            "cluster": 64529,
+            "attribute": 4,
+            "data_type": 41
+          }
+        },
+        {
+          "key": "comfort_temperature_max",
+          "label": "Comfort temperature max",
+          "description": "Maximum temperature that is considered comfortable. The device will display 🔥 when the temperature is higher than this value. Note: wake up the device by pressing the button on the back before changing this value.",
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 100,
+            "min": -10,
+            "max": 60,
+            "step": 0.1
+          },
+          "zcl": {
+            "cluster": 64529,
+            "attribute": 3,
+            "data_type": 41
+          }
+        },
+        {
+          "key": "comfort_humidity_min",
+          "label": "Comfort humidity min",
+          "description": "Minimum relative humidity that is considered comfortable. The device will display ☀️ when the humidity is lower than this value. Note: wake up the device by pressing the button on the back before changing this value.",
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 100,
+            "min": 5,
+            "max": 95,
+            "step": 0.1
+          },
+          "zcl": {
+            "cluster": 64529,
+            "attribute": 5,
+            "data_type": 33
+          }
+        },
+        {
+          "key": "comfort_humidity_max",
+          "label": "Comfort humidity max",
+          "description": "Maximum relative humidity that is considered comfortable. The device will display 💧 when the humidity is higher than this value. Note: wake up the device by pressing the button on the back before changing this value.",
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 100,
+            "min": 5,
+            "max": 95,
+            "step": 0.1
+          },
+          "zcl": {
+            "cluster": 64529,
+            "attribute": 6,
+            "data_type": 33
+          }
+        },
+        {
+          "key": "temperature_units",
+          "label": "Temperature units",
+          "description": "The unit of the temperature displayed on the device screen. Note: wake up the device by pressing the button on the back before changing this value.",
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "enum",
+            "options": [
+              {
+                "raw": 0,
+                "value": "celsius"
+              },
+              {
+                "raw": 1,
+                "value": "fahrenheit"
+              }
+            ]
+          },
+          "zcl": {
+            "cluster": 64529,
+            "attribute": 7,
+            "data_type": 33
+          }
+        },
+        {
+          "key": "temperature_calibration",
+          "label": "Temperature calibration",
+          "description": "Offset to add/subtract to the reported temperature",
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "number",
+            "unit": "°C",
+            "divisor": 100,
+            "min": -50,
+            "max": 50,
+            "step": 0.1
+          },
+          "zcl": {
+            "cluster": 64529,
+            "attribute": 8195,
+            "data_type": 41
+          }
+        },
+        {
+          "key": "humidity_calibration",
+          "label": "Humidity calibration",
+          "description": "Offset to add/subtract to the reported relative humidity",
+          "place": "config",
+          "writable": true,
+          "kind": {
+            "type": "number",
+            "unit": "%",
+            "divisor": 100,
+            "min": -50,
+            "max": 50,
+            "step": 0.1
+          },
+          "zcl": {
+            "cluster": 64529,
+            "attribute": 8196,
+            "data_type": 41
+          }
+        }
+      ]
+    }
+  ]
+}

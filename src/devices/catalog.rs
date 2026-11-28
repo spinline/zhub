@@ -1,5 +1,5 @@
-//! Data-only Tuya profiles. The catalog is loaded once at startup and shares
-//! the same feature validation, Tuya encoding and device views as Rust definitions.
+//! Data-only device profiles. Tuya datapoints and ZCL attributes use the same
+//! feature handling as Rust definitions.
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -10,14 +10,17 @@ use std::sync::OnceLock;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
-use super::{Card, Conv, Definition, Feature, Kind, Place, Source, TimeBase};
+use super::{Card, Conv, Definition, Feature, Kind, Place, Report, Source, TimeBase, Write};
 use crate::store::Device;
 use crate::tuya::dp_type;
+use crate::zcl::types;
 
 const BUNDLED: &str = include_str!("../../profiles/default.json");
+const SONOFF: &str = include_str!("../../profiles/sonoff.json");
 const FILE_NAME: &str = "device-profiles.json";
 const MAX_CATALOG_BYTES: u64 = 1024 * 1024;
 static BUNDLED_CATALOG: OnceLock<Catalog> = OnceLock::new();
+static SONOFF_CATALOG: OnceLock<Catalog> = OnceLock::new();
 static LOCAL_CATALOG: OnceLock<Catalog> = OnceLock::new();
 
 #[derive(Debug, Deserialize)]
@@ -31,8 +34,9 @@ pub(super) struct Catalog {
 #[serde(deny_unknown_fields)]
 struct Profile {
     model: String,
-    manufacturer: String,
-    name: String,
+    manufacturer: Option<String>,
+    vendor: Option<String>,
+    name: Option<String>,
     description: String,
     card: Card,
     #[serde(default = "yes")]
@@ -40,6 +44,8 @@ struct Profile {
     #[serde(default)]
     query_on_announce: bool,
     tuya_endpoint: Option<u8>,
+    #[serde(default)]
+    binds: Vec<u16>,
     features: Vec<Field>,
     #[serde(skip)]
     compiled_features: OnceLock<Vec<Feature>>,
@@ -55,7 +61,8 @@ struct Field {
     #[serde(default)]
     description: String,
     place: Place,
-    dp: u8,
+    dp: Option<u8>,
+    zcl: Option<ZclAttribute>,
     #[serde(default)]
     writable: bool,
     #[serde(default)]
@@ -63,6 +70,15 @@ struct Field {
     kind: FieldKind,
     #[serde(skip)]
     enum_values: OnceLock<EnumValues>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ZclAttribute {
+    cluster: u16,
+    attribute: u16,
+    data_type: u8,
+    report: Option<Report>,
 }
 
 #[derive(Debug)]
@@ -78,6 +94,7 @@ enum FieldKind {
         unit: String,
         #[serde(default = "one")]
         divisor: f64,
+        invalid: Option<i64>,
         min: Option<f64>,
         max: Option<f64>,
         step: Option<f64>,
@@ -89,11 +106,12 @@ enum FieldKind {
         off: u8,
     },
     Enum {
-        wire: DiscreteWire,
+        wire: Option<DiscreteWire>,
         options: Vec<EnumOption>,
     },
     Bitmap,
     Text,
+    BatteryHalfPercent,
     Schedule {
         min: f64,
         max: f64,
@@ -150,23 +168,44 @@ impl Catalog {
         for profile in &catalog.profiles {
             ensure!(
                 !profile.model.trim().is_empty()
-                    && !profile.manufacturer.trim().is_empty()
-                    && !profile.name.trim().is_empty()
+                    && profile
+                        .manufacturer
+                        .as_ref()
+                        .is_none_or(|value| !value.trim().is_empty())
+                    && profile
+                        .vendor
+                        .as_ref()
+                        .is_none_or(|value| !value.trim().is_empty())
+                    && profile
+                        .name
+                        .as_ref()
+                        .is_none_or(|value| !value.trim().is_empty())
                     && !profile.features.is_empty(),
                 "incomplete device profile"
             );
             ensure!(
-                profile.tuya_endpoint.is_none_or(|ep| (1..=240).contains(&ep)),
-                "invalid Tuya endpoint for {}", profile.name
+                profile.manufacturer.is_some()
+                    || (profile.vendor.is_some()
+                        && profile.features.iter().all(|feature| feature.zcl.is_some())),
+                "a model-only profile must declare its vendor and use ZCL attributes: {}",
+                profile.model
+            );
+            ensure!(
+                profile
+                    .tuya_endpoint
+                    .is_none_or(|ep| (1..=240).contains(&ep)),
+                "invalid Tuya endpoint for {}",
+                profile.model
             );
             ensure!(
                 fingerprints.insert((&profile.model, &profile.manufacturer)),
-                "duplicate device profile for {} / {}",
+                "duplicate device profile for {} / {:?}",
                 profile.model,
                 profile.manufacturer
             );
             let mut keys = BTreeSet::new();
             let mut datapoints = BTreeSet::new();
+            let mut attributes = BTreeSet::new();
             for feature in &profile.features {
                 ensure!(
                     !feature.key.is_empty()
@@ -178,14 +217,19 @@ impl Catalog {
                     feature.key
                 );
                 ensure!(
-                    keys.insert(feature.key.as_str()) && datapoints.insert(feature.dp),
-                    "duplicate feature or datapoint in {}: {}",
-                    profile.name,
+                    keys.insert(feature.key.as_str())
+                        && feature.dp.is_none_or(|dp| datapoints.insert(dp))
+                        && feature
+                            .zcl
+                            .as_ref()
+                            .is_none_or(|zcl| attributes.insert((zcl.cluster, zcl.attribute))),
+                    "duplicate feature, datapoint or attribute in {}: {}",
+                    profile.model,
                     feature.key
                 );
                 feature
                     .validate()
-                    .with_context(|| format!("{}: {}", profile.name, feature.key))?;
+                    .with_context(|| format!("{}: {}", profile.model, feature.key))?;
             }
             for feature in &profile.features {
                 if let FieldKind::Number {
@@ -209,14 +253,19 @@ impl Catalog {
         device: &Device,
         allow_missing_model: bool,
     ) -> Option<&'static Profile> {
-        let manufacturer = device.manufacturer.as_deref()?;
-        self.profiles.iter().find(|p| {
-            p.manufacturer == manufacturer
-                && match device.model.as_deref() {
-                    Some(model) => model == p.model,
-                    None => allow_missing_model,
-                }
-        })
+        self.profiles
+            .iter()
+            .filter(|profile| {
+                profile
+                    .manufacturer
+                    .as_deref()
+                    .is_none_or(|manufacturer| device.manufacturer.as_deref() == Some(manufacturer))
+                    && match device.model.as_deref() {
+                        Some(model) => model == profile.model,
+                        None => allow_missing_model && profile.manufacturer.is_some(),
+                    }
+            })
+            .max_by_key(|profile| profile.manufacturer.is_some())
     }
 }
 
@@ -224,14 +273,14 @@ impl Profile {
     fn definition(&'static self) -> &'static Definition {
         self.definition.get_or_init(|| Definition {
             fingerprint: &[],
-            vendor: "Tuya",
+            vendor: self.vendor.as_deref().unwrap_or("Tuya"),
             description: &self.description,
-            name: Some(&self.name),
+            name: self.name.as_deref(),
             card: self.card,
             features: self
                 .compiled_features
                 .get_or_init(|| self.features.iter().map(Field::compile).collect()),
-            binds: &[],
+            binds: &self.binds,
             time_base: TimeBase::Zigbee2000,
             tuya_time_since_2000: self.tuya_time_since_2000,
         })
@@ -241,6 +290,25 @@ impl Profile {
 impl Field {
     fn validate(&self) -> Result<()> {
         ensure!(!self.label.trim().is_empty(), "missing label");
+        ensure!(
+            self.dp.is_some() != self.zcl.is_some(),
+            "expected one datapoint or ZCL attribute"
+        );
+        if let Some(zcl) = &self.zcl {
+            ensure!(
+                matches!(
+                    self.kind,
+                    FieldKind::Number { .. }
+                        | FieldKind::BatteryHalfPercent
+                        | FieldKind::Enum { .. }
+                ) && matches!(zcl.data_type, types::UINT8 | types::UINT16 | types::INT16),
+                "unsupported ZCL field type"
+            );
+            ensure!(
+                zcl.report.is_none_or(|report| report.min <= report.max),
+                "invalid reporting interval"
+            );
+        }
         ensure!(
             !self.mqtt_on_off || matches!(self.kind, FieldKind::Binary { .. }),
             "MQTT on/off requires a binary field"
@@ -271,12 +339,16 @@ impl Field {
             }
             FieldKind::Enum { wire, options } => {
                 ensure!(!options.is_empty(), "empty enum");
+                ensure!(
+                    wire.is_some() == self.dp.is_some(),
+                    "only Tuya enums declare a wire type"
+                );
                 let mut labels = BTreeSet::new();
                 let mut raw = BTreeSet::new();
                 for option in options {
                     ensure!(
                         !option.value.is_empty()
-                            && wire.accepts(option.raw)
+                            && wire.is_none_or(|wire| wire.accepts(option.raw))
                             && raw.insert(option.raw)
                             && labels.insert(&option.value),
                         "duplicate or invalid enum option"
@@ -285,6 +357,16 @@ impl Field {
             }
             FieldKind::Bitmap | FieldKind::Text => {
                 ensure!(!self.writable, "this data type is read-only")
+            }
+            FieldKind::BatteryHalfPercent => {
+                ensure!(
+                    !self.writable
+                        && self
+                            .zcl
+                            .as_ref()
+                            .is_some_and(|zcl| zcl.data_type == types::UINT8),
+                    "battery percentage requires a read-only UINT8 ZCL attribute"
+                );
             }
             FieldKind::Schedule {
                 min,
@@ -302,15 +384,31 @@ impl Field {
     }
 
     fn compile(&'static self) -> Feature {
-        let source = |dp_type, conv| Source::Tuya {
-            dp: self.dp,
-            dp_type,
-            conv,
+        let source = |dp_type, conv| match &self.zcl {
+            Some(zcl) => Source::Attr {
+                cluster: zcl.cluster,
+                attr: zcl.attribute,
+                ty: zcl.data_type,
+                conv,
+                write: if self.writable {
+                    Write::Attribute
+                } else {
+                    Write::No
+                },
+                report: zcl.report,
+                manufacturer: None,
+            },
+            None => Source::Tuya {
+                dp: self.dp.expect("validated Tuya datapoint"),
+                dp_type,
+                conv,
+            },
         };
         let (kind, source) = match &self.kind {
             FieldKind::Number {
                 unit,
                 divisor,
+                invalid,
                 min,
                 max,
                 step,
@@ -329,7 +427,7 @@ impl Field {
                     dp_type::VALUE,
                     Conv::Number {
                         divisor: *divisor,
-                        invalid: None,
+                        invalid: *invalid,
                     },
                 ),
             ),
@@ -355,7 +453,10 @@ impl Field {
                     Kind::Enum {
                         values: &values.labels,
                     },
-                    source(wire.ty(), Conv::Enum(&values.raw)),
+                    source(
+                        wire.map_or(dp_type::VALUE, DiscreteWire::ty),
+                        Conv::Enum(&values.raw),
+                    ),
                 )
             }
             FieldKind::Bitmap => (
@@ -369,6 +470,10 @@ impl Field {
                 ),
             ),
             FieldKind::Text => (Kind::Text, source(dp_type::STRING, Conv::Text)),
+            FieldKind::BatteryHalfPercent => (
+                super::common::numeric("%", None, None, None),
+                source(dp_type::VALUE, Conv::BatteryHalfPercent),
+            ),
             FieldKind::Schedule {
                 min,
                 max,
@@ -381,7 +486,7 @@ impl Field {
                     step: *step,
                 },
                 Source::TuyaSchedule {
-                    dp: self.dp,
+                    dp: self.dp.expect("validated schedule datapoint"),
                     divisor: *divisor,
                 },
             ),
@@ -407,6 +512,13 @@ fn profile(device: &Device) -> Option<&'static Profile> {
                 })
                 .profile(device, true)
         })
+        .or_else(|| {
+            SONOFF_CATALOG
+                .get_or_init(|| {
+                    Catalog::parse(SONOFF.as_bytes()).expect("bundled SONOFF profiles are valid")
+                })
+                .profile(device, false)
+        })
 }
 
 pub(super) fn definition(device: &Device) -> Option<&'static Definition> {
@@ -423,7 +535,10 @@ pub(crate) fn tuya_endpoint(device: &Device) -> Option<u8> {
 
 pub(crate) fn mqtt_on_off(device: &Device, key: &str) -> bool {
     profile(device).is_some_and(|profile| {
-        profile.features.iter().any(|field| field.mqtt_on_off && field.key == key)
+        profile
+            .features
+            .iter()
+            .any(|field| field.mqtt_on_off && field.key == key)
     })
 }
 
@@ -455,6 +570,7 @@ pub fn load_local(data_dir: &Path) -> Result<Option<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn rejects_an_invalid_catalog_before_registering_its_profiles() {
@@ -463,5 +579,85 @@ mod tests {
         examples["profiles"][0]["features"][0]["kind"]["divisor"] = serde_json::json!(0);
         assert!(Catalog::parse(&serde_json::to_vec(&examples).unwrap()).is_err());
         assert!(Catalog::parse(br#"{"version":2,"profiles":[]}"#).is_err());
+
+        let mut sonoff: serde_json::Value = serde_json::from_str(SONOFF).unwrap();
+        sonoff["profiles"][0]["features"][0]["dp"] = json!(1);
+        assert!(Catalog::parse(&serde_json::to_vec(&sonoff).unwrap()).is_err());
+    }
+
+    #[test]
+    fn bundled_snzb_02p_preserves_the_compiled_definition() {
+        assert_sensor_parity("SNZB-02P", &super::super::sonoff::SNZB_02P);
+    }
+
+    #[test]
+    fn bundled_snzb_02d_preserves_the_compiled_definition() {
+        assert_sensor_parity("SNZB-02D", &super::super::sonoff::SNZB_02D);
+    }
+
+    fn assert_sensor_parity(model: &str, previous: &Definition) {
+        let mut device = Device::new("00:00:00:00:00:00:00:01".into(), 1);
+        device.model = Some(model.into());
+        let bundled = super::super::definition(&device).unwrap();
+        assert_eq!(bundled.vendor, previous.vendor);
+        assert_eq!(bundled.description, previous.description);
+        assert_eq!(bundled.name, previous.name);
+        assert_eq!(bundled.card, previous.card);
+        assert_eq!(bundled.binds, previous.binds);
+        assert_eq!(bundled.time_base, previous.time_base);
+        assert_eq!(bundled.tuya_time_since_2000, previous.tuya_time_since_2000);
+        assert_eq!(json!(bundled.features), json!(previous.features));
+        let source = |feature: &Feature| match feature.source {
+            Source::Attr {
+                cluster,
+                attr,
+                ty,
+                manufacturer,
+                write,
+                report,
+                ..
+            } => (cluster, attr, ty, manufacturer, write, report),
+            _ => panic!("{} must be a ZCL attribute", feature.key),
+        };
+        for (new, old) in bundled.features.iter().zip(previous.features) {
+            assert_eq!(source(new), source(old), "{}", new.key);
+            for raw in [-32768, -115, 0, 1, 2, 157, 199, 200, 254, 255, 2213, 65535] {
+                assert_eq!(new.decode_int(raw), old.decode_int(raw), "{}", new.key);
+            }
+            if new.access == super::super::Access::ReadWrite {
+                let payload = |feature: &Feature, value: serde_json::Value| {
+                    let (_, attr, ty, ..) = source(feature);
+                    let value = feature.validate(&device, value).unwrap();
+                    let bytes =
+                        crate::zcl::encode_int(ty, feature.encode(&value).unwrap()).unwrap();
+                    crate::zcl::write_attribute_payload(attr, ty, &bytes)
+                };
+                let values = match old.kind {
+                    Kind::Numeric {
+                        min: Some(min),
+                        max: Some(max),
+                        ..
+                    } => vec![json!(min), json!((min + max) / 2.0 + 0.35), json!(max)],
+                    Kind::Enum { values } => values.iter().map(|value| json!(value)).collect(),
+                    _ => panic!("unexpected writable sensor feature {}", new.key),
+                };
+                for value in values {
+                    assert_eq!(
+                        payload(new, value.clone()),
+                        payload(old, value),
+                        "{}",
+                        new.key
+                    );
+                }
+            }
+        }
+        assert_eq!(super::super::default_name(&device).as_deref(), Some(model));
+        device.manufacturer = Some("SONOFF".into());
+        assert!(std::ptr::eq(
+            super::super::definition(&device).unwrap(),
+            bundled
+        ));
+        device.model = None;
+        assert!(definition(&device).is_none());
     }
 }

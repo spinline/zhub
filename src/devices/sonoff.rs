@@ -37,7 +37,9 @@ const ON_OFF_BOOL: Conv = Conv::Bool { on: 1, off: 0 };
 
 // ---- SNZB-02P: temperature and humidity sensor ----
 
-pub static SNZB_02P: Definition = Definition {
+/// Original compiled definition for parity tests with the bundled profile.
+#[cfg(test)]
+pub(super) static SNZB_02P: Definition = Definition {
     fingerprint: &[Fingerprint::Model("SNZB-02P")],
     vendor: "SONOFF",
     description: "Temperature and humidity sensor",
@@ -71,7 +73,9 @@ pub static SNZB_02P: Definition = Definition {
 
 // ---- SNZB-02D: temperature and humidity sensor with screen ----
 
-pub static SNZB_02D: Definition = Definition {
+/// Original compiled definition for parity tests with the bundled profile.
+#[cfg(test)]
+pub(super) static SNZB_02D: Definition = Definition {
     fingerprint: &[Fingerprint::Model("SNZB-02D")],
     vendor: "SONOFF",
     description: "Temperature and humidity sensor with screen",

@@ -3601,20 +3601,12 @@ mod tests {
         assert_eq!(unknown.iter().map(|d| d.id).collect::<Vec<_>>(), [99]);
     }
 
-    #[test]
-    fn tuya_writes_use_the_datapoint_type() {
-        assert_eq!(tuya_datapoint(1, tuya::dp_type::BOOL, 1).unwrap(), tuya::Datapoint::bool(1, true));
-        assert_eq!(tuya_datapoint(2, tuya::dp_type::ENUM, 0).unwrap(), tuya::Datapoint::enumeration(2, 0));
-        assert_eq!(tuya_datapoint(16, tuya::dp_type::VALUE, 215).unwrap(), tuya::Datapoint::value(16, 215));
-        assert!(tuya_datapoint(45, tuya::dp_type::BITMAP, 0).is_err());
-    }
-
     #[tokio::test]
     async fn external_tuya_profiles_use_the_normal_read_and_write_paths() {
         let dir = std::env::temp_dir().join(format!("zhub-catalog-smoke-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("device-profiles.json"), include_bytes!("../profiles/radars.json")).unwrap();
-        assert_eq!(devices::catalog::load_local(&dir).unwrap(), Some(64));
+        std::fs::write(dir.join("device-profiles.json"), include_bytes!("../profiles/catalog.json")).unwrap();
+        assert_eq!(devices::catalog::load_local(&dir).unwrap(), Some(92));
 
         let mut sensor = device_with(&[tuya::CLUSTER]);
         sensor.model = Some("TS0601".into());
@@ -3737,18 +3729,22 @@ mod tests {
         assert_eq!(device.state["on"], json!(true));
         assert_tuya_catalog_write(&device, "on", json!(false), tuya::Datapoint::bool(16, false));
         assert!(!devices::catalog::query_on_announce(&device));
-        let relays: Json = serde_json::from_slice(include_bytes!("../profiles/relays.json")).unwrap();
+        let catalog: Json = serde_json::from_slice(include_bytes!("../profiles/catalog.json")).unwrap();
         let mut tested_relays = 0;
-        for profile in relays["profiles"].as_array().unwrap().iter().filter(|p| p.get("tuya_endpoint").is_some()) {
+        for profile in catalog["profiles"].as_array().unwrap().iter().filter(|p|
+            p.get("tuya_endpoint").is_some() && p["features"][0]["key"] == "state_l1"
+                && p["features"].as_array().unwrap().iter().all(|f| f["key"].as_str().unwrap().starts_with("state_l")))
+        {
             let manufacturer = profile["manufacturer"].as_str().unwrap();
             let count = profile["features"].as_array().unwrap().len();
-            assert!((2..=4).contains(&count));
+            assert!([2, 3, 4, 5, 8, 10, 12].contains(&count));
             device.state.clear();
             device.manufacturer = Some(manufacturer.into());
             assert_eq!(devices::features(&device).len(), count);
             assert_eq!(devices::catalog::tuya_endpoint(&device), Some(1));
             for (index, feature) in devices::features(&device).into_iter().enumerate() {
-                let dp = index as u8 + 1;
+                assert_eq!(feature.key, format!("state_l{}", index + 1));
+                let dp = if index < 6 { index as u8 + 1 } else { index as u8 - 6 + 0x65 };
                 let on = index % 2 == 0;
                 assert!(apply_tuya_datapoints(&mut device, &[tuya::Datapoint::bool(dp, on)]).is_empty());
                 assert_eq!(device.state[feature.key], json!(on));
@@ -3757,7 +3753,8 @@ mod tests {
             assert_eq!(device.state.len(), count);
             tested_relays += 1;
         }
-        assert_eq!(tested_relays, 18);
+        assert_eq!(tested_relays, 32);
+        check_timed_relay_profiles();
 
         for (manufacturer, name, pro) in [
             ("_TZE284_pzm3wab5", "ZX24", false),
@@ -3805,8 +3802,117 @@ mod tests {
                 assert_tuya_catalog_write(&device, "humidity_correction", json!(-10), tuya::Datapoint::value(111, -10));
             }
         }
+        check_environment_profiles();
         simulate_tuya_announce(&dir).await;
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn check_timed_relay_profiles() {
+        let mut device = device_with(&[tuya::CLUSTER]);
+        device.model = Some("TS0601".into());
+        for (manufacturer, channels, first_timer, power_by_channel) in [
+            ("_TZE28C1000000_f5efvtbv", 4, 7, true),
+            ("_TZE204_m9dzckna", 4, 7, true),
+            ("_TZE204_adlblwab", 8, 9, false),
+            ("_TZE284_adlblwab", 8, 9, false),
+        ] {
+            device.manufacturer = Some(manufacturer.into());
+            device.state.clear();
+            assert_eq!(devices::catalog::tuya_endpoint(&device), Some(1));
+            assert_eq!(devices::features(&device).len(), if power_by_channel { 12 } else { 17 });
+            for channel in 1..=channels {
+                let state = format!("state_l{channel}");
+                let timer = format!("countdown_l{channel}");
+                let dp = first_timer + channel - 1;
+                let report = [
+                    tuya::Datapoint::bool(channel, true),
+                    tuya::Datapoint::value(dp, i32::from(channel) * 10),
+                ];
+                assert!(apply_tuya_datapoints(&mut device, &report).is_empty());
+                assert_eq!(device.state[&state], json!(true));
+                assert_eq!(device.state[&timer], json!(f64::from(channel) * 10.0));
+                assert_tuya_catalog_write(&device, &state, json!(false), tuya::Datapoint::bool(channel, false));
+                assert_tuya_catalog_write(&device, &timer, json!(43200), tuya::Datapoint::value(dp, 43200));
+                let end = [tuya::Datapoint::bool(channel, false), tuya::Datapoint::value(dp, 0)];
+                assert!(apply_tuya_datapoints(&mut device, &end).is_empty());
+                assert_eq!(device.state[&state], json!(false));
+                assert_eq!(device.state[&timer], json!(0.0));
+                if power_by_channel {
+                    let option = format!("power_on_behavior_l{channel}");
+                    let dp = 13 + channel;
+                    assert!(apply_tuya_datapoints(&mut device, &[tuya::Datapoint::value(dp, 0)]).is_empty());
+                    assert_eq!(device.state[&option], json!("off"));
+                    assert_tuya_catalog_write(&device, &option, json!("previous"), tuya::Datapoint::value(dp, 2));
+                }
+            }
+            if !power_by_channel {
+                assert!(apply_tuya_datapoints(&mut device, &[tuya::Datapoint::enumeration(27, 2)]).is_empty());
+                assert_eq!(device.state["power_on_behavior"], json!("previous"));
+                assert_tuya_catalog_write(&device, "power_on_behavior", json!("on"), tuya::Datapoint::enumeration(27, 1));
+            }
+        }
+    }
+
+    fn check_environment_profiles() {
+        let mut device = device_with(&[tuya::CLUSTER]);
+        for (manufacturer, name, reports, expected) in [
+            ("_TZE284_rjjsib2d", "ZSN-03P", vec![
+                tuya::Datapoint::value(1, 213), tuya::Datapoint::value(2, 48),
+                tuya::Datapoint::value(3, 1), tuya::Datapoint::enumeration(9, 0),
+            ], json!({"temperature": 21.3, "humidity": 48.0, "battery_state": "medium", "temperature_unit": "celsius"})),
+            ("_TZE200_rbbx5mfq", "TS0601_illuminance_temperature_humidity_sensor_2", vec![
+                tuya::Datapoint::value(2, 300), tuya::Datapoint::value(6, -37), tuya::Datapoint::value(7, 624),
+            ], json!({"illuminance": 300.0, "temperature": -3.7, "humidity": 62.4})),
+            ("_TZE204_rbbx5mfq", "TS0601_illuminance_temperature_humidity_sensor_2", vec![
+                tuya::Datapoint::value(2, 301), tuya::Datapoint::value(6, 217), tuya::Datapoint::value(7, 626),
+            ], json!({"illuminance": 301.0, "temperature": 21.7, "humidity": 62.6})),
+            ("_TZE204_sxm7l9xa", "ZY-M100-S_1", vec![
+                tuya::Datapoint::enumeration(105, 1), tuya::Datapoint::value(109, 185), tuya::Datapoint::value(110, 5),
+            ], json!({"presence": true, "target_distance": 1.85, "fading_time": 0.5})),
+            ("_TZE204_e5m9c5hl", "WZ-M100-W", vec![
+                tuya::Datapoint::enumeration(105, 0), tuya::Datapoint::value(104, 70), tuya::Datapoint::value(107, 950),
+            ], json!({"presence": false, "illuminance": 70.0, "maximum_range": 9.5})),
+            ("_TZE204_laokfqwu", "WZ-M100", vec![
+                tuya::Datapoint::enumeration(1, 1), tuya::Datapoint::value(9, 185), tuya::Datapoint::value(105, 12),
+            ], json!({"presence": true, "target_distance": 1.85, "detection_delay": 1.2})),
+            ("_TZE284_d4h8j2n6", "ZP-301Z", vec![
+                tuya::Datapoint::enumeration(1, 1), tuya::Datapoint::value(14, 88), tuya::Datapoint::value(20, 60),
+            ], json!({"presence": true, "battery_value": 88.0, "illuminance": 60.0})),
+            ("B3876M9", "ZP-301Z", vec![
+                tuya::Datapoint::enumeration(1, 0), tuya::Datapoint::value(14, 87), tuya::Datapoint::value(100, 40),
+            ], json!({"presence": false, "battery_value": 87.0, "brightness_value": 40.0})),
+            ("_TZE284_8se38w3c", "TZ-ZT01_GA4", vec![
+                tuya::Datapoint::value(1, 210), tuya::Datapoint::value(38, -193), tuya::Datapoint::value(2, 45),
+            ], json!({"temperature": 21.0, "temperature_probe": -19.3, "humidity": 45.0})),
+            ("_TZE2841000000_8se38w3c", "TZ-ZT01_GA4", vec![
+                tuya::Datapoint::value(38, -161), tuya::Datapoint::value(3, 0),
+            ], json!({"temperature_probe": -16.1, "battery_state": "low"})),
+        ] {
+            device.model = Some(if name == "ZP-301Z" { "ZP-301Z" } else { "TS0601" }.into());
+            device.manufacturer = Some(manufacturer.into());
+            device.state.clear();
+            assert_eq!(devices::default_name(&device).as_deref(), Some(name));
+            assert_eq!(devices::card(&device), Card::Sensor);
+            let payload = tuya::data_request(2, &reports);
+            assert!(apply_tuya_datapoints(&mut device, &tuya::parse_datapoints(&payload)).is_empty());
+            assert_eq!(json!(device.state), expected);
+        }
+        for (model, manufacturer, key, requested, dp, raw) in [
+            ("TS0601", "_TZE284_rjjsib2d", "temperature_calibration", -1.7, 23, -17),
+            ("TS0601", "_TZE284_rjjsib2d", "humidity_calibration", -3.0, 24, -3),
+            ("TS0601", "_TZE204_sxm7l9xa", "fading_time", 0.5, 110, 5),
+            ("TS0601", "_TZE204_sxm7l9xa", "fading_time", 8.5, 110, 85),
+            ("TS0601", "_TZE204_sxm7l9xa", "fading_time", 1500.0, 110, 15000),
+            ("TS0601", "_TZE204_e5m9c5hl", "maximum_range", 9.5, 107, 950),
+            ("TS0601", "_TZE204_e5m9c5hl", "minimum_range", 0.15, 108, 15),
+            ("TS0601", "_TZE204_laokfqwu", "detection_delay", 1.2, 105, 12),
+            ("ZP-301Z", "B3876M9", "detection_cycle", 35.0, 104, 35),
+            ("ZP-301Z", "_TZE284_d4h8j2n6", "brightness_value", 60.0, 100, 60),
+        ] {
+            device.model = Some(model.into());
+            device.manufacturer = Some(manufacturer.into());
+            assert_tuya_catalog_write(&device, key, json!(requested), tuya::Datapoint::value(dp, raw));
+        }
     }
 
     async fn simulate_tuya_announce(dir: &std::path::Path) {
@@ -3859,7 +3965,7 @@ mod tests {
         sensor.interviewed = true;
         let mut relay = Device::new("02:00:00:00:00:00:00:02".into(), 0x2345);
         relay.model = Some("TS0601".into());
-        relay.manufacturer = Some("_TZE204_mexisfik".into());
+        relay.manufacturer = Some("_TZE204_dqolcpcp".into());
         relay.interviewed = true;
         relay.endpoints = [2, 1].map(|id| Endpoint {
             id, profile: HA_PROFILE, device_id: 0x0051, in_clusters: vec![tuya::CLUSTER], out_clusters: vec![],
@@ -3869,11 +3975,17 @@ mod tests {
         radar.manufacturer = Some("_TZE28C1000000_vosmoqsg".into());
         radar.interviewed = true;
         radar.endpoints = vec![relay.endpoints[1].clone()];
+        let mut timed = Device::new("02:00:00:00:00:00:00:04".into(), 0x4567);
+        timed.model = Some("TS0601".into());
+        timed.manufacturer = Some("_TZE204_adlblwab".into());
+        timed.interviewed = true;
+        timed.endpoints = vec![relay.endpoints[1].clone()];
         let saved = Persisted {
             devices: BTreeMap::from([
                 (sensor.ieee.clone(), sensor.clone()),
                 (relay.ieee.clone(), relay.clone()),
                 (radar.ieee.clone(), radar.clone()),
+                (timed.ieee.clone(), timed.clone()),
             ]),
             ..Persisted::default()
         };
@@ -3911,18 +4023,57 @@ mod tests {
         let payload = tuya::data_request(1, &[
             tuya::Datapoint::bool(1, true), tuya::Datapoint::bool(2, false),
             tuya::Datapoint::bool(3, true), tuya::Datapoint::bool(4, false),
+            tuya::Datapoint::bool(0x65, true), tuya::Datapoint::bool(0x66, false),
+            tuya::Datapoint::bool(0x68, true), tuya::Datapoint::bool(0x6a, false),
         ]);
         let frame = zcl::frame(zcl::FC_CLUSTER_SPECIFIC | zcl::FC_SERVER_TO_CLIENT | zcl::FC_DISABLE_DEFAULT_RESPONSE,
             3, tuya::cmd::DATA_REPORT, &payload);
         hub.handle_zcl(relay.nwk, 2, HUB_ENDPOINT, tuya::CLUSTER, &frame);
         assert!(hub.device(&relay.ieee).unwrap().state.is_empty());
         hub.handle_zcl(relay.nwk, 1, HUB_ENDPOINT, tuya::CLUSTER, &frame);
-        hub.set(&relay.ieee, "state_l4", json!(true)).await.unwrap();
+        hub.set(&relay.ieee, "state_l8", json!(true)).await.unwrap();
+        let command = json!({"state_l12": "ON"});
+        crate::mqtt::apply_to(&hub, crate::mqtt::ControlTarget::Device(&relay.ieee), command.as_object().unwrap().clone())
+            .await.unwrap();
         let state = hub.device(&relay.ieee).unwrap().state;
         assert_eq!(state["state_l1"], json!(true));
         assert_eq!(state["state_l2"], json!(false));
         assert_eq!(state["state_l3"], json!(true));
-        assert_eq!(state["state_l4"], json!(true));
+        assert_eq!(state["state_l4"], json!(false));
+        assert_eq!(state["state_l7"], json!(true));
+        assert_eq!(state["state_l8"], json!(true));
+        assert_eq!(state["state_l10"], json!(true));
+        assert_eq!(state["state_l12"], json!(true));
+
+        let payload = tuya::data_request(1, &[
+            tuya::Datapoint::bool(8, true), tuya::Datapoint::value(16, 0), tuya::Datapoint::enumeration(27, 2),
+        ]);
+        let frame = zcl::frame(zcl::FC_CLUSTER_SPECIFIC | zcl::FC_SERVER_TO_CLIENT | zcl::FC_DISABLE_DEFAULT_RESPONSE,
+            4, tuya::cmd::DATA_REPORT, &payload);
+        hub.handle_zcl(timed.nwk, 1, HUB_ENDPOINT, tuya::CLUSTER, &frame);
+        let mut events = hub.subscribe();
+        let invalid = json!({"countdown_l8": 50000, "state_l8": "OFF"});
+        assert!(crate::mqtt::apply_to(&hub, crate::mqtt::ControlTarget::Device(&timed.ieee), invalid.as_object().unwrap().clone()).await.is_err());
+        assert_eq!(hub.device(&timed.ieee).unwrap().state["state_l8"], json!(true));
+        let command = json!({"countdown_l8": 90, "state_l8": "OFF"});
+        crate::mqtt::apply_to(&hub, crate::mqtt::ControlTarget::Device(&timed.ieee), command.as_object().unwrap().clone())
+            .await.unwrap();
+        let first = std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+            Event::Device { device } if device.device.ieee == timed.ieee => Some(device.device.state),
+            _ => None,
+        }).unwrap();
+        assert_eq!(first["state_l8"], json!(false));
+        assert_eq!(first["countdown_l8"], json!(0.0));
+        let view = hub.devices().into_iter().find(|view| view.device.ieee == timed.ieee).unwrap();
+        let mqtt = crate::mqtt::device_payload(&view);
+        assert_eq!(mqtt["state_l8"], json!("OFF"));
+        assert_eq!(mqtt["countdown_l8"], json!(90.0));
+        assert_eq!(mqtt["power_on_behavior"], json!("previous"));
+        let exposes = crate::mqtt::exposes(&view);
+        let timer = exposes.iter().find(|field| field["property"] == "countdown_l8").unwrap();
+        assert_eq!(timer["value_max"], json!(43200.0));
+        assert_eq!(timer["endpoint"], json!("l8"));
+        assert_eq!(timer["access"], json!(3));
 
         let payload = tuya::data_request(1, &[tuya::Datapoint::enumeration(1, 1), tuya::Datapoint::bool(104, true)]);
         let frame = zcl::frame(zcl::FC_CLUSTER_SPECIFIC | zcl::FC_SERVER_TO_CLIENT | zcl::FC_DISABLE_DEFAULT_RESPONSE,
@@ -3966,6 +4117,14 @@ mod tests {
 
         let unix = time_read_response(&[0x0000], now, 0, TimeBase::Unix1970);
         assert_eq!(&unix[4..], &(now as u32).to_le_bytes());
+    }
+
+    #[test]
+    fn tuya_writes_use_the_datapoint_type() {
+        assert_eq!(tuya_datapoint(1, tuya::dp_type::BOOL, 1).unwrap(), tuya::Datapoint::bool(1, true));
+        assert_eq!(tuya_datapoint(2, tuya::dp_type::ENUM, 0).unwrap(), tuya::Datapoint::enumeration(2, 0));
+        assert_eq!(tuya_datapoint(16, tuya::dp_type::VALUE, 215).unwrap(), tuya::Datapoint::value(16, 215));
+        assert!(tuya_datapoint(45, tuya::dp_type::BITMAP, 0).is_err());
     }
 
     #[test]

@@ -33,6 +33,9 @@ const converters = {
   trueFalse0: (expose) => readOnlyBinary(expose, 0),
   trueFalse1: (expose) => readOnlyBinary(expose, 1),
   batteryState: (expose) => enumExpose(expose, "battery_state", "number", ["low", "medium", "high"]),
+  countdown: (expose) => numericExpose(expose, 1),
+  powerOnBehavior: (expose) => enumExpose(expose, "power_on_behavior", "number", ["off", "on", "previous"]),
+  powerOnBehaviorEnum: (expose) => enumExpose(expose, "power_on_behavior", "enum", ["off", "on", "previous"]),
   temperatureUnit: (expose) => enumExpose(expose, "temperature_unit", "number", ["celsius", "fahrenheit"]),
   temperatureUnitEnum: (expose) => enumExpose(expose, "temperature_unit", "enum", ["celsius", "fahrenheit"]),
 };
@@ -57,7 +60,7 @@ function readOnlyBinary(expose, on) {
 }
 
 function enumExpose(expose, key, wire, values) {
-  requireThat(expose.key === key, `enum converter on ${expose.key}`);
+  requireThat((expose.baseKey ?? expose.key) === key, `enum converter on ${expose.key}`);
   return enumeration(wire, values);
 }
 
@@ -110,29 +113,128 @@ function sharedRelayEndpoint(node) {
       "expected literal relay channels and endpoints");
     const channel = field.name.text;
     const endpoint = Number(field.initializer.text);
-    requireThat(/^l[1-4]$/.test(channel) && !channels.has(channel) && Number.isInteger(endpoint) && endpoint >= 1 && endpoint <= 240,
+    requireThat(/^l(?:[1-9]|1[0-2])$/.test(channel) && !channels.has(channel) && Number.isInteger(endpoint) && endpoint >= 1 && endpoint <= 240,
       `unsupported relay endpoint ${channel}`);
     channels.set(channel, endpoint);
   }
   const endpoints = new Set(channels.values());
-  requireThat(channels.size >= 2 && endpoints.size === 1, "expected two to four relays sharing one Tuya endpoint");
+  requireThat(channels.size >= 2 && endpoints.size === 1, "expected relays sharing one Tuya endpoint");
   return { channels, endpoint: endpoints.values().next().value };
 }
 
-function relayExpose(node, channels) {
+function endpointExpose(node) {
+  requireThat(ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+    && node.expression.name.text === "withEndpoint" && node.arguments.length === 1, "expected an expose with an endpoint");
+  return { factory: node.expression.expression, endpoint: node.arguments[0] };
+}
+
+function switchEndpoint(node) {
+  const { factory, endpoint } = endpointExpose(node);
+  requireThat((call(factory, "e.switch") || call(factory, "tuya.exposes.switch")) && factory.arguments.length === 0,
+    "expected an unmodified switch expose");
+  return endpoint;
+}
+
+function relayFeature(channel, channels) {
+  requireThat(channels.has(channel), `unsupported relay expose ${channel}`);
+  return { key: `state_${channel}`, label: `Relay ${channel.slice(1)}`, binary: true, writable: true };
+}
+
+function powerOnBehavior(node, channel) {
+  requireThat(ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+    && node.expression.name.text === "withAccess" && node.arguments.length === 1
+    && node.arguments[0].getText() === "ea.STATE_SET", "unsupported power-on behavior access");
+  const factory = node.expression.expression;
+  requireThat(call(factory, "e.power_on_behavior") && factory.arguments.length === (channel ? 1 : 0),
+    "unsupported power-on behavior expose");
+  if (channel) {
+    const values = items(factory.arguments[0], "power-on behavior values").map((value) => literal(value, "power-on behavior value"));
+    requireThat(values.length === 3 && values.join(",") === "off,on,previous", "unsupported power-on behavior values");
+  }
+  return {
+    baseKey: "power_on_behavior", key: channel ? `power_on_behavior_${channel}` : "power_on_behavior",
+    label: channel ? `Power-on behavior · Relay ${channel.slice(1)}` : "Power-on behavior",
+    writable: true, place: "config",
+  };
+}
+
+function relayExpose(node, channels, mappedChannel) {
   if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === "setAccess") {
     const [key, access] = node.arguments;
     requireThat(node.arguments.length === 2 && literal(key, "relay access property") === "state"
       && access.getText() === "ea.STATE_SET", "unsupported relay access");
     node = node.expression.expression;
   }
-  requireThat(ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
-    && node.expression.name.text === "withEndpoint" && node.arguments.length === 1, "expected a switch with a literal endpoint");
-  const channel = literal(node.arguments[0], "relay channel");
-  const factory = node.expression.expression;
-  requireThat((call(factory, "e.switch") || call(factory, "tuya.exposes.switch")) && factory.arguments.length === 0
-    && channels.has(channel), `unsupported relay expose ${channel}`);
-  return { key: `state_${channel}`, label: `Relay ${channel.slice(1)}`, binary: true, writable: true };
+  if (!mappedChannel && ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)
+    && node.expression.name.text === "withAccess") {
+    return powerOnBehavior(node);
+  }
+  const { factory, endpoint } = endpointExpose(node);
+  let channel;
+  if (mappedChannel) {
+    requireThat(ts.isIdentifier(endpoint) && endpoint.text === mappedChannel.parameter, "invalid mapped relay endpoint");
+    channel = mappedChannel.channel;
+  } else {
+    channel = literal(endpoint, "relay channel");
+  }
+  requireThat(channels.has(channel), `unsupported relay expose ${channel}`);
+  if (call(factory, "tuya.exposes.countdown") && factory.arguments.length === 0) {
+    return {
+      key: `countdown_${channel}`, label: `Countdown · Relay ${channel.slice(1)}`, writable: true, place: "config",
+      unit: "s", limits: { min: 0, max: 43200, step: 1 },
+      description: "Toggle the relay after the specified duration (one-time action)",
+    };
+  }
+  if (ts.isCallExpression(factory) && ts.isPropertyAccessExpression(factory.expression)
+    && factory.expression.name.text === "withAccess") {
+    return powerOnBehavior(factory, channel);
+  }
+  switchEndpoint(node);
+  return relayFeature(channel, channels);
+}
+
+function mappedRelayExposes(node, channels) {
+  const callNode = node.expression;
+  requireThat(ts.isCallExpression(callNode) && ts.isPropertyAccessExpression(callNode.expression)
+    && callNode.expression.name.text === "map" && callNode.arguments.length === 1, "unsupported mapped relay exposes");
+  const entries = items(callNode.expression.expression, "relay channels");
+  const map = callNode.arguments[0];
+  requireThat(ts.isArrowFunction(map) && !map.modifiers?.length && map.parameters.length === 1
+    && ts.isIdentifier(map.parameters[0].name) && !map.parameters[0].initializer && !map.parameters[0].dotDotDotToken,
+    "expected a relay generator over literal channels");
+  const parameter = map.parameters[0].name.text;
+  return entries.map((entry) => relayExpose(map.body, channels, { parameter, channel: literal(entry, "relay channel") }));
+}
+
+function relayExposes(nodes, channels) {
+  if (nodes.length !== 1 || !ts.isSpreadElement(nodes[0]) || !call(nodes[0].expression, "Array.from")) {
+    const features = nodes.flatMap((node) => ts.isSpreadElement(node)
+      ? mappedRelayExposes(node, channels) : [relayExpose(node, channels)]);
+    const switches = new Set(features.filter((feature) => feature.binary).map((feature) => feature.key));
+    requireThat(switches.size === channels.size, "missing relay expose");
+    return features;
+  }
+  // Match Zigbee2MQTT's fixed Array.from pattern without executing its code.
+  const generator = nodes[0].expression;
+  requireThat(call(generator, "Array.from") && generator.arguments.length === 2, "unsupported generated relay exposes");
+  const [lengthSpec, map] = generator.arguments;
+  const lengthNode = property(lengthSpec, "length");
+  requireThat(lengthSpec.properties?.length === 1 && lengthNode && ts.isNumericLiteral(lengthNode), "expected a literal relay count");
+  const count = Number(lengthNode.text);
+  requireThat(Number.isInteger(count) && count >= 2 && count <= channels.size, "invalid generated relay count");
+  requireThat(ts.isArrowFunction(map) && !map.modifiers?.length && map.parameters.length === 2
+    && map.parameters.every((param) => ts.isIdentifier(param.name) && !param.initializer && !param.dotDotDotToken),
+    "expected an indexed relay generator");
+  const index = map.parameters[1].name.text;
+  const template = switchEndpoint(map.body);
+  requireThat(ts.isTemplateExpression(template) && template.head.text === "l" && template.templateSpans.length === 1
+    && template.templateSpans[0].literal.text === "", "invalid generated relay channel");
+  const expression = template.templateSpans[0].expression;
+  requireThat(ts.isBinaryExpression(expression) && expression.operatorToken.kind === ts.SyntaxKind.PlusToken
+    && ts.isIdentifier(expression.left) && expression.left.text === index
+    && ts.isNumericLiteral(expression.right) && Number(expression.right.text) === 1, "invalid relay channel index");
+  // Some devices list trailing endpoint aliases with no exposed or mapped relay.
+  return Array.from({ length: count }, (_, i) => relayFeature(`l${i + 1}`, channels));
 }
 
 function standaloneExpose(node) {
@@ -219,8 +321,9 @@ function convert(definition, manufacturer, zigbeeModel) {
     ids.add(dp);
     datapoints.set(key, { dp, converter: converter.getText() });
   }
-  const features = items(property(definition, "exposes"), "exposes").map((node) => {
-    const expose = relays ? relayExpose(node, relays.channels) : standaloneExpose(node);
+  const nodes = items(property(definition, "exposes"), "exposes");
+  const profileExposes = relays ? relayExposes(nodes, relays.channels) : nodes.map(standaloneExpose);
+  const features = profileExposes.map((expose) => {
     const dp = datapoints.get(expose.key);
     requireThat(dp, `missing datapoint for ${expose.key}`);
     datapoints.delete(expose.key);
@@ -239,7 +342,6 @@ function convert(definition, manufacturer, zigbeeModel) {
     };
   });
   requireThat(datapoints.size === 0, `unhandled datapoints: ${[...datapoints.keys()].join(", ")}`);
-  requireThat(!relays || features.length === relays.channels.size, "missing relay expose");
   return {
     model: zigbeeModel,
     manufacturer,

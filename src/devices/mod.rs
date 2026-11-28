@@ -160,7 +160,8 @@ pub enum Write {
     ColorTemp,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Report {
     pub min: u16,
     pub max: u16,
@@ -431,14 +432,21 @@ impl Feature {
                     .and_then(|conv| conv.decode_int(preset.raw))
                     .context("the preset has no value")
             }
-            Kind::Numeric { step, unit, .. } => {
+            Kind::Numeric { min: step_start, step, unit, .. } => {
                 let Some(mut v) = value.as_f64().filter(|v| v.is_finite()) else {
                     bail!("{}: expected a number", self.label);
                 };
-                if let Some(step) = step {
-                    v = (v / step).round() * step;
-                }
                 let (min, max) = self.range(device);
+                if let Some(step) = step {
+                    // A Tuya setting can start between steps and still allow its exact maximum.
+                    let tuya = matches!(self.source, Source::Tuya { .. });
+                    let at_limit = tuya && [min, max].into_iter().flatten().any(|limit| (v - limit).abs() < 1e-9);
+                    if !at_limit {
+                        let start = if tuya { step_start.unwrap_or(0.0) } else { 0.0 };
+                        let offset = start - (start / step).round() * step;
+                        v = offset + ((v - offset) / step).round() * step;
+                    }
+                }
                 if min.is_some_and(|m| v < m - 1e-9) || max.is_some_and(|m| v > m + 1e-9) {
                     bail!(
                         "{} must be between {} and {} {unit}",
@@ -530,8 +538,6 @@ const DEFINITIONS: &[&Definition] = &[
     &philips::LWA017,
     &philips::LTA009,
     &philips::RDM001,
-    &sonoff::SNZB_02D,
-    &sonoff::SNZB_02P,
     &sonoff::TRVZB,
     &tuya::TS011F,
 ];

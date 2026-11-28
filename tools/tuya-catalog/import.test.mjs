@@ -78,6 +78,57 @@ test("imports independent relay datapoints only when channels share a physical e
     /relays sharing one Tuya endpoint/);
 });
 
+test("reads fixed-length relay generators and hexadecimal datapoints without evaluating TypeScript", () => {
+  const generated = [
+    'const device = {model: "Generated relays", description: "Test",',
+    'fingerprint: tuya.fingerprint("TS0601", ["_TZE_generated"]),',
+    'extend: [tuya.modernExtend.tuyaBase({dp: true})],',
+    'endpoint: () => ({l1: 1, l2: 1, l3: 1}),',
+    'exposes: [...Array.from({length: 2}, (_, i) => tuya.exposes.switch().withEndpoint(`l${i + 1}`))],',
+    'meta: {multiEndpoint: true, tuyaDatapoints: [[1, "state_l1", tuya.valueConverter.onOff], [0x65, "state_l2", tuya.valueConverter.onOff]]}};',
+  ].join("\n");
+  const [profile] = importProfiles(generated, empty, ["_TZE_generated"]).profiles;
+  assert.deepEqual(profile.features.map(({key, dp}) => [key, dp]), [["state_l1", 1], ["state_l2", 101]]);
+  for (const [invalid, message] of [
+    [generated.replace("length: 2", "length: size"), /literal relay count/],
+    [generated.replace("i + 1", "i + 2"), /invalid relay channel index/],
+    [generated.replace("l3: 1", "l3: 2"), /sharing one Tuya endpoint/],
+    [generated.replace("length: 2", "length: 3"), /missing datapoint for state_l3/],
+  ]) {
+    assert.throws(() => importProfiles(invalid, empty, ["_TZE_generated"]), message);
+  }
+});
+
+test("imports explicit channel countdowns and keeps power-on settings on their declared wire type", () => {
+  const relays = `
+    const device = {model: "Timed relays", description: "Test",
+      fingerprint: tuya.fingerprint("TS0601", ["_TZE_timed"]),
+      extend: [tuya.modernExtend.tuyaBase({dp: true})],
+      endpoint: () => ({l1: 1, l2: 1}),
+      exposes: [
+        ...["l1", "l2"].map((ep) => tuya.exposes.switch().withEndpoint(ep)),
+        tuya.exposes.countdown().withEndpoint("l2"),
+        e.power_on_behavior().withAccess(ea.STATE_SET),
+        ...["l1"].map((ep) => e.power_on_behavior(["off", "on", "previous"]).withAccess(ea.STATE_SET).withEndpoint(ep)),
+      ],
+      meta: {multiEndpoint: true, tuyaDatapoints: [
+        [1, "state_l1", tuya.valueConverter.onOff], [2, "state_l2", tuya.valueConverter.onOff],
+        [8, "countdown_l2", tuya.valueConverter.countdown],
+        [27, "power_on_behavior", tuya.valueConverter.powerOnBehaviorEnum],
+        [14, "power_on_behavior_l1", tuya.valueConverter.powerOnBehavior],
+      ]},
+    };`;
+  const [profile] = importProfiles(relays, empty, ["_TZE_timed"]).profiles;
+  const [, , timer, globalPower, channelPower] = profile.features;
+  assert.equal(timer.dp, 8);
+  assert.deepEqual(timer.kind, {type: "number", unit: "s", divisor: 1, min: 0, max: 43200, step: 1});
+  assert.equal(globalPower.kind.wire, "enum");
+  assert.equal(channelPower.kind.wire, "number");
+  assert.deepEqual(channelPower.kind.options, globalPower.kind.options);
+  assert.throws(() => importProfiles(relays.replace('off", "on", "previous', 'off", "on", "memory'), empty, ["_TZE_timed"]),
+    /unsupported power-on behavior values/);
+});
+
 test("preserves literal numeric settings and the MQTT values of explicit binary controls", () => {
   const radar = `
     const device = {

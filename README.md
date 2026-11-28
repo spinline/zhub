@@ -70,7 +70,7 @@ support; zhub trades that for a footprint that fits on a router.
 | Zigbee stack | [Ziggurat](https://github.com/zigpy/ziggurat) on the host; the dongle is only a radio | [zigbee-herdsman](https://github.com/Koenkk/zigbee-herdsman); the stack runs on the adapter |
 | Adapter firmware | OpenThread RCP (Spinel) on Silicon Labs EFR32, e.g. SONOFF ZBDongle-E | EmberZNet (Silicon Labs), Z-Stack (Texas Instruments), deCONZ (Dresden Elektronik); ZiGate, ZBOSS |
 | Network data | Kept by the host (`state.json`): reflashing or replacing the dongle needs no re-pairing | Kept on the adapter; backup and restore when changing adapters |
-| Supported devices | 12 built-in device identities + 64 optional [Tuya profiles](#tuya-device-support). Generic support based on standard Zigbee clusters is also available. | 5,798 devices from 608 vendors |
+| Supported devices | 12 built-in device identities + 92 optional [Tuya profiles](#tuya-device-support). Generic support based on standard Zigbee clusters is also available. | 5,798 devices from 608 vendors |
 | Web UI | Built in | Built in (separate frontend package) |
 | MQTT | Optional; Zigbee2MQTT topics, payloads and Home Assistant discovery | Required; the main interface |
 | Matter | Built-in bridge (optional build feature) | Not built in |
@@ -311,12 +311,22 @@ archive is kept as `.last-restore/before-restore.zip` beside the state file. A Z
 ZIP can be restored with Matter disabled. If the destination has Matter disabled, a
 restore leaves it disabled and keeps any Matter records included in the archive.
 
+## Built-in device profiles
+
+The bundled [SONOFF catalog](profiles/sonoff.json) defines the SNZB-02P and
+SNZB-02D. It includes measurements, calibration, feature descriptions and
+reporting defaults, along with display units and comfort settings for the
+SNZB-02D. Zhub reads these profiles directly from the binary.
+
 ## Tuya device support
 
-The [Tuya profile catalog](profiles/radars.json) contains 64 profiles for
-relays, environmental sensors and presence radars. Zhub matches each profile
-using the Zigbee model and manufacturer identifier. The catalog lists the
-exact identifiers and the features available for each.
+The [Tuya profile catalog](profiles/catalog.json) contains 92 profiles for
+relays with up to 12 channels, environmental sensors, presence radars and
+motion sensors with night lights. Zhub matches profiles by Zigbee model and
+manufacturer identifier.
+The catalog lists the exact identifiers and features for each profile.
+Relay profiles include per-channel countdowns and power-on behavior where
+the device exposes these settings.
 
 On the Zhub host, copy the catalog beside `state.json` as
 `device-profiles.json` and restart Zhub. If you maintain a custom catalog,
@@ -324,7 +334,7 @@ merge profiles by model and manufacturer before copying. On Keenetic, the
 default data directory is `/opt/var/lib/zhub`.
 
 ```sh
-cp profiles/radars.json /opt/var/lib/zhub/device-profiles.json
+cp profiles/catalog.json /opt/var/lib/zhub/device-profiles.json
 /opt/etc/init.d/S99zhub restart
 ```
 

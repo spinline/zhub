@@ -35,8 +35,19 @@ const CLIMATE_KEYS: &[&str] = &["temperature", "setpoint", "system_mode", "heati
 const BINARY_WORDS: &[(&str, &str, &str)] = &[("child_lock", "LOCK", "UNLOCK"), ("open_window", "ON", "OFF")];
 
 fn relay_channel(key: &str) -> Option<&str> {
-    let channel = key.strip_prefix("state_")?;
-    matches!(channel, "l1" | "l2" | "l3" | "l4").then_some(channel)
+    relay_endpoint(key.strip_prefix("state_")?)
+}
+
+fn relay_endpoint(channel: &str) -> Option<&str> {
+    matches!(channel, "l1" | "l2" | "l3" | "l4" | "l5" | "l6" | "l7" | "l8" | "l9" | "l10" | "l11" | "l12")
+        .then_some(channel)
+}
+
+fn relay_option(key: &str) -> Option<(&'static str, &str)> {
+    ["countdown", "power_on_behavior"].into_iter().find_map(|name| {
+        let channel = key.strip_prefix(name)?.strip_prefix('_')?;
+        Some((name, relay_endpoint(channel)?))
+    })
 }
 
 fn binary_words(key: &str, device: Option<&Device>) -> Option<(&'static str, &'static str)> {
@@ -1082,6 +1093,15 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
         if !f.description.is_empty() {
             expose["description"] = json!(f.description);
         }
+        if matches!(f.source, Source::Tuya { .. }) && f.access == Access::ReadWrite {
+            if let Some((name, endpoint)) = relay_option(f.key) {
+                expose["name"] = json!(name);
+                expose["endpoint"] = json!(endpoint);
+                expose["access"] = json!(3);
+            } else if f.key == "power_on_behavior" {
+                expose["access"] = json!(3);
+            }
+        }
         out.push(expose);
     }
     out.push(json!({"type": "numeric", "name": "linkquality", "property": "linkquality", "label": "Linkquality", "access": 1, "unit": "lqi", "value_min": 0, "value_max": 255}));
@@ -1329,6 +1349,18 @@ pub async fn apply_to(hub: &Arc<Hub>, destination: ControlTarget<'_>, mut comman
     } else {
         None
     };
+    let mut relay_countdowns = BTreeMap::new();
+    if let Some(device) = target {
+        for feature in &device.features {
+            let Some(("countdown", channel)) = relay_option(feature.key) else { continue };
+            let state_key = format!("state_{channel}");
+            if matches!(feature.source, Source::Tuya { .. }) && command.contains_key(&state_key)
+                && let Some(value) = command.remove(feature.key)
+            {
+                relay_countdowns.insert(state_key, (feature.key, feature.validate(&device.device, value)?));
+            }
+        }
+    }
     let light = light_target(&members).filter(|_| command.keys().any(|k| z2m_light::KEYS.contains(&k.as_str())));
     let (parts, rest, rest_first) = match &light {
         Some(t) => {
@@ -1351,7 +1383,15 @@ pub async fn apply_to(hub: &Arc<Hub>, destination: ControlTarget<'_>, mut comman
                 (Ok(_), None, None) => Ok(()),
             };
             match result {
-                Ok(()) => *done_any = true,
+                Ok(()) => {
+                    *done_any = true;
+                    if let (Some(device), Some((timer, duration))) = (target, relay_countdowns.get(&key))
+                        && let Err(error) = hub.set(&device.device.ieee, timer, duration.clone()).await
+                    {
+                        warn!("MQTT {name}/set {timer}: {error:#}");
+                        *last_error = Some(error);
+                    }
+                }
                 Err(e) => {
                     warn!("MQTT {name}/set {key}: {e:#}");
                     *last_error = Some(e);
@@ -1536,20 +1576,15 @@ mod tests {
     }
 
     #[test]
-    fn light_state_uses_zigbee2mqtt_names() {
-        let v = view("LTA009", json!({"on": true, "level": 138.0, "color_temp": 454.0, "action": "x"}));
-        let p = device_payload(&v);
-        assert_eq!(p["state"], "ON");
-        assert_eq!(p["brightness"], 138.0);
-        assert_eq!(p["color_mode"], "color_temp");
-        assert!(p.get("action").is_none());
-    }
-
-    #[test]
     fn relay_channels_have_separate_state_exposes_and_discovery_commands() {
-        let mut device = view("TS0601", json!({"state_l1": true, "state_l2": false, "state_l3": true, "state_l4": false}));
+        let mut device = view("TS0601", json!({
+            "state_l1": true, "state_l2": false, "state_l3": true, "state_l4": false,
+            "state_l10": false, "state_l12": true,
+        }));
         device.card = Card::Outlet;
-        device.features = ["state_l1", "state_l2", "state_l3", "state_l4"].into_iter().enumerate().map(|(i, key)| {
+        device.features = ["state_l1", "state_l2", "state_l3", "state_l4", "state_l5", "state_l6",
+            "state_l7", "state_l8", "state_l9", "state_l10", "state_l11", "state_l12"]
+            .into_iter().enumerate().map(|(i, key)| {
             Feature::new(key, key, Kind::Binary, Place::Card,
                 Source::Tuya { dp: i as u8 + 1, dp_type: crate::tuya::dp_type::BOOL, conv: devices::Conv::Bool { on: 1, off: 0 } })
         }).collect();
@@ -1558,18 +1593,24 @@ mod tests {
         assert_eq!(payload["state_l2"], "OFF");
         assert_eq!(payload["state_l3"], "ON");
         assert_eq!(payload["state_l4"], "OFF");
+        assert_eq!(payload["state_l10"], "OFF");
+        assert_eq!(payload["state_l12"], "ON");
         let exposed = exposes(&device);
         assert_eq!(exposed[1]["type"], "switch");
         assert_eq!(exposed[1]["endpoint"], "l2");
         assert_eq!(exposed[1]["features"][0]["property"], "state_l2");
         assert_eq!(exposed[3]["endpoint"], "l4");
         assert_eq!(exposed[3]["features"][0]["property"], "state_l4");
+        assert_eq!(exposed[11]["endpoint"], "l12");
+        assert_eq!(exposed[11]["features"][0]["property"], "state_l12");
         let discovery = device_discovery(&device, &cfg(), "zigbee2mqtt/relay");
-        assert_eq!(discovery.len(), 4);
+        assert_eq!(discovery.len(), 12);
         let second = discovery.iter().find(|(topic, _)| topic.ends_with("/state_l2/config")).unwrap().1;
         assert_eq!(second["payload_on"], r#"{"state_l2": true}"#);
         let fourth = discovery.iter().find(|(topic, _)| topic.ends_with("/state_l4/config")).unwrap().1;
         assert_eq!(fourth["payload_on"], r#"{"state_l4": true}"#);
+        let last = discovery.iter().find(|(topic, _)| topic.ends_with("/state_l12/config")).unwrap().1;
+        assert_eq!(last["payload_on"], r#"{"state_l12": true}"#);
         let fields = translate_rest(Map::from_iter([("state_l2".into(), json!("ON")), ("state_l3".into(), json!("OFF")), ("state_l4".into(), json!("ON"))]), None);
         assert_eq!(fields[0].0, "state_l2");
         assert_eq!(fields[0].1.as_ref().unwrap(), &json!(true));
@@ -1577,6 +1618,16 @@ mod tests {
         assert_eq!(fields[1].1.as_ref().unwrap(), &json!(false));
         assert_eq!(fields[2].0, "state_l4");
         assert_eq!(fields[2].1.as_ref().unwrap(), &json!(true));
+    }
+
+    #[test]
+    fn light_state_uses_zigbee2mqtt_names() {
+        let v = view("LTA009", json!({"on": true, "level": 138.0, "color_temp": 454.0, "action": "x"}));
+        let p = device_payload(&v);
+        assert_eq!(p["state"], "ON");
+        assert_eq!(p["brightness"], 138.0);
+        assert_eq!(p["color_mode"], "color_temp");
+        assert!(p.get("action").is_none());
     }
 
     #[test]
