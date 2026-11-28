@@ -396,6 +396,7 @@ pub const ZONE_TYPE: Feature = Feature::new(
 
 // ---- Thermostat cluster (0x0201) ----
 
+#[cfg(test)]
 pub mod thermostat {
     use super::*;
 

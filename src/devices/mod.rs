@@ -9,7 +9,8 @@
 pub mod catalog;
 pub mod common;
 pub mod philips;
-pub mod sonoff;
+#[cfg(test)]
+mod sonoff;
 pub mod tuya;
 
 use anyhow::{Context, Result, bail};
@@ -77,6 +78,7 @@ pub enum Kind {
 
 /// Conversion between a raw value and the feature value
 #[derive(Debug, Clone, Copy)]
+#[cfg_attr(test, derive(PartialEq))]
 pub enum Conv {
     /// raw / divisor; `invalid` is the raw value meaning "no reading"
     Number { divisor: f64, invalid: Option<i64> },
@@ -501,9 +503,11 @@ pub enum Card {
 }
 
 /// The epoch of the hub's Time cluster responses
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TimeBase {
     /// ZCL standard: seconds since 2000-01-01 UTC
+    #[default]
     Zigbee2000,
     /// Some devices (SONOFF TRVZB) expect Unix time
     Unix1970,
@@ -538,7 +542,6 @@ const DEFINITIONS: &[&Definition] = &[
     &philips::LWA017,
     &philips::LTA009,
     &philips::RDM001,
-    &sonoff::TRVZB,
     &tuya::TS011F,
 ];
 

@@ -287,6 +287,515 @@
           }
         }
       ]
+    },
+    {
+      "binds": [
+        32
+      ],
+      "card": "thermostat",
+      "description": "Zigbee thermostatic radiator valve",
+      "features": [
+        {
+          "description": "Current temperature measured on the device",
+          "key": "temperature",
+          "kind": {
+            "divisor": 100.0,
+            "invalid": -32768,
+            "max": null,
+            "min": null,
+            "step": null,
+            "type": "number",
+            "unit": "°C"
+          },
+          "label": "Local temperature",
+          "place": "card",
+          "zcl": {
+            "attribute": 0,
+            "cluster": 513,
+            "data_type": 41,
+            "report": {
+              "change": 10,
+              "max": 3600,
+              "min": 10
+            }
+          }
+        },
+        {
+          "description": "Temperature setpoint",
+          "key": "setpoint",
+          "kind": {
+            "divisor": 100.0,
+            "max": 35.0,
+            "min": 4.0,
+            "step": 0.5,
+            "type": "number",
+            "unit": "°C"
+          },
+          "label": "Heating setpoint",
+          "place": "card",
+          "writable": true,
+          "zcl": {
+            "attribute": 18,
+            "cluster": 513,
+            "data_type": 41,
+            "report": {
+              "change": 10,
+              "max": 3600,
+              "min": 0
+            }
+          }
+        },
+        {
+          "description": "Mode of this device",
+          "key": "system_mode",
+          "kind": {
+            "options": [
+              {
+                "raw": 0,
+                "value": "off"
+              },
+              {
+                "raw": 1,
+                "value": "auto"
+              },
+              {
+                "raw": 4,
+                "value": "heat"
+              }
+            ],
+            "type": "enum"
+          },
+          "label": "System mode",
+          "place": "card",
+          "writable": true,
+          "zcl": {
+            "attribute": 28,
+            "cluster": 513,
+            "data_type": 48,
+            "report": {
+              "change": 0,
+              "max": 3600,
+              "min": 0
+            }
+          }
+        },
+        {
+          "description": "The current running state: heating or idle",
+          "key": "heating",
+          "kind": {
+            "bit": 0,
+            "type": "bit"
+          },
+          "label": "Running state",
+          "place": "card",
+          "zcl": {
+            "attribute": 41,
+            "cluster": 513,
+            "data_type": 25,
+            "report": {
+              "change": 0,
+              "max": 3600,
+              "min": 0
+            }
+          }
+        },
+        {
+          "description": "Remaining battery in %, can take up to 24 hours before reported",
+          "key": "battery",
+          "kind": {
+            "type": "battery_half_percent"
+          },
+          "label": "Battery",
+          "place": "card",
+          "zcl": {
+            "attribute": 33,
+            "cluster": 1,
+            "data_type": 32,
+            "report": {
+              "change": 2,
+              "max": 21600,
+              "min": 3600
+            }
+          }
+        },
+        {
+          "description": "Offset to add/subtract to the local temperature",
+          "key": "temperature_calibration",
+          "kind": {
+            "divisor": 10.0,
+            "max": 12.7,
+            "min": -12.7,
+            "step": 0.2,
+            "type": "number",
+            "unit": "°C"
+          },
+          "label": "Local temperature calibration",
+          "place": "config",
+          "writable": true,
+          "zcl": {
+            "attribute": 16,
+            "cluster": 513,
+            "data_type": 40
+          }
+        },
+        {
+          "description": "Enables/disables physical input on the device",
+          "key": "child_lock",
+          "kind": {
+            "off": 0,
+            "on": 1,
+            "type": "binary"
+          },
+          "label": "Child lock",
+          "place": "config",
+          "writable": true,
+          "zcl": {
+            "attribute": 0,
+            "cluster": 64529,
+            "data_type": 16
+          }
+        },
+        {
+          "description": "Automatically turns off the radiator when local temperature drops by more than 1.5°C in 4.5 minutes.",
+          "key": "open_window",
+          "kind": {
+            "off": 0,
+            "on": 1,
+            "type": "binary"
+          },
+          "label": "Open window",
+          "place": "config",
+          "writable": true,
+          "zcl": {
+            "attribute": 24576,
+            "cluster": 64529,
+            "data_type": 16
+          }
+        },
+        {
+          "description": "Minimum temperature at which to automatically turn on the radiator, if system mode is off, to prevent pipes freezing.",
+          "key": "frost_protection_temperature",
+          "kind": {
+            "divisor": 100.0,
+            "max": 35.0,
+            "min": 4.0,
+            "step": 0.5,
+            "type": "number",
+            "unit": "°C"
+          },
+          "label": "Frost protection temperature",
+          "place": "config",
+          "writable": true,
+          "zcl": {
+            "attribute": 24578,
+            "cluster": 64529,
+            "data_type": 41
+          }
+        },
+        {
+          "description": "Valve open position (percentage) control. If the opening degree is set to 100%, the valve is fully open when it is opened. If the opening degree is set to 0%, the valve is fully closed when it is opened, and the default value is 100%. Note: only version v1.1.4 or higher is supported.",
+          "key": "valve_opening_degree",
+          "kind": {
+            "max": 100.0,
+            "min": 0.0,
+            "step": 1.0,
+            "type": "number",
+            "unit": "%"
+          },
+          "label": "Valve opening degree",
+          "place": "config",
+          "writable": true,
+          "zcl": {
+            "attribute": 24587,
+            "cluster": 64529,
+            "data_type": 32
+          }
+        },
+        {
+          "description": "Valve closed position (percentage) control. If the closing degree is set to 100%, the valve is fully closed when it is closed. If the closing degree is set to 0%, the valve is fully opened when it is closed, and the default value is 100%. Note: Only version v1.1.4 or higher is supported.",
+          "key": "valve_closing_degree",
+          "kind": {
+            "max": 100.0,
+            "min": 0.0,
+            "step": 1.0,
+            "type": "number",
+            "unit": "%"
+          },
+          "label": "Valve closing degree",
+          "place": "config",
+          "writable": true,
+          "zcl": {
+            "attribute": 24588,
+            "cluster": 64529,
+            "data_type": 32
+          }
+        },
+        {
+          "description": "Temperature control accuracy. The range is -0.2 ~ -1°C, with an interval of 0.2, and the default is -1. If the temperature control accuracy is selected as -1°C (default value) and the target temperature is 26 degrees, then TRVZB will close the valve when the room temperature reaches 26 degrees and open the valve at 25 degrees. If -0.4°C is chosen as the temperature control accuracy, then the valve will close when the room temperature reaches 26 degrees and open at 25.6 degrees. Note: Only version v1.3.0 or higher is supported.",
+          "key": "temperature_accuracy",
+          "kind": {
+            "divisor": 100.0,
+            "max": -0.2,
+            "min": -1.0,
+            "step": 0.2,
+            "type": "number",
+            "unit": "°C"
+          },
+          "label": "Temperature accuracy",
+          "place": "config",
+          "writable": true,
+          "zcl": {
+            "attribute": 24593,
+            "cluster": 64529,
+            "data_type": 41
+          }
+        },
+        {
+          "description": "Enable adaptive valve control using a PID algorithm. When enabled, \"Valve Opening Percentage\" and \"Temperature Accuracy\" are unavailable.",
+          "key": "smart_temperature_control",
+          "kind": {
+            "off": 0,
+            "on": 2,
+            "type": "binary"
+          },
+          "label": "Smart temperature control",
+          "place": "config",
+          "writable": true,
+          "zcl": {
+            "attribute": 24599,
+            "cluster": 64529,
+            "data_type": 24
+          }
+        },
+        {
+          "description": "Select the temperature source used for control. local_temperature: Uses the built-in sensor. remote_temperature: Uses the external temperature sensor. remote_source_offline: The external sensor is offline, so the device automatically uses the built-in sensor. When the external sensor reconnects, the device reports 0x03 and switches back to the external temperature sensor.",
+          "key": "temperature_sensor_select",
+          "kind": {
+            "options": [
+              {
+                "raw": 0,
+                "value": "local_temperature"
+              },
+              {
+                "raw": 1,
+                "value": "remote_temperature"
+              },
+              {
+                "raw": 2,
+                "value": "remote_source_offline"
+              },
+              {
+                "raw": 3,
+                "value": "remote_temperature"
+              }
+            ],
+            "type": "enum"
+          },
+          "label": "Temperature sensor",
+          "place": "config",
+          "writable": true,
+          "zcl": {
+            "attribute": 24590,
+            "cluster": 64529,
+            "data_type": 32
+          }
+        },
+        {
+          "description": "The value of an external temperature sensor. Note: synchronisation of this value with the external temperature sensor needs to happen outside of the hub.",
+          "key": "external_temperature_input",
+          "kind": {
+            "divisor": 100.0,
+            "max": 99.9,
+            "min": 0.0,
+            "step": 0.1,
+            "type": "number",
+            "unit": "°C"
+          },
+          "label": "External temperature",
+          "place": "config",
+          "writable": true,
+          "zcl": {
+            "attribute": 24589,
+            "cluster": 64529,
+            "data_type": 41
+          }
+        },
+        {
+          "description": "Boost mode: Activates maximum TRV temperature for a user-defined duration, enabling rapid heating. Timer Mode: Allows customization of temperature and duration for precise heating control. After the set duration, the system will return to its previous normal mode and temperature.",
+          "key": "temporary_mode_select",
+          "kind": {
+            "options": [
+              {
+                "raw": 0,
+                "value": "boost"
+              },
+              {
+                "raw": 1,
+                "value": "timer"
+              }
+            ],
+            "type": "enum"
+          },
+          "label": "Temporary mode",
+          "place": "config",
+          "writable": true,
+          "zcl": {
+            "attribute": 24596,
+            "cluster": 64529,
+            "data_type": 32
+          }
+        },
+        {
+          "description": "Boost Mode: Sets maximum TRV temperature for up to 180 minutes. Timer Mode: Customizes temperature and duration, up to 24 hours.",
+          "key": "temporary_mode_duration",
+          "kind": {
+            "divisor": 60.0,
+            "max": 1440.0,
+            "min": 0.0,
+            "step": 1.0,
+            "type": "number",
+            "unit": "min"
+          },
+          "label": "Temporary mode duration",
+          "place": "config",
+          "writable": true,
+          "zcl": {
+            "attribute": 24597,
+            "cluster": 64529,
+            "data_type": 35
+          }
+        },
+        {
+          "description": "In timer mode, the temperature can be set to 4-35 ℃.",
+          "key": "timer_mode_target_temp",
+          "kind": {
+            "divisor": 100.0,
+            "invalid": 0,
+            "max": 35.0,
+            "min": 4.0,
+            "step": 0.5,
+            "type": "number",
+            "unit": "°C"
+          },
+          "label": "Timer mode target temperature",
+          "place": "config",
+          "writable": true,
+          "zcl": {
+            "attribute": 24598,
+            "cluster": 64529,
+            "data_type": 41
+          }
+        },
+        {
+          "description": "The preset heating schedule to use when the system mode is set to \"auto\" (indicated with ⏲ on the TRV). Up to 6 transitions can be defined per day, where a transition is expressed in the format 'HH:mm/temperature', each separated by a space. The first transition for each day must start at 00:00 and the valid temperature range is 4-35°C (in 0.5°C steps). The temperature will be set at the time of the first transition until the time of the next transition, e.g. '00:00/20 10:00/25' will result in the temperature being set to 20°C at 00:00 until 10:00, when it will change to 25°C. The valve does not report its schedule, so the days show what was saved here.",
+          "key": "weekly_schedule",
+          "kind": {
+            "max": 35.0,
+            "max_transitions": 6,
+            "min": 4.0,
+            "step": 0.5,
+            "type": "weekly_schedule"
+          },
+          "label": "Weekly schedule",
+          "place": "config",
+          "writable": true
+        },
+        {
+          "description": "Number of steps used for calibration (no-load steps)",
+          "key": "idle_steps",
+          "kind": {
+            "max": null,
+            "min": null,
+            "step": null,
+            "type": "number",
+            "unit": ""
+          },
+          "label": "Idle steps",
+          "place": "diagnostic",
+          "zcl": {
+            "attribute": 24579,
+            "cluster": 64529,
+            "data_type": 33
+          }
+        },
+        {
+          "description": "Number of steps it takes to close the valve",
+          "key": "closing_steps",
+          "kind": {
+            "max": null,
+            "min": null,
+            "step": null,
+            "type": "number",
+            "unit": ""
+          },
+          "label": "Closing steps",
+          "place": "diagnostic",
+          "zcl": {
+            "attribute": 24580,
+            "cluster": 64529,
+            "data_type": 33
+          }
+        },
+        {
+          "description": "Valve opening limit voltage",
+          "key": "valve_opening_limit_voltage",
+          "kind": {
+            "max": null,
+            "min": null,
+            "step": null,
+            "type": "number",
+            "unit": "mV"
+          },
+          "label": "Valve opening limit voltage",
+          "place": "diagnostic",
+          "zcl": {
+            "attribute": 24581,
+            "cluster": 64529,
+            "data_type": 33
+          }
+        },
+        {
+          "description": "Valve closing limit voltage",
+          "key": "valve_closing_limit_voltage",
+          "kind": {
+            "max": null,
+            "min": null,
+            "step": null,
+            "type": "number",
+            "unit": "mV"
+          },
+          "label": "Valve closing limit voltage",
+          "place": "diagnostic",
+          "zcl": {
+            "attribute": 24582,
+            "cluster": 64529,
+            "data_type": 33
+          }
+        },
+        {
+          "description": "Valve motor running voltage",
+          "key": "valve_motor_running_voltage",
+          "kind": {
+            "max": null,
+            "min": null,
+            "step": null,
+            "type": "number",
+            "unit": "mV"
+          },
+          "label": "Valve motor running voltage",
+          "place": "diagnostic",
+          "zcl": {
+            "attribute": 24583,
+            "cluster": 64529,
+            "data_type": 33
+          }
+        }
+      ],
+      "model": "TRVZB",
+      "name": "Radiator valve",
+      "time_base": "unix1970",
+      "tuya_time_since_2000": false,
+      "vendor": "SONOFF"
     }
   ]
 }

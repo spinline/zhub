@@ -313,10 +313,11 @@ restore leaves it disabled and keeps any Matter records included in the archive.
 
 ## Built-in device profiles
 
-The bundled [SONOFF catalog](profiles/sonoff.json) defines the SNZB-02P and
-SNZB-02D. It includes measurements, calibration, feature descriptions and
-reporting defaults, along with display units and comfort settings for the
-SNZB-02D. Zhub reads these profiles directly from the binary.
+The bundled [SONOFF catalog](profiles/sonoff.json) covers the SNZB-02P and
+SNZB-02D sensors and the TRVZB radiator valve. It includes feature descriptions,
+measurements, calibration and reporting defaults. The TRVZB profile also defines
+external sensor selection, valve settings, boost and timer modes, and weekly
+schedule limits. Zhub reads these profiles directly from the binary.
 
 ## Tuya device support
 

@@ -46,6 +46,8 @@ struct Profile {
     tuya_endpoint: Option<u8>,
     #[serde(default)]
     binds: Vec<u16>,
+    #[serde(default)]
+    time_base: TimeBase,
     features: Vec<Field>,
     #[serde(skip)]
     compiled_features: OnceLock<Vec<Feature>>,
@@ -101,7 +103,7 @@ enum FieldKind {
         range_keys: Option<[String; 2]>,
     },
     Binary {
-        wire: DiscreteWire,
+        wire: Option<DiscreteWire>,
         on: u8,
         off: u8,
     },
@@ -112,6 +114,15 @@ enum FieldKind {
     Bitmap,
     Text,
     BatteryHalfPercent,
+    Bit {
+        bit: u8,
+    },
+    WeeklySchedule {
+        min: f64,
+        max: f64,
+        step: f64,
+        max_transitions: u8,
+    },
     Schedule {
         min: f64,
         max: f64,
@@ -186,8 +197,8 @@ impl Catalog {
             ensure!(
                 profile.manufacturer.is_some()
                     || (profile.vendor.is_some()
-                        && profile.features.iter().all(|feature| feature.zcl.is_some())),
-                "a model-only profile must declare its vendor and use ZCL attributes: {}",
+                        && profile.features.iter().all(|feature| feature.dp.is_none())),
+                "a model-only profile must declare its vendor and cannot use Tuya datapoints: {}",
                 profile.model
             );
             ensure!(
@@ -281,7 +292,7 @@ impl Profile {
                 .compiled_features
                 .get_or_init(|| self.features.iter().map(Field::compile).collect()),
             binds: &self.binds,
-            time_base: TimeBase::Zigbee2000,
+            time_base: self.time_base,
             tuya_time_since_2000: self.tuya_time_since_2000,
         })
     }
@@ -290,9 +301,13 @@ impl Profile {
 impl Field {
     fn validate(&self) -> Result<()> {
         ensure!(!self.label.trim().is_empty(), "missing label");
+        let weekly_schedule = matches!(self.kind, FieldKind::WeeklySchedule { .. });
         ensure!(
-            self.dp.is_some() != self.zcl.is_some(),
-            "expected one datapoint or ZCL attribute"
+            usize::from(self.dp.is_some())
+                + usize::from(self.zcl.is_some())
+                + usize::from(weekly_schedule)
+                == 1,
+            "expected one datapoint, ZCL attribute or weekly schedule"
         );
         if let Some(zcl) = &self.zcl {
             ensure!(
@@ -301,7 +316,20 @@ impl Field {
                     FieldKind::Number { .. }
                         | FieldKind::BatteryHalfPercent
                         | FieldKind::Enum { .. }
-                ) && matches!(zcl.data_type, types::UINT8 | types::UINT16 | types::INT16),
+                        | FieldKind::Binary { .. }
+                        | FieldKind::Bit { .. }
+                ) && matches!(
+                    zcl.data_type,
+                    types::UINT8
+                        | types::UINT16
+                        | types::INT16
+                        | types::UINT32
+                        | types::INT8
+                        | types::BOOL
+                        | types::ENUM8
+                        | types::BITMAP8
+                        | types::BITMAP16
+                ),
                 "unsupported ZCL field type"
             );
             ensure!(
@@ -333,7 +361,9 @@ impl Field {
             }
             FieldKind::Binary { wire, on, off } => {
                 ensure!(
-                    on != off && wire.accepts(*on) && wire.accepts(*off),
+                    wire.is_some() == self.dp.is_some()
+                        && on != off
+                        && wire.is_none_or(|wire| wire.accepts(*on) && wire.accepts(*off)),
                     "invalid binary values"
                 );
             }
@@ -350,7 +380,7 @@ impl Field {
                         !option.value.is_empty()
                             && wire.is_none_or(|wire| wire.accepts(option.raw))
                             && raw.insert(option.raw)
-                            && labels.insert(&option.value),
+                            && (self.zcl.is_some() || labels.insert(&option.value)),
                         "duplicate or invalid enum option"
                     );
                 }
@@ -366,6 +396,30 @@ impl Field {
                             .as_ref()
                             .is_some_and(|zcl| zcl.data_type == types::UINT8),
                     "battery percentage requires a read-only UINT8 ZCL attribute"
+                );
+            }
+            FieldKind::Bit { bit } => {
+                ensure!(
+                    !self.writable
+                        && self.zcl.as_ref().is_some_and(|zcl| {
+                            match zcl.data_type {
+                                types::BITMAP8 => *bit < 8,
+                                types::BITMAP16 => *bit < 16,
+                                _ => false,
+                            }
+                        }),
+                    "invalid read-only ZCL bitmap bit"
+                );
+            }
+            FieldKind::WeeklySchedule {
+                min,
+                max,
+                step,
+                max_transitions,
+            } => {
+                ensure!(
+                    self.writable && min <= max && *step > 0.0 && *max_transitions > 0,
+                    "invalid weekly schedule"
                 );
             }
             FieldKind::Schedule {
@@ -434,7 +488,7 @@ impl Field {
             FieldKind::Binary { wire, on, off } => (
                 Kind::Binary,
                 source(
-                    wire.ty(),
+                    wire.map_or(dp_type::BOOL, DiscreteWire::ty),
                     Conv::Bool {
                         on: i64::from(*on),
                         off: i64::from(*off),
@@ -442,12 +496,19 @@ impl Field {
                 ),
             ),
             FieldKind::Enum { wire, options } => {
-                let values = self.enum_values.get_or_init(|| EnumValues {
-                    labels: options.iter().map(|o| o.value.as_str()).collect(),
-                    raw: options
-                        .iter()
-                        .map(|o| (i64::from(o.raw), o.value.as_str()))
-                        .collect(),
+                let values = self.enum_values.get_or_init(|| {
+                    let mut seen = BTreeSet::new();
+                    EnumValues {
+                        labels: options
+                            .iter()
+                            .map(|o| o.value.as_str())
+                            .filter(|value| seen.insert(*value))
+                            .collect(),
+                        raw: options
+                            .iter()
+                            .map(|o| (i64::from(o.raw), o.value.as_str()))
+                            .collect(),
+                    }
                 });
                 (
                     Kind::Enum {
@@ -473,6 +534,24 @@ impl Field {
             FieldKind::BatteryHalfPercent => (
                 super::common::numeric("%", None, None, None),
                 source(dp_type::VALUE, Conv::BatteryHalfPercent),
+            ),
+            FieldKind::Bit { bit } => (
+                Kind::Binary,
+                source(dp_type::BITMAP, Conv::Bit(u32::from(*bit))),
+            ),
+            FieldKind::WeeklySchedule {
+                min,
+                max,
+                step,
+                max_transitions,
+            } => (
+                Kind::WeeklySchedule {
+                    min: *min,
+                    max: *max,
+                    step: *step,
+                    max_transitions: *max_transitions,
+                },
+                Source::ThermostatSchedule,
             ),
             FieldKind::Schedule {
                 min,
@@ -587,15 +666,20 @@ mod tests {
 
     #[test]
     fn bundled_snzb_02p_preserves_the_compiled_definition() {
-        assert_sensor_parity("SNZB-02P", &super::super::sonoff::SNZB_02P);
+        assert_profile_parity("SNZB-02P", &super::super::sonoff::SNZB_02P);
     }
 
     #[test]
     fn bundled_snzb_02d_preserves_the_compiled_definition() {
-        assert_sensor_parity("SNZB-02D", &super::super::sonoff::SNZB_02D);
+        assert_profile_parity("SNZB-02D", &super::super::sonoff::SNZB_02D);
     }
 
-    fn assert_sensor_parity(model: &str, previous: &Definition) {
+    #[test]
+    fn bundled_trvzb_preserves_the_compiled_definition() {
+        assert_profile_parity("TRVZB", &super::super::sonoff::TRVZB);
+    }
+
+    fn assert_profile_parity(model: &str, previous: &Definition) {
         let mut device = Device::new("00:00:00:00:00:00:00:01".into(), 1);
         device.model = Some(model.into());
         let bundled = super::super::definition(&device).unwrap();
@@ -615,11 +699,15 @@ mod tests {
                 manufacturer,
                 write,
                 report,
-                ..
-            } => (cluster, attr, ty, manufacturer, write, report),
+                conv,
+            } => (cluster, attr, ty, manufacturer, write, report, conv),
             _ => panic!("{} must be a ZCL attribute", feature.key),
         };
         for (new, old) in bundled.features.iter().zip(previous.features) {
+            if matches!(old.source, Source::ThermostatSchedule) {
+                assert!(matches!(new.source, Source::ThermostatSchedule));
+                continue;
+            }
             assert_eq!(source(new), source(old), "{}", new.key);
             for raw in [-32768, -115, 0, 1, 2, 157, 199, 200, 254, 255, 2213, 65535] {
                 assert_eq!(new.decode_int(raw), old.decode_int(raw), "{}", new.key);
@@ -639,7 +727,8 @@ mod tests {
                         ..
                     } => vec![json!(min), json!((min + max) / 2.0 + 0.35), json!(max)],
                     Kind::Enum { values } => values.iter().map(|value| json!(value)).collect(),
-                    _ => panic!("unexpected writable sensor feature {}", new.key),
+                    Kind::Binary => vec![json!(false), json!(true)],
+                    _ => panic!("unexpected writable feature {}", new.key),
                 };
                 for value in values {
                     assert_eq!(
@@ -651,7 +740,10 @@ mod tests {
                 }
             }
         }
-        assert_eq!(super::super::default_name(&device).as_deref(), Some(model));
+        assert_eq!(
+            super::super::default_name(&device).as_deref(),
+            Some(previous.name.unwrap_or(model))
+        );
         device.manufacturer = Some("SONOFF".into());
         assert!(std::ptr::eq(
             super::super::definition(&device).unwrap(),

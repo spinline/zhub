@@ -185,7 +185,7 @@ const SENSOR_SELECT_NAMES: &[&str] = &["local_temperature", "remote_temperature"
 const TEMPORARY_MODES: &[(i64, &str)] = &[(0, "boost"), (1, "timer")];
 const TEMPORARY_MODE_NAMES: &[&str] = &["boost", "timer"];
 
-pub static TRVZB: Definition = Definition {
+pub(super) static TRVZB: Definition = Definition {
     fingerprint: &[Fingerprint::Model("TRVZB")],
     vendor: "SONOFF",
     description: "Zigbee thermostatic radiator valve",
@@ -433,7 +433,7 @@ mod tests {
     #[test]
     fn trvzb_is_found_by_model_and_hides_on_off() {
         let device = trvzb();
-        assert!(std::ptr::eq(definition(&device).unwrap(), &TRVZB));
+        assert_eq!(definition(&device).unwrap().name, Some("Radiator valve"));
         let keys: Vec<_> = features(&device).iter().map(|f| f.key).collect();
         assert!(!keys.contains(&"on"));
         assert!(keys.contains(&"setpoint"));
@@ -441,7 +441,7 @@ mod tests {
 
     #[test]
     fn trvzb_system_mode_maps_heat_to_four() {
-        let mode = TRVZB.features.iter().find(|f| f.key == "system_mode").unwrap();
+        let mode = definition(&trvzb()).unwrap().features.iter().find(|f| f.key == "system_mode").unwrap();
         let Source::Attr { conv, .. } = mode.source else { panic!() };
         assert_eq!(conv.decode_int(4), Some(json!("heat")));
         assert_eq!(conv.encode(&json!("off")).unwrap(), 0);
@@ -449,15 +449,16 @@ mod tests {
 
     #[test]
     fn trvzb_diagnostics_are_read_only() {
-        let steps = TRVZB.features.iter().find(|f| f.key == "closing_steps").unwrap();
+        let features = definition(&trvzb()).unwrap().features;
+        let steps = features.iter().find(|f| f.key == "closing_steps").unwrap();
         assert_eq!(steps.access, Access::Read);
-        let lock = TRVZB.features.iter().find(|f| f.key == "child_lock").unwrap();
+        let lock = features.iter().find(|f| f.key == "child_lock").unwrap();
         assert_eq!(lock.access, Access::ReadWrite);
     }
 
     #[test]
     fn duration_is_stored_in_seconds() {
-        let duration = TRVZB.features.iter().find(|f| f.key == "temporary_mode_duration").unwrap();
+        let duration = definition(&trvzb()).unwrap().features.iter().find(|f| f.key == "temporary_mode_duration").unwrap();
         let Source::Attr { conv, .. } = duration.source else { panic!() };
         assert_eq!(conv.decode_int(1800), Some(json!(30.0)));
         assert_eq!(conv.encode(&json!(90)).unwrap(), 5400);
