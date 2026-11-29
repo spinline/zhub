@@ -36,6 +36,8 @@ pub(crate) struct ReleaseChanges {
     added: u64,
     changed: u64,
     removed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compatibility: Option<crate::devices::catalog::Compatibility>,
 }
 
 #[derive(Serialize)]
@@ -101,6 +103,9 @@ fn release_from_metadata(bytes: &[u8]) -> Result<Option<CatalogRelease>> {
         changes.version == version,
         "Catalog release version does not match its tag"
     );
+    if let Some(compatibility) = &changes.compatibility {
+        compatibility.check()?;
+    }
     Ok(Some(CatalogRelease {
         changes,
         checksum,

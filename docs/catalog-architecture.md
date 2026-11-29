@@ -165,40 +165,68 @@ the loader.
 
 The compiler translates a bounded subset of upstream white-light definitions
 including standard Identify-cluster trigger effects, brightness and color
-temperature. RGB/XY/HS, vendor effects, multi-endpoint behavior and meter
-scaling that depends on device attributes require separate mappings. Arbitrary
+temperature. RGB/XY/HS, vendor effects and multi-endpoint lights still
+require separate mappings. Arbitrary
 JavaScript and unknown spreads are rejected. Counts describe the features
 mapped by the compiler, with physical device testing tracked separately.
 
-## Compare raw Zigbee frames with Zigbee2MQTT
+## Compare incoming and outgoing Zigbee frames
 
-The release CI runs a differential suite with the npm-locked
-zigbee-herdsman-converters reference. Both sides receive the same frame bytes
-and use their normal ZCL or Tuya decoders and model matching. Zhub produces the
-actual MQTT state payload. The comparator removes only the duplicate native
-`on` and `level` keys when their MQTT aliases are present. It fails on any other
-difference and writes both payloads to `differential.json`. The current fixtures
-cover standard attributes, private EFEKTA attributes, lights, battery sentinel
-values and Tuya datapoints. The signed Tuya fixture pairs a declarative Zhub
-profile with the upstream converter's real signed scaling helper. These are
-offline tests of incoming frames.
+Build the reference from the exact catalog source commit. The upstream pnpm
+lockfile pins the converter and herdsman dependencies. Both the build and test
+verify the source revision, and the coverage report records the two package
+versions. A different source revision or changed dependency stops the run.
 
 ```sh
-npm ci --prefix tools/z2m-compiler/reference --ignore-scripts
-node tools/z2m-compiler/differential.mjs catalog-artifacts/device-catalog.zpc differential.json
+node tools/z2m-compiler/prepare-reference.mjs /path/to/upstream
+node tools/z2m-compiler/differential.mjs catalog-artifacts/device-catalog.zpc catalog-artifacts/differential.json /path/to/upstream
 ```
 
-The AST resolver accepts module-local constants, static spreads, numeric
-arithmetic and nested calls to local expression-bodied helpers. It resolves
-known ZCL datatype symbols from the Zigbee Herdsman import. It rejects cycles,
-computed property reads and unknown calls. It does not evaluate upstream
-TypeScript. Direct raw ZCL numeric writes require an explicit allowed range.
-The shared Tuya importer recognizes selected scaling and signed-value helpers.
+For incoming fixtures, the real converter and the hub consume the same bytes.
+The suite includes hand-written cases and representative frames generated from
+known standard catalog attributes. It compares the MQTT payload, excluding
+only duplicate native light keys when an MQTT alias is present.
 
-A read-only numeric field can use `kind.type = "transform"` with up to eight
-`operations`. `scale` computes multiply/divide plus offset, `bits` extracts a
-bounded field, `signed` interprets a bounded two's-complement value, and
-`if_equal` replaces or drops a matching value. Use `then: null` to drop a
-sentinel report. Tuya transforms accept VALUE or an explicitly declared
-`bitmap: true` wire type. Writes and reporting configuration still require
-reversible, typed mappings.
+Outgoing fixtures send the same MQTT values through the real toZigbee
+converter and Zhub's production MQTT plan or attribute/DP encoders. The mock
+endpoint serializes the actual reference payload with zigbee-herdsman.
+Comparison preserves the endpoint, cluster, frame type, command, manufacturer,
+command order and all payload bytes except the Tuya transaction sequence. The
+suite generates boundary inputs for selected writable numeric properties.
+Coverage is reported per fingerprint and property. It covers the selected fixtures,
+including simulated multi-message metering, and does not imply physical
+testing or complete per-profile coverage.
+
+## Writing declarative values
+
+A numeric `transform` is read-only unless the feature is writable and declares
+an independent `encode` sequence with explicit logical min/max bounds.
+Decode operations still use `operations`. Encode supports up to eight
+`inverse_scale`, `round`, `signed_bits`, `merge_bits` and `if_equal` steps.
+`merge_bits` preserves the surrounding bits of an explicitly supplied constant
+word. `then: null` in an encode condition rejects that input. Final integers
+must also fit the ZCL attribute or Tuya datapoint's native wire type. Existing
+enum tables continue to map symbolic values to typed integers.
+
+## Endpoint attributes, meters and IAS
+
+A catalog ZCL attribute can declare an endpoint ID in `zcl.endpoint`. Zhub
+uses it for incoming reports, reads, writes and reporting. The compiler
+handles explicitly named attributes on literal endpoint maps. The standard
+light and general Matter routing keep their existing device-level identity.
+
+The `electricity_meter` module accepts power, voltage, current, energy,
+frequency and power factor measurements. Each can use a configured fixed
+ratio or the standard Zigbee scale attributes. Zhub reads scale attributes
+before reading measurements and retains valid factors by endpoint and cluster.
+Missing or zero factors never produce measurements. Automatic mapping of
+reporting thresholds that must be scaled at interview remains under review.
+
+The `ias_zone` module maps basic alarm, tamper and battery bitmap flags to
+Zigbee2MQTT property names, including inverted contact alarms. Timer-based
+alarms and manufacturer-private flags remain outside automatic conversion.
+
+Catalog metadata version 2 records the minimum Zhub version, required
+capabilities, compiler revision and upstream commit. The release check reads
+compatibility before downloading; local install and rollback use the same
+metadata validation. Catalogs with legacy metadata are still readable.

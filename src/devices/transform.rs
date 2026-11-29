@@ -1,4 +1,4 @@
-//! Bounded, read-only numeric conversions for catalog attributes and datapoints.
+//! Bounded numeric conversions for catalog attributes and datapoints.
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 
@@ -94,9 +94,172 @@ pub(super) fn decode(operations: &[Operation], raw: i64) -> Option<f64> {
     Some(value)
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(PartialEq))]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum EncodeOperation {
+    InverseScale {
+        multiply: f64,
+        divide: f64,
+        offset: f64,
+    },
+    Round {
+        mode: Rounding,
+    },
+    SignedBits {
+        width: u8,
+    },
+    /// Insert into an explicit constant word. Never merge with guessed device state.
+    MergeBits {
+        base: u64,
+        offset: u8,
+        width: u8,
+    },
+    /// Null rejects a matched input.
+    IfEqual {
+        value: f64,
+        then: Option<f64>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[cfg_attr(test, derive(PartialEq))]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Rounding {
+    Nearest,
+    Floor,
+    Ceil,
+    Truncate,
+}
+
+pub(super) fn validate_encode(operations: &[EncodeOperation]) -> Result<()> {
+    ensure!(
+        (1..=8).contains(&operations.len()),
+        "encode requires one to eight operations"
+    );
+    for operation in operations {
+        match *operation {
+            EncodeOperation::InverseScale {
+                multiply,
+                divide,
+                offset,
+            } => ensure!(
+                multiply.is_finite()
+                    && multiply != 0.0
+                    && divide.is_finite()
+                    && divide != 0.0
+                    && offset.is_finite(),
+                "invalid inverse scale"
+            ),
+            EncodeOperation::SignedBits { width } => {
+                ensure!((1..=48).contains(&width), "invalid signed width")
+            }
+            EncodeOperation::MergeBits {
+                base,
+                offset,
+                width,
+            } => ensure!(
+                base < (1_u64 << 48) && width > 0 && u16::from(offset) + u16::from(width) <= 48,
+                "invalid bitfield write"
+            ),
+            EncodeOperation::IfEqual { value, then } => ensure!(
+                value.is_finite() && then.is_none_or(f64::is_finite),
+                "invalid conditional encode"
+            ),
+            EncodeOperation::Round { .. } => {}
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn encode(operations: &[EncodeOperation], input: f64) -> Result<i64> {
+    use anyhow::Context;
+    let mut value = input;
+    for operation in operations {
+        ensure!(value.is_finite(), "non-finite encode value");
+        value = match *operation {
+            EncodeOperation::InverseScale {
+                multiply,
+                divide,
+                offset,
+            } => (value - offset) * divide / multiply,
+            EncodeOperation::Round { mode } => match mode {
+                Rounding::Nearest => value.round(),
+                Rounding::Floor => value.floor(),
+                Rounding::Ceil => value.ceil(),
+                Rounding::Truncate => value.trunc(),
+            },
+            EncodeOperation::SignedBits { width } => {
+                let raw = integer(value).context("signed encoding requires an integer")?;
+                let sign = 1_i64 << (width - 1);
+                ensure!((-sign..sign).contains(&raw), "signed write overflow");
+                (raw & ((sign << 1) - 1)) as f64
+            }
+            EncodeOperation::MergeBits {
+                base,
+                offset,
+                width,
+            } => {
+                let raw = integer(value).context("bitfield encoding requires an integer")?;
+                let mask = (1_u64 << width) - 1;
+                ensure!(raw >= 0 && raw as u64 <= mask, "bitfield write overflow");
+                ((base & !(mask << offset)) | ((raw as u64) << offset)) as f64
+            }
+            EncodeOperation::IfEqual {
+                value: condition,
+                then,
+            } if condition == value => then.context("value rejected by encode condition")?,
+            EncodeOperation::IfEqual { .. } => value,
+        };
+    }
+    integer(value).context("encode did not produce a bounded integer")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_encode_preserves_bits_and_rejects_overflow() {
+        let ops = [
+            EncodeOperation::InverseScale {
+                multiply: 1.0,
+                divide: 10.0,
+                offset: 2.0,
+            },
+            EncodeOperation::Round {
+                mode: Rounding::Nearest,
+            },
+            EncodeOperation::SignedBits { width: 8 },
+            EncodeOperation::MergeBits {
+                base: 0xa000,
+                offset: 4,
+                width: 8,
+            },
+        ];
+        validate_encode(&ops).unwrap();
+        assert_eq!(encode(&ops, 1.0).unwrap(), 0xaf60);
+        assert!(encode(&ops, 50.0).is_err());
+        assert!(
+            encode(
+                &[EncodeOperation::IfEqual {
+                    value: 0.0,
+                    then: None
+                }],
+                0.0
+            )
+            .is_err()
+        );
+        assert!(
+            encode(
+                &[EncodeOperation::Round {
+                    mode: Rounding::Truncate
+                }],
+                f64::NAN
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn extracts_signed_fields_and_handles_sentinel_values() {

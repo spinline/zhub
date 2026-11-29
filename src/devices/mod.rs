@@ -10,6 +10,7 @@ pub mod catalog;
 pub mod common;
 mod native_extend;
 mod transform;
+pub(crate) mod meter;
 pub mod philips;
 #[cfg(test)]
 mod sonoff;
@@ -164,13 +165,18 @@ pub enum Conv {
     Bool { on: i64, off: i64 },
     /// A single bit (read-only)
     Bit(u32),
+    InvertedBit(u32),
     /// Raw value ↔ name; several raw values may map to one name, writes use the first
     Enum(&'static [(i64, &'static str)]),
     CatalogEnum(std::sync::Arc<[(i64, Shared<str>)]>),
     /// Battery in half-percent units; 0xFF means unknown
     BatteryHalfPercent,
     Illuminance,
-    Transform(std::sync::Arc<[transform::Operation]>),
+    Meter(meter::Scale),
+    Transform {
+        decode: std::sync::Arc<[transform::Operation]>,
+        encode: Option<std::sync::Arc<[transform::EncodeOperation]>>,
+    },
     Text,
 }
 
@@ -185,6 +191,7 @@ impl Conv {
             }
             Self::Bool { on, .. } => Some(Json::Bool(raw == on)),
             Self::Bit(bit) => Some(Json::Bool(raw >> bit & 1 == 1)),
+            Self::InvertedBit(bit) => Some(Json::Bool(raw >> bit & 1 == 0)),
             Self::Enum(map) => map
                 .iter()
                 .find(|(value, _)| *value == raw)
@@ -196,8 +203,8 @@ impl Conv {
                 1..=0xfffe => Some(round2(10_f64.powf((raw - 1) as f64 / 10_000.0))),
                 _ => None,
             },
-            Self::Transform(ref operations) => transform::decode(operations, raw).map(|value| json!(value)),
-            Self::Text => None,
+            Self::Transform { ref decode, .. } => transform::decode(decode, raw).map(|value| json!(value)),
+            Self::Meter(_) | Self::Text => None,
         }
     }
 
@@ -230,7 +237,9 @@ impl Conv {
                 let name = value.as_str().unwrap_or_default();
                 map.iter().find(|(_, label)| label == &name).map(|(raw, _)| *raw).with_context(|| format!("invalid option: {value}"))
             }
-            Self::Bit(_) | Self::BatteryHalfPercent | Self::Illuminance | Self::Transform(_) | Self::Text => bail!("this feature is read-only"),
+            Self::Transform { encode: Some(ref operations), .. } =>
+                transform::encode(operations, value.as_f64().context("expected a number")?),
+            Self::Meter(_) | Self::Bit(_) | Self::InvertedBit(_) | Self::BatteryHalfPercent | Self::Illuminance | Self::Transform { encode: None, .. } | Self::Text => bail!("this feature is read-only"),
         }
     }
 }
@@ -402,7 +411,7 @@ impl Source {
     const fn access(&self) -> Access {
         let writable = match self {
             Self::Attr { write, .. } => !matches!(write, Write::No),
-            Self::Tuya { conv, .. } => matches!(conv, Conv::Number { .. } | Conv::Bool { .. } | Conv::Enum(_) | Conv::CatalogEnum(_)),
+            Self::Tuya { conv, .. } => matches!(conv, Conv::Number { .. } | Conv::Bool { .. } | Conv::Enum(_) | Conv::CatalogEnum(_) | Conv::Transform { encode: Some(_), .. }),
             Self::TuyaSchedule { .. } | Self::ThermostatSchedule => true,
             Self::Command(_) => return Access::Write,
             Self::Actions(_) => false,
@@ -427,6 +436,8 @@ pub struct Feature {
     pub kind: Kind,
     pub access: Access,
     pub place: Place,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<u8>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     pub presets: &'static [Preset],
     #[serde(skip)]
@@ -442,8 +453,16 @@ impl Feature {
             kind,
             access: source.access(),
             place,
+            endpoint: None,
             presets: &[],
             source,
+        }
+    }
+
+    pub fn attribute_endpoint(&self, device: &Device, cluster: u16) -> Option<u8> {
+        match self.endpoint {
+            Some(id) => device.endpoints.iter().find(|ep| ep.id == id && ep.in_clusters.contains(&cluster)).map(|ep| ep.id),
+            None => device.endpoint_with(cluster),
         }
     }
 

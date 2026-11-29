@@ -54,6 +54,37 @@ struct Metadata {
     version: String,
     source_commit: String,
     license: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compatibility: Option<Compatibility>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compiler_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Compatibility {
+    schema_version: u8,
+    minimum_zhub_version: String,
+    required_capabilities: Vec<String>,
+}
+
+impl Compatibility {
+    pub(crate) fn check(&self) -> Result<()> {
+        let version = |text: &str| {
+            let mut parts = text.split('.');
+            let parsed = [parts.next()?.parse::<u32>().ok()?, parts.next()?.parse().ok()?,
+                parts.next()?.parse().ok()?];
+            if parts.next().is_some() { return None; }
+            Some(parsed)
+        };
+        ensure!(self.schema_version == 2, "unsupported catalog schema");
+        let minimum = version(&self.minimum_zhub_version).context("invalid minimum Zhub version")?;
+        ensure!(minimum <= version(env!("CARGO_PKG_VERSION")).expect("numeric Zhub version"),
+            "catalog requires Zhub {}", self.minimum_zhub_version);
+        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1")),
+            "catalog requires an unsupported capability");
+        Ok(())
+    }
 }
 
 impl Index {
@@ -136,6 +167,7 @@ struct ZclAttribute {
     cluster: u16,
     attribute: u16,
     data_type: u8,
+    endpoint: Option<u8>,
     report: Option<Report>,
     manufacturer: Option<u16>,
     #[serde(default)]
@@ -168,6 +200,7 @@ enum FieldKind {
     Transform {
         unit: String,
         operations: Vec<super::transform::Operation>,
+        encode: Option<Vec<super::transform::EncodeOperation>>,
         min: Option<f64>,
         max: Option<f64>,
         step: Option<f64>,
@@ -284,7 +317,7 @@ impl Profile {
                         && feature
                             .zcl
                             .as_ref()
-                            .is_none_or(|zcl| attributes.insert((zcl.cluster, zcl.attribute, zcl.manufacturer))),
+                            .is_none_or(|zcl| attributes.insert((zcl.cluster, zcl.attribute, zcl.manufacturer, zcl.endpoint))),
                     "duplicate feature, datapoint or attribute in {}: {}",
                     profile.model,
                     feature.key
@@ -294,16 +327,28 @@ impl Profile {
                     .with_context(|| format!("{}: {}", profile.model, feature.key))?;
             }
             let mut native = Vec::new();
+            let mut native_attrs = BTreeSet::new();
+            ensure!(profile.extends.iter().filter(|module| matches!(module, super::native_extend::NativeExtend::IasZone { .. })).count() <= 1,
+                "only one native IAS zone module is supported per profile");
             for extension in &profile.extends {
                 extension.validate()?;
                 extension.append(&mut native);
             }
             for feature in &native {
                 ensure!(keys.insert(feature.key.as_str()), "duplicate native feature {}", feature.key);
-                if let Source::Attr { cluster, attr, manufacturer, report, .. } = feature.source {
-                    ensure!(attributes.insert((cluster, attr, manufacturer)), "duplicate native attribute for {}", feature.key);
+                if let Source::Attr { cluster, attr, manufacturer, report, ref conv, .. } = feature.source {
+                    let key = (cluster, attr, manufacturer, feature.endpoint);
+                    let shared_ias = cluster == crate::zcl::cluster::IAS_ZONE && attr == 2
+                        && matches!(conv, Conv::Bit(_) | Conv::InvertedBit(_));
+                    ensure!(!attributes.contains(&key) && (native_attrs.insert(key) || shared_ias),
+                        "duplicate native attribute for {}", feature.key);
                     ensure!(report.is_none_or(|report| report.min <= report.max), "invalid native reporting for {}", feature.key);
                 }
+            }
+            attributes.extend(native_attrs);
+            for &(cluster, attr, manufacturer, endpoint) in &attributes {
+                ensure!(endpoint.is_none() || !attributes.contains(&(cluster, attr, manufacturer, None)),
+                    "explicit endpoint overlaps default endpoint for attribute {attr:#x}");
             }
             for feature in &profile.features {
                 if let FieldKind::Number {
@@ -361,6 +406,8 @@ impl Field {
             "expected one datapoint, ZCL attribute or weekly schedule"
         );
         if let Some(zcl) = &self.zcl {
+            ensure!(zcl.endpoint.is_none_or(|endpoint| (1..=240).contains(&endpoint)), "invalid ZCL endpoint");
+            ensure!(!zcl.on_off_command || zcl.endpoint.is_none(), "endpoint-specific light commands require a native command mapping");
             ensure!(
                 matches!(
                     self.kind,
@@ -444,8 +491,12 @@ impl Field {
                     );
                 }
             }
-            FieldKind::Transform { operations, bitmap, min, max, step, .. } => {
-                ensure!(!self.writable, "declarative transforms are read-only");
+            FieldKind::Transform { operations, encode, bitmap, min, max, step, .. } => {
+                ensure!(self.writable == encode.is_some(), "writable transforms require explicit encode rules");
+                if let Some(encode) = encode {
+                    ensure!(min.is_some() && max.is_some() && !bitmap, "writable transforms need explicit limits and a numeric wire");
+                    super::transform::validate_encode(encode)?;
+                }
                 ensure!(!bitmap || self.dp.is_some(), "bitmap flag applies only to Tuya datapoints");
                 ensure!(self.zcl.as_ref().is_none_or(|attr| attr.report.is_none()),
                     "reporting configuration requires a reversible attribute transform");
@@ -577,10 +628,10 @@ impl Field {
                 (Kind::Enum { values: EnumLabels::Owned(labels) },
                     source(wire.map_or(dp_type::VALUE, DiscreteWire::ty), Conv::CatalogEnum(raw)))
             }
-            FieldKind::Transform { unit, operations, bitmap, min, max, step } => (
+            FieldKind::Transform { unit, operations, encode, bitmap, min, max, step } => (
                 Kind::Numeric { unit: Shared::owned(unit.clone()), min: *min, max: *max, step: *step, range_keys: None },
                 source(if *bitmap { dp_type::BITMAP } else { dp_type::VALUE },
-                    Conv::Transform(operations.clone().into())),
+                    Conv::Transform { decode: operations.clone().into(), encode: encode.clone().map(Into::into) }),
             ),
             FieldKind::Illuminance => (
                 super::common::numeric("lx", None, None, None),
@@ -639,7 +690,7 @@ impl Field {
         let access = if self.writable { source.access() } else { super::Access::Read };
         Feature { key: Shared::owned(self.key), label: Shared::owned(self.label),
             description: Shared::owned(self.description), kind, source, place: self.place,
-            access, presets: &[] }
+            access, endpoint: self.zcl.as_ref().and_then(|zcl| zcl.endpoint), presets: &[] }
     }
 }
 
@@ -814,6 +865,15 @@ impl Catalog {
         let mut json = vec![0; metadata_len];
         file.read_exact_at(&mut json, 16)?;
         let metadata: Metadata = serde_json::from_slice(&json)?;
+        if let Some(compatibility) = &metadata.compatibility {
+            compatibility.check()?;
+            ensure!(metadata.compiler_revision.as_ref().is_some_and(|revision|
+                revision.len() == 12 && revision.bytes().all(|byte| byte.is_ascii_hexdigit())),
+                "invalid compiler revision");
+        } else {
+            ensure!(metadata.compiler_revision.is_none(), "compiler revision requires catalog compatibility metadata");
+        }
+
         ensure!(!metadata.version.is_empty() && metadata.source_commit.len() == 40
             && metadata.source_commit.bytes().all(|b| b.is_ascii_hexdigit())
             && !metadata.license.is_empty(), "incomplete catalog metadata");

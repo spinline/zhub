@@ -1475,7 +1475,7 @@ async fn run_light(hub: &Arc<Hub>, target: &Option<&DeviceView>, group: &Option<
 }
 
 /// Zigbee2MQTT's names and words for the hub's other features
-fn translate_rest(command: Map<String, Json>, device: Option<&Device>) -> Vec<(String, anyhow::Result<Json>)> {
+pub(crate) fn translate_rest(command: Map<String, Json>, device: Option<&Device>) -> Vec<(String, anyhow::Result<Json>)> {
     // Zigbee2MQTT's weekly_schedule_<day> keys become one schedule write, so the days that
     // share a schedule go out in one command (as Zigbee2MQTT batches them). The hub checks
     // the device's own limits; here only the text form is read.

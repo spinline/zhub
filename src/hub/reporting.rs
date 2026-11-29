@@ -68,7 +68,7 @@ pub(super) fn queue_missing_reporting_reads(
             continue;
         };
         if uses_polling(device, cluster)
-            || device.endpoint_with(cluster).is_none()
+            || feature.attribute_endpoint(device, cluster).is_none()
             || device.active_reporting.contains_key(feature.key.as_str())
             || device.unavailable_reporting.contains(feature.key.as_str())
         {
@@ -104,7 +104,7 @@ pub(super) fn reporting_fields(
         if uses_polling(device, cluster) {
             return None;
         }
-        let endpoint = device.endpoint_with(cluster)?;
+        let endpoint = feature.attribute_endpoint(device, cluster)?;
         let scale = zcl::is_analog(ty).then(|| match conv {
             devices::Conv::Number { divisor, .. } => *divisor,
             devices::Conv::BatteryHalfPercent => 2.0,
@@ -517,8 +517,8 @@ impl Hub {
         if uses_polling(&device, cluster) {
             bail!("this measurement uses periodic reads");
         }
-        let ep = device
-            .endpoint_with(cluster)
+        let ep = feature
+            .attribute_endpoint(&device, cluster)
             .context("the device does not have this cluster")?;
         Ok((device, ep, feature))
     }
@@ -579,7 +579,7 @@ impl Hub {
                         && matches(attribute, u64::from(attr), attribute_name)
                         && manufacturer == code.map(u64::from)
                         && payload.get("endpoint").is_none_or(|endpoint| {
-                            endpoint.as_u64() == device.endpoint_with(cluster).map(u64::from)
+                            endpoint.as_u64() == f.attribute_endpoint(&device, cluster).map(u64::from)
                         })
                 })
                 .context("unknown reporting attribute or endpoint")

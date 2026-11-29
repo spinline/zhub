@@ -117,6 +117,46 @@ function lightExtend(args) {
   return result;
 }
 
+function iasZone(args) {
+  check(Object.keys(args).every(key=>["zoneType","zoneAttributes","endpointId","invertAlarm","zoneStatusReporting"].includes(key)),
+    "IAS timers or private flags require review");
+  const {zoneType,zoneAttributes,endpointId,invertAlarm=false,zoneStatusReporting} = args;
+  const flags = ["alarm_1","alarm_2","battery_low","tamper"];
+  check(["generic","contact","occupancy","water_leak","smoke","carbon_monoxide","vibration"].includes(zoneType)
+    && Array.isArray(zoneAttributes) && zoneAttributes.length > 0 && new Set(zoneAttributes).size === zoneAttributes.length
+    && zoneAttributes.every(flag=>flags.includes(flag)), "unsupported IAS flags or zone type");
+  check(endpointId === undefined || (Number.isInteger(endpointId) && endpointId >= 1 && endpointId <= 240),
+    "invalid IAS endpoint");
+  check(typeof invertAlarm === "boolean", "invalid IAS alarm inversion");
+  check(zoneStatusReporting === undefined || typeof zoneStatusReporting === "boolean" ||
+    zoneStatusReporting && typeof zoneStatusReporting === "object" && !Array.isArray(zoneStatusReporting), "invalid zoneStatusReporting");
+  const report = zoneStatusReporting ? reporting({min:0,max:65000,change:0,
+    ...(zoneStatusReporting === true ? {} : zoneStatusReporting)}) : undefined;
+  return {type:"ias_zone",zone_type:zoneType,flags:zoneAttributes,endpoint:endpointId,invert_alarm:invertAlarm,report};
+}
+
+function electricityExtend(args) {
+  const keys = ["cluster", "configureReporting", "power", "voltage", "current", "energy", "acFrequency", "powerFactor"];
+  check(Object.keys(args).every(key => keys.includes(key)), "unsupported electricityMeter options");
+  const {cluster="both",configureReporting=true,power,voltage,current,energy,acFrequency=false,powerFactor=false} = args;
+  check(configureReporting === false, "electricityMeter needs scaled automatic reporting");
+  check(["both","electrical","metering"].includes(cluster), "unknown electricityMeter cluster");
+  check([power,voltage,current,energy].every(value => value === undefined || value === false) &&
+    [acFrequency,powerFactor].every(value => typeof value === "boolean"),
+    "electricityMeter fixed or custom scaling requires review");
+  check(cluster !== "metering" || power === false, "metering demand power requires a dedicated mapping");
+  const measurements = [];
+  if (cluster !== "metering") {
+    for (const [quantity,value] of [["power",power],["voltage",voltage],["current",current],
+      ["ac_frequency",acFrequency],["power_factor",powerFactor]]) {
+      if (value !== false) measurements.push({quantity});
+    }
+  }
+  if (cluster !== "electrical" && energy !== false) measurements.push({quantity:"energy"});
+  check(measurements.length > 0, "empty electricityMeter");
+  return {type:"electricity_meter",measurements};
+}
+
 export function standardProfile(definition, aliases, constants) {
   const extensions = property(definition, "extend");
   const allowed = new Set(["model", "vendor", "description", "fingerprint", "zigbeeModel", "extend"]);
@@ -124,7 +164,7 @@ export function standardProfile(definition, aliases, constants) {
   const resolver = staticResolver(constants);
   let identify = false, card = "sensor";
   const native = [];
-  const features = resolver.extensions(extensions).flatMap(({node:extension, scope}) => {
+  const parsed = resolver.extensions(extensions).map(({node:extension, scope}) => {
     check(ts.isCallExpression(extension) && extension.arguments.length <= 1, "unsupported Modern Extend expression");
     const {expression} = extension;
     const binding = ts.isPropertyAccessExpression(expression) ? expression.expression : expression;
@@ -133,6 +173,29 @@ export function standardProfile(definition, aliases, constants) {
       ? expression.name.text : ts.isIdentifier(expression) ? aliases.get(expression.text) : undefined;
     check(extensionName && extensionName !== "*", "unsupported Modern Extend expression");
     const input = extension.arguments.length ? resolver.value(extension.arguments[0], scope) : {};
+    return [extensionName,input];
+  });
+  const endpointSettings = parsed.filter(([name])=>name === "deviceEndpoints");
+  check(endpointSettings.length <= 1, "duplicate endpoint map");
+  const endpoints = endpointSettings[0]?.[1];
+  if (endpoints) {
+    check(Object.keys(endpoints).length === 1 && endpoints.endpoints && typeof endpoints.endpoints === "object" &&
+      !Array.isArray(endpoints.endpoints) && Object.keys(endpoints.endpoints).length > 0, "unsupported endpoint map");
+    const entries = Object.entries(endpoints.endpoints);
+    check(entries.every(([name,id]) => /^[a-z0-9][a-z0-9_]*$/.test(name) &&
+      Number.isInteger(id) && id >= 1 && id <= 240) &&
+      new Set(entries.map(([,id])=>id)).size === entries.length, "invalid endpoint map");
+  }
+  const features = parsed.flatMap(([extensionName,input]) => {
+    if (extensionName === "deviceEndpoints") return [];
+    if (extensionName === "iasZoneAlarm") {
+      native.push(iasZone(input));
+      return [];
+    }
+    if (extensionName === "electricityMeter") {
+      native.push(electricityExtend(input));
+      return [];
+    }
     if (extensionName === "battery") return batteryFeatures(input);
     if (extensionName === "onOff") {
       card = "outlet";
@@ -158,7 +221,7 @@ export function standardProfile(definition, aliases, constants) {
     const preset = Object.hasOwn(presets, extensionName) ? presets[extensionName] : null;
     check(preset || ["numeric", "binary", "enumLookup"].includes(extensionName), `unsupported Modern Extend ${extensionName}`);
     const args = { ...(preset && { access: "STATE_GET", ...preset }), ...input };
-    const allowed = new Set(["name", "label", "description", "cluster", "attribute", "unit", "scale", "access", "reporting", "valueMin", "valueMax", "valueStep", "entityCategory", "valueOn", "valueOff", "lookup", "zigbeeCommandOptions"]);
+    const allowed = new Set(["name", "label", "description", "cluster", "attribute", "unit", "scale", "access", "reporting", "valueMin", "valueMax", "valueStep", "entityCategory", "valueOn", "valueOff", "lookup", "zigbeeCommandOptions", "endpointNames", "endpointName"]);
     check(args && Object.keys(input).every(key => allowed.has(key)), "unsupported attribute option");
     const cluster = Object.hasOwn(clusters,args.cluster) ? clusters[args.cluster] : undefined;
     const command = args.zigbeeCommandOptions;
@@ -197,8 +260,20 @@ export function standardProfile(definition, aliases, constants) {
       kind = { type: "number", unit: args.unit ?? "", divisor: args.scale ?? 1,
         min: args.valueMin, max: args.valueMax, step: args.valueStep };
     }
-    return { key: args.name, label: args.label ?? args.name, description: args.description, place, writable, kind, zcl, mqtt_on_off };
+    const field = {key:args.name,label:args.label ?? args.name,description:args.description,place,writable,kind,zcl,mqtt_on_off};
+    const names = args.endpointNames ?? (typeof args.endpointName === "string" ? [args.endpointName] : args.endpointName);
+    check(args.endpointNames === undefined || args.endpointName === undefined, "ambiguous feature endpoint");
+    if (!endpoints) {
+      check(names === undefined, "named feature endpoints require deviceEndpoints");
+      return field;
+    }
+    check(Array.isArray(names) && names.length > 0 && new Set(names).size === names.length &&
+      names.every(name => typeof name === "string" && Object.hasOwn(endpoints.endpoints,name)),
+      "multi-endpoint attribute needs explicit known names");
+    return names.map(name=>({...field,key:`${field.key}_${name}`,label:`${field.label} (${name})`,
+      zcl:{...zcl,endpoint:endpoints.endpoints[name]}}));
   });
+  check(!endpoints || native.length === 0, "native commands with endpoints need an explicit mapping");
   check((features.length || native.length) && new Set(features.map(feature => feature.key)).size === features.length,
     "missing or duplicate feature names");
   return {card, features, ...(native.length && {extends:native})};

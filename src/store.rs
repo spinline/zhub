@@ -331,6 +331,9 @@ pub struct Device {
     /// Attributes that explicitly rejected a reading of the reporting configuration.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub unavailable_reporting: BTreeSet<String>,
+    /// Interviewed ZCL scale attributes, keyed by endpoint, cluster and attribute.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) metering_factors: BTreeMap<u64, u32>,
 }
 
 fn default_true() -> bool {
@@ -376,6 +379,7 @@ impl Device {
             initial_reporting: BTreeMap::new(),
             active_reporting: BTreeMap::new(),
             unavailable_reporting: BTreeSet::new(),
+            metering_factors: BTreeMap::new(),
         }
     }
 

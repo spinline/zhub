@@ -409,7 +409,7 @@ fn ota_file_version(payload: &[u8]) -> Option<u32> {
 }
 
 /// Applies ZCL attribute records to the device state through its definition's features
-fn apply_zcl_records(device: &mut Device, cluster_id: u16, manufacturer: Option<u16>, records: &[zcl::AttributeRecord]) {
+fn apply_zcl_records(device: &mut Device, endpoint: Option<u8>, cluster_id: u16, manufacturer: Option<u16>, records: &[zcl::AttributeRecord]) {
     if cluster_id == cluster::BASIC {
         for record in records {
             let text = record.value.as_ref().and_then(Value::as_str).filter(|s| !s.is_empty());
@@ -427,7 +427,23 @@ fn apply_zcl_records(device: &mut Device, cluster_id: u16, manufacturer: Option<
         }
     }
     // If the model was just learned the definition may have changed: fetch features now
-    for feature in devices::features(device) {
+    let features = devices::feature_snapshot(device);
+    if let Some(endpoint) = endpoint {
+        for feature in features.iter().filter(|feature| feature.endpoint.is_none_or(|id| id == endpoint)) {
+            let Source::Attr { cluster, conv: devices::Conv::Meter(scale), .. } = feature.source else { continue; };
+            if cluster != cluster_id { continue; }
+            if let Some(attributes) = scale.attributes() {
+                for record in records.iter().filter(|record| attributes.contains(&record.id)) {
+                    let key = devices::meter::factor_key(endpoint, cluster_id, record.id);
+                    match record.value.as_ref().and_then(Value::as_i64).and_then(|v| u32::try_from(v).ok()) {
+                        Some(value) => { device.metering_factors.insert(key, value); }
+                        None => { device.metering_factors.remove(&key); }
+                    }
+                }
+            }
+        }
+    }
+    for feature in features.iter() {
         let Source::Attr {
             cluster,
             attr,
@@ -439,7 +455,8 @@ fn apply_zcl_records(device: &mut Device, cluster_id: u16, manufacturer: Option<
             continue;
         };
         // A manufacturer-specific attribute id only means that attribute with the code
-        if cluster != cluster_id || code.is_some_and(|code| manufacturer != Some(code)) {
+        if cluster != cluster_id || code.is_some_and(|code| manufacturer != Some(code))
+            || feature.endpoint.is_some_and(|id| Some(id) != endpoint) {
             continue;
         }
         let precision = match (device.model.as_deref(), feature.key.as_str()) {
@@ -450,7 +467,10 @@ fn apply_zcl_records(device: &mut Device, cluster_id: u16, manufacturer: Option<
         for record in records.iter().filter(|r| r.id == attr) {
             let decoded = match &record.value {
                 Some(Value::Str(text)) => conv.decode_text(text),
-                Some(value) => value.as_i64().and_then(|raw| feature.decode_int(raw)),
+                Some(value) => value.as_i64().and_then(|raw| match conv {
+                    devices::Conv::Meter(scale) => scale.decode(device, endpoint?, cluster, raw).map(|value| json!(value)),
+                    _ => feature.decode_int(raw),
+                }),
                 None => None,
             };
             if let Some(mut decoded) = decoded {
@@ -479,7 +499,7 @@ fn apply_tuya_datapoints<'a>(device: &mut Device, datapoints: &'a [tuya::Datapoi
         }
         for feature in matching {
             let value = match feature.source {
-                Source::Tuya { dp_type, conv: devices::Conv::Transform(_), .. } if dp_type != dp.ty => None,
+                Source::Tuya { dp_type, conv: devices::Conv::Transform { .. }, .. } if dp_type != dp.ty => None,
                 Source::Tuya { ref conv, .. } => match dp.as_int() {
                     Some(raw) => feature.decode_int(raw),
                     None => conv.decode_text(&String::from_utf8_lossy(&dp.data)),
@@ -503,6 +523,20 @@ fn tuya_datapoint(id: u8, dp_type: u8, raw: i64) -> Result<tuya::Datapoint> {
         tuya::dp_type::VALUE => tuya::Datapoint::value(id, i32::try_from(raw).context("value does not fit")?),
         other => bail!("Tuya datapoint type {other} cannot be written"),
     })
+}
+
+/// Prepare the exact foundation write used by both immediate and queued writes.
+fn attribute_write_frame(device: &Device, feature: &Feature, value: &Json) -> Result<(u8, CommandFrame)> {
+    let Source::Attr { cluster, attr, ty, manufacturer, write: Write::Attribute, .. } = feature.source else {
+        bail!("not a writable attribute");
+    };
+    let raw = feature.encode(value)?;
+    let bytes = zcl::encode_int(ty, raw).context("the value does not fit the attribute type")?;
+    let ep = feature.attribute_endpoint(device, cluster).context("the device lacks the attribute endpoint")?;
+    Ok((ep, CommandFrame {
+        cluster, manufacturer, command: zcl::cmd::WRITE_ATTRIBUTES,
+        payload: zcl::write_attribute_payload(attr, ty, &bytes),
+    }))
 }
 
 fn tuya_endpoint(device: &Device) -> Option<u8> {
@@ -852,9 +886,15 @@ impl Hub {
         let device = self.device(ieee).context("device not found")?;
         let feature = devices::features(&device).into_iter().find(|f| f.key == key).with_context(|| format!("unknown feature: {key}"))?;
         match feature.source {
-            Source::Attr { cluster, attr, manufacturer, .. } => {
-                let ep = device.endpoint_with(cluster).context("the device does not have this cluster")?;
-                self.read_attributes(device.nwk, ep, cluster, manufacturer, &[attr]).await.map(drop)
+            Source::Attr { cluster, attr, manufacturer, ref conv, .. } => {
+                let ep = feature.attribute_endpoint(&device, cluster).context("the device does not have this attribute endpoint")?;
+                if let devices::Conv::Meter(scale) = conv
+                    && let Some(factors) = scale.attributes()
+                {
+                    self.read_attributes(device.nwk, ep, cluster, manufacturer, &[factors[0], factors[1], attr]).await.map(drop)
+                } else {
+                    self.read_attributes(device.nwk, ep, cluster, manufacturer, &[attr]).await.map(drop)
+                }
             }
             Source::Tuya { .. } if feature.access != devices::Access::Write => {
                 // MQTT republishes known state. Only query the MCU if the datapoint is missing.
@@ -1472,13 +1512,13 @@ impl Hub {
                 }
                 zcl::cmd::REPORT_ATTRIBUTES => {
                     if let Some(ieee) = &ieee {
-                        self.apply_records(ieee, cluster_id, header.manufacturer, &zcl::parse_report(payload));
+                        self.apply_records(ieee, src_ep, cluster_id, header.manufacturer, &zcl::parse_report(payload));
                     }
                     self.default_response(source, src_ep, cluster_id, &header);
                 }
                 zcl::cmd::READ_ATTRIBUTES_RSP => {
                     if let Some(ieee) = &ieee {
-                        self.apply_records(ieee, cluster_id, header.manufacturer, &zcl::parse_read_response(payload));
+                        self.apply_records(ieee, src_ep, cluster_id, header.manufacturer, &zcl::parse_read_response(payload));
                     }
                 }
                 _ => {}
@@ -1553,7 +1593,7 @@ impl Hub {
                             status: zcl::STATUS_SUCCESS,
                             value: Some(Value::Uint(u64::from(status))),
                         };
-                        self.apply_records(ieee, cluster::IAS_ZONE, None, &[record]);
+                        self.apply_records(ieee, src_ep, cluster::IAS_ZONE, None, &[record]);
                     }
                     self.default_response(source, src_ep, cluster_id, &header);
                 }
@@ -1740,8 +1780,8 @@ impl Hub {
         self.send(nwk, HA_PROFILE, tuya::CLUSTER, HUB_ENDPOINT, ep, frame, true)
     }
 
-    fn apply_records(&self, ieee: &str, cluster_id: u16, manufacturer: Option<u16>, records: &[zcl::AttributeRecord]) {
-        self.update_device(ieee, |device| apply_zcl_records(device, cluster_id, manufacturer, records));
+    fn apply_records(&self, ieee: &str, endpoint: u8, cluster_id: u16, manufacturer: Option<u16>, records: &[zcl::AttributeRecord]) {
+        self.update_device(ieee, |device| apply_zcl_records(device, Some(endpoint), cluster_id, manufacturer, records));
     }
 
     fn default_response(&self, nwk: u16, ep: u8, cluster_id: u16, header: &zcl::Header) {
@@ -2121,8 +2161,8 @@ impl Hub {
         let features = devices::features(&device);
 
         // Manufacturer-specific attributes go in requests of their own
-        let mut reports: BTreeMap<(u16, Option<u16>), Vec<(String, ReportConfig)>> = BTreeMap::new();
-        let mut reads: BTreeMap<(u16, Option<u16>), Vec<u16>> = BTreeMap::new();
+        let mut reports: BTreeMap<(u8, u16, Option<u16>), Vec<(String, ReportConfig)>> = BTreeMap::new();
+        let mut reads: BTreeMap<(u8, u16, Option<u16>), Vec<u16>> = BTreeMap::new();
         for feature in &features {
             let Source::Attr {
                 cluster,
@@ -2130,19 +2170,28 @@ impl Hub {
                 ty,
                 report,
                 manufacturer,
+                ref conv,
                 ..
             } = feature.source
             else {
                 continue;
             };
-            let attrs = reads.entry((cluster, manufacturer)).or_default();
+            let Some(endpoint) = feature.attribute_endpoint(&device, cluster) else { continue; };
+            let attrs = reads.entry((endpoint, cluster, manufacturer)).or_default();
+            if let devices::Conv::Meter(scale) = conv
+                && let Some(factors) = scale.attributes()
+            {
+                for factor in factors {
+                    if !attrs.contains(&factor) { attrs.insert(0, factor); }
+                }
+            }
             if !attrs.contains(&attr) {
                 attrs.push(attr);
             }
             if let Some(report) = report
                 && !reporting::uses_polling(&device, cluster)
             {
-                reports.entry((cluster, manufacturer)).or_default().push((feature.key.to_string(), ReportConfig {
+                reports.entry((endpoint, cluster, manufacturer)).or_default().push((feature.key.to_string(), ReportConfig {
                     attribute: attr,
                     ty,
                     min_interval: device.reporting.get(feature.key.as_str()).map_or(report.min, |r| r.minimum_report_interval),
@@ -2153,10 +2202,7 @@ impl Hub {
         }
 
         let mut bound = HashSet::new();
-        for (&(cluster_id, manufacturer), entries) in &reports {
-            let Some(ep) = device.endpoint_with(cluster_id) else {
-                continue;
-            };
+        for (&(ep, cluster_id, manufacturer), entries) in &reports {
             if !device.interviewed {
                 let ids: Vec<_> = entries.iter()
                     .filter(|(key, _)| !device.initial_reporting.contains_key(key.as_str()))
@@ -2181,7 +2227,7 @@ impl Hub {
                     }
                 }
             }
-            if bound.insert(cluster_id) {
+            if bound.insert((ep, cluster_id)) {
                 self.bind(ieee, nwk, device_ieee, ep, cluster_id).await;
             }
             let configs: Vec<_> = entries.iter().map(|(_, config)| *config).collect();
@@ -2225,10 +2271,7 @@ impl Hub {
             self.enroll(ieee, nwk, ep).await;
         }
 
-        for ((cluster_id, manufacturer), attrs) in reads {
-            let Some(ep) = device.endpoint_with(cluster_id) else {
-                continue;
-            };
+        for ((ep, cluster_id, manufacturer), attrs) in reads {
             for chunk in attrs.chunks(READ_CHUNK) {
                 if let Err(e) = self.read_attributes(nwk, ep, cluster_id, manufacturer, chunk).await {
                     debug!("{ieee} cluster 0x{cluster_id:04x} {chunk:04x?} not read: {e:#}");
@@ -2499,22 +2542,9 @@ impl Hub {
     }
 
     async fn write_attribute_within(&self, device: &Device, feature: &Feature, value: &Json, wait: Option<Duration>) -> Result<()> {
-        let Source::Attr {
-            cluster,
-            attr,
-            ty,
-            manufacturer,
-            ..
-        } = feature.source
-        else {
-            bail!("not an attribute");
-        };
-        let raw = feature.encode(value)?;
-        let bytes = zcl::encode_int(ty, raw).context("the value does not fit the attribute type")?;
-        let ep = device.endpoint_with(cluster).context("the device lacks the attribute's cluster")?;
-        let payload = zcl::write_attribute_payload(attr, ty, &bytes);
+        let (ep, frame) = attribute_write_frame(device, feature, value)?;
         let (header, body) = self
-            .zcl_request_within(device.nwk, ep, cluster, 0x00, manufacturer, zcl::cmd::WRITE_ATTRIBUTES, &payload, wait)
+            .zcl_request_within(device.nwk, ep, frame.cluster, 0x00, frame.manufacturer, frame.command, &frame.payload, wait)
             .await?;
         if header.command != zcl::cmd::WRITE_ATTRIBUTES_RSP || !zcl::all_success(&body) {
             bail!("the device rejected the value ({body:02x?})");
@@ -3518,13 +3548,17 @@ mod tests {
             manufacturer: Option<String>,
             cluster: u16,
             data: Vec<u8>,
+            endpoint: Option<u8>,
+            series: Option<String>,
         }
         let directory = std::path::PathBuf::from(std::env::var("ZHUB_DIFFERENTIAL_DIR")?);
         devices::catalog::load_local(&directory)?;
         let fixtures: Vec<Fixture> = serde_json::from_reader(std::fs::File::open(directory.join("fixtures.json"))?)?;
         let mut results = Vec::with_capacity(fixtures.len());
+        let mut series = BTreeMap::new();
         for fixture in fixtures {
-            let mut device = Device::new("00:12:4b:00:00:00:00:01".into(), 1);
+            let mut device = fixture.series.as_ref().and_then(|key| series.remove(key))
+                .unwrap_or_else(|| Device::new("00:12:4b:00:00:00:00:01".into(), 1));
             device.model = Some(fixture.model);
             device.manufacturer = fixture.manufacturer;
             anyhow::ensure!(devices::definition(&device).is_some(), "missing profile for {}", fixture.name);
@@ -3532,10 +3566,11 @@ mod tests {
             if fixture.cluster == tuya::CLUSTER && header.command == 1 {
                 apply_tuya_datapoints(&mut device, &tuya::parse_datapoints(body));
             } else if header.command == zcl::cmd::REPORT_ATTRIBUTES {
-                apply_zcl_records(&mut device, fixture.cluster, header.manufacturer, &zcl::parse_report(body));
+                apply_zcl_records(&mut device, Some(fixture.endpoint.unwrap_or(1)), fixture.cluster, header.manufacturer, &zcl::parse_report(body));
             } else {
                 bail!("unsupported fixture: {}", fixture.name);
             }
+            if let Some(key) = fixture.series { series.insert(key, device.clone()); }
             results.push(crate::mqtt::device_payload(&DeviceView {
                 card: devices::card(&device),
                 definition: devices::definition_info(&device),
@@ -3551,6 +3586,95 @@ mod tests {
             }));
         }
         serde_json::to_writer(std::fs::File::create(directory.join("results.json"))?, &results)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "run via the Zigbee2MQTT differential test harness"]
+    fn catalog_outbound_fixtures() -> Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            model: String,
+            manufacturer: Option<String>,
+            endpoint: u8,
+            clusters: Vec<u16>,
+            message: serde_json::Map<String, Json>,
+            light: bool,
+        }
+        let directory = std::path::PathBuf::from(std::env::var("ZHUB_DIFFERENTIAL_DIR")?);
+        devices::catalog::load_local(&directory)?;
+        let fixtures: Vec<Fixture> = serde_json::from_reader(std::fs::File::open(directory.join("outbound.json"))?)?;
+        let mut results = Vec::new();
+        for fixture in fixtures {
+            let mut device = Device::new("00:12:4b:00:00:00:00:01".into(), 1);
+            device.model = Some(fixture.model);
+            device.manufacturer = fixture.manufacturer;
+            if device.model.as_deref() == Some("ZHUB-DIFF-ENDPOINT") {
+                device.endpoints.push(Endpoint { id: 1, profile: HA_PROFILE, device_id: 0,
+                    in_clusters: fixture.clusters.clone(), out_clusters: Vec::new() });
+            }
+            device.endpoints.push(Endpoint { id: fixture.endpoint, profile: HA_PROFILE,
+                device_id: 0, in_clusters: fixture.clusters, out_clusters: Vec::new() });
+            let features = devices::features(&device);
+            let mut frames = Vec::new();
+            let result: Result<()> = (|| {
+                if fixture.light {
+                    let range = |key| features.iter().find(|f| f.key == key).map(|f| f.range(&device));
+                    let (min, max) = range("color_temp").unwrap_or_default();
+                    let target = crate::z2m_light::Target {
+                        on: Some(true), brightness: Some(100.0),
+                        has_level: range("level").is_some(),
+                        has_color_temp: range("color_temp").is_some(),
+                        color_temp_min: min, color_temp_max: max,
+                        turns_off_at_brightness1: range("level").is_some_and(|r| r.0 == Some(2.0)),
+                        transition: None,
+                    };
+                    let plan = crate::z2m_light::plan(&fixture.message, &target, &Default::default());
+                    anyhow::ensure!(plan.rest.is_empty(), "unexpected non-light fixture properties");
+                    for part in plan.parts {
+                        for step in part?.steps {
+                            let record = match step {
+                                crate::z2m_light::Step::Command { cluster, command, payload } =>
+                                    json!({"endpoint":device.endpoint_with(cluster).context("missing endpoint")?,
+                                        "frame_type":1,"cluster":cluster,"command":command,"manufacturer":null,"payload":payload}),
+                                crate::z2m_light::Step::Read { cluster, attributes, .. } =>
+                                    json!({"endpoint":device.endpoint_with(cluster).context("missing endpoint")?,
+                                        "frame_type":0,"cluster":cluster,"command":0,"manufacturer":null,
+                                        "payload":attributes.into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>() }),
+                            };
+                            frames.push(record);
+                        }
+                    }
+                } else {
+                    for (key,value) in crate::mqtt::translate_rest(fixture.message, Some(&device)) {
+                        let feature = features.iter().find(|feature| feature.key == key.as_str()).context("unknown feature")?;
+                        let value = feature.validate(&device, value?)?;
+                        let (ep, frame_type, frame) = match feature.source {
+                            Source::Attr { .. } => {
+                                let (ep, frame) = attribute_write_frame(&device, feature, &value)?;
+                                (ep, 0, frame)
+                            }
+                            Source::Tuya { dp, dp_type, .. } => {
+                                let datapoint = tuya_datapoint(dp, dp_type, feature.encode(&value)?)?;
+                                (tuya_endpoint(&device).context("missing Tuya endpoint")?, 1, CommandFrame {
+                                    cluster:tuya::CLUSTER, manufacturer:None, command:tuya::cmd::DATA_REQUEST,
+                                    payload:tuya::data_request(0, &[datapoint])[2..].to_vec(),
+                                })
+                            }
+                            _ => bail!("unsupported outbound fixture feature"),
+                        };
+                        frames.push(json!({"endpoint":ep,"frame_type":frame_type,"cluster":frame.cluster,"command":frame.command,
+                            "manufacturer":frame.manufacturer,"payload":frame.payload}));
+                    }
+                }
+                Ok(())
+            })();
+            results.push(match result {
+                Ok(()) => json!({"frames":frames}),
+                Err(error) => json!({"rejected":true,"reason":format!("{error:#}"),"frames":frames}),
+            });
+        }
+        serde_json::to_writer(std::fs::File::create(directory.join("outbound-results.json"))?, &results)?;
         Ok(())
     }
 
@@ -3594,16 +3718,16 @@ mod tests {
             device.options.insert("temperature_precision".into(), json!(1));
             device.options.insert("humidity_precision".into(), json!(0));
 
-            apply_zcl_records(&mut device, cluster::TEMPERATURE, None, &[record(0, Value::Int(-125))]);
-            apply_zcl_records(&mut device, cluster::HUMIDITY, None, &[record(0, Value::Uint(5725))]);
+            apply_zcl_records(&mut device, None, cluster::TEMPERATURE, None, &[record(0, Value::Int(-125))]);
+            apply_zcl_records(&mut device, None, cluster::HUMIDITY, None, &[record(0, Value::Uint(5725))]);
             assert_eq!(device.state["temperature"], json!(-1.2));
             assert_eq!(device.state["humidity"], json!(57.0));
 
             device.options.insert("humidity_precision".into(), json!(3));
-            apply_zcl_records(&mut device, cluster::HUMIDITY, None, &[record(0, Value::Uint(5725))]);
+            apply_zcl_records(&mut device, None, cluster::HUMIDITY, None, &[record(0, Value::Uint(5725))]);
             assert_eq!(device.state["humidity"], json!(57.25));
             device.options.remove("temperature_precision");
-            apply_zcl_records(&mut device, cluster::TEMPERATURE, None, &[record(0, Value::Int(-125))]);
+            apply_zcl_records(&mut device, None, cluster::TEMPERATURE, None, &[record(0, Value::Int(-125))]);
             assert_eq!(device.state["temperature"], json!(-1.25));
         }
     }
@@ -3611,10 +3735,10 @@ mod tests {
     #[test]
     fn applies_standard_sensor_attributes() {
         let mut device = device_with(&[0x0001, 0x0402, 0x0405, 0x0500]);
-        apply_zcl_records(&mut device, cluster::TEMPERATURE, None, &[record(0, Value::Int(2153))]);
-        apply_zcl_records(&mut device, cluster::HUMIDITY, None, &[record(0, Value::Uint(4512))]);
-        apply_zcl_records(&mut device, cluster::POWER_CONFIG, None, &[record(0x0021, Value::Uint(200))]);
-        apply_zcl_records(&mut device, cluster::IAS_ZONE, None, &[record(0x0002, Value::Uint(0x0009))]);
+        apply_zcl_records(&mut device, None, cluster::TEMPERATURE, None, &[record(0, Value::Int(2153))]);
+        apply_zcl_records(&mut device, None, cluster::HUMIDITY, None, &[record(0, Value::Uint(4512))]);
+        apply_zcl_records(&mut device, None, cluster::POWER_CONFIG, None, &[record(0x0021, Value::Uint(200))]);
+        apply_zcl_records(&mut device, None, cluster::IAS_ZONE, None, &[record(0x0002, Value::Uint(0x0009))]);
         assert_eq!(device.state["temperature"], json!(21.53));
         assert_eq!(device.state["humidity"], json!(45.12));
         assert_eq!(device.state["battery"], json!(100));
@@ -3628,9 +3752,9 @@ mod tests {
         device.model = Some("TS011F".into());
         device.manufacturer = Some("_TZ3210_yjm8rn3i".into());
         device.state.insert("countdown".into(), json!(90.0));
-        apply_zcl_records(&mut device, cluster::ON_OFF, None, &[record(0x4001, Value::Uint(60))]);
+        apply_zcl_records(&mut device, None, cluster::ON_OFF, None, &[record(0x4001, Value::Uint(60))]);
         assert_eq!(device.state["countdown"], json!(60.0));
-        apply_zcl_records(&mut device, cluster::ON_OFF, None, &[record(0x4001, Value::Uint(0))]);
+        apply_zcl_records(&mut device, None, cluster::ON_OFF, None, &[record(0x4001, Value::Uint(0))]);
         assert_eq!(device.state["countdown"], json!(0.0));
     }
 
@@ -3639,16 +3763,16 @@ mod tests {
         let mut device = device_with(&[0x0000, 0x0001]);
         device.model = Some("RDM001".into());
         // genBasic 0x0034 without Signify's code is some other attribute
-        apply_zcl_records(&mut device, cluster::BASIC, None, &[record(0x0034, Value::Uint(2))]);
+        apply_zcl_records(&mut device, None, cluster::BASIC, None, &[record(0x0034, Value::Uint(2))]);
         assert_eq!(device.state.get("device_mode"), None);
-        apply_zcl_records(&mut device, cluster::BASIC, Some(0x100B), &[record(0x0034, Value::Uint(2))]);
+        apply_zcl_records(&mut device, None, cluster::BASIC, Some(0x100B), &[record(0x0034, Value::Uint(2))]);
         assert_eq!(device.state["device_mode"], json!("dual_rocker"));
     }
 
     #[test]
     fn ignores_invalid_temperature() {
         let mut device = device_with(&[0x0402]);
-        apply_zcl_records(&mut device, cluster::TEMPERATURE, None, &[record(0, Value::Int(-0x8000))]);
+        apply_zcl_records(&mut device, None, cluster::TEMPERATURE, None, &[record(0, Value::Int(-0x8000))]);
         assert!(!device.state.contains_key("temperature"));
     }
 
@@ -3656,14 +3780,14 @@ mod tests {
     fn learning_the_model_switches_to_its_definition() {
         let mut device = device_with(&[0x0000, 0x0001, 0x0006, 0x0201, 0xFC11]);
         let basic = [record(0x0004, Value::Str("SONOFF".into())), record(0x0005, Value::Str("TRVZB".into()))];
-        apply_zcl_records(&mut device, cluster::BASIC, None, &basic);
-        apply_zcl_records(&mut device, cluster::THERMOSTAT, None, &[record(0x0012, Value::Int(2150)), record(0x001C, Value::Uint(4))]);
-        apply_zcl_records(&mut device, 0xFC11, None, &[record(0x0000, Value::Bool(true))]);
+        apply_zcl_records(&mut device, None, cluster::BASIC, None, &basic);
+        apply_zcl_records(&mut device, None, cluster::THERMOSTAT, None, &[record(0x0012, Value::Int(2150)), record(0x001C, Value::Uint(4))]);
+        apply_zcl_records(&mut device, None, 0xFC11, None, &[record(0x0000, Value::Bool(true))]);
         assert_eq!(device.state["setpoint"], json!(21.5));
         assert_eq!(device.state["system_mode"], json!("heat"));
         assert_eq!(device.state["child_lock"], json!(true));
         // The On/Off cluster, absent from the definition, is no longer a feature
-        apply_zcl_records(&mut device, cluster::ON_OFF, None, &[record(0, Value::Bool(true))]);
+        apply_zcl_records(&mut device, None, cluster::ON_OFF, None, &[record(0, Value::Bool(true))]);
         assert!(!device.state.contains_key("on"));
     }
 

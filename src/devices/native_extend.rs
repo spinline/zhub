@@ -43,7 +43,48 @@ pub(super) enum NativeExtend {
     Illuminance {
         report: Option<Report>,
     },
+    IasZone {
+        zone_type: String,
+        flags: Vec<ZoneFlag>,
+        endpoint: Option<u8>,
+        #[serde(default)]
+        invert_alarm: bool,
+        report: Option<Report>,
+    },
+    ElectricityMeter {
+        measurements: Vec<super::meter::Measurement>,
+    },
     Identify,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ZoneFlag {
+    #[serde(rename = "alarm_1")]
+    Alarm1,
+    #[serde(rename = "alarm_2")]
+    Alarm2,
+    Tamper,
+    BatteryLow,
+}
+
+impl ZoneFlag {
+    fn bit(self) -> u32 {
+        match self {
+            Self::Alarm1 => 0,
+            Self::Alarm2 => 1,
+            Self::Tamper => 2,
+            Self::BatteryLow => 3,
+        }
+    }
+    fn key(self) -> &'static str {
+        match self {
+            Self::Alarm1 => "alarm_1",
+            Self::Alarm2 => "alarm_2",
+            Self::Tamper => "tamper",
+            Self::BatteryLow => "battery_low",
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -183,11 +224,115 @@ impl NativeExtend {
                 )
                 .describe("Measured illuminance. 0 = too low to be measured"),
             ),
+            Self::IasZone {
+                zone_type,
+                flags,
+                endpoint,
+                invert_alarm,
+                report,
+            } => {
+                let both = flags.contains(&ZoneFlag::Alarm1) && flags.contains(&ZoneFlag::Alarm2);
+                let invert = (zone_type == "contact") ^ *invert_alarm;
+                for (index, flag) in flags.iter().enumerate() {
+                    let alarm = flag.bit() < 2;
+                    let mut feature = Feature::new(
+                        flag.key(),
+                        flag.key(),
+                        Kind::Binary,
+                        if alarm {
+                            Place::Card
+                        } else {
+                            Place::Diagnostic
+                        },
+                        common::attr(
+                            crate::zcl::cluster::IAS_ZONE,
+                            2,
+                            types::BITMAP16,
+                            if alarm && invert {
+                                Conv::InvertedBit(flag.bit())
+                            } else {
+                                Conv::Bit(flag.bit())
+                            },
+                            Write::No,
+                            if index == 0 { *report } else { None },
+                        ),
+                    );
+                    if alarm && zone_type != "generic" {
+                        feature.key = Shared::owned(if both {
+                            format!("{}_{}", zone_type, flag.key())
+                        } else {
+                            zone_type.clone()
+                        });
+                        feature.label = feature.key.clone();
+                    }
+                    feature.endpoint = *endpoint;
+                    features.push(feature);
+                }
+            }
+            Self::ElectricityMeter { measurements } => {
+                features.extend(measurements.iter().map(super::meter::Measurement::feature))
+            }
             Self::Identify => features.push(common::IDENTIFY),
         }
     }
 
     pub(super) fn validate(&self) -> Result<()> {
+        if let Self::IasZone {
+            zone_type,
+            flags,
+            endpoint,
+            ..
+        } = self
+        {
+            ensure!(
+                matches!(
+                    zone_type.as_str(),
+                    "generic"
+                        | "contact"
+                        | "occupancy"
+                        | "water_leak"
+                        | "smoke"
+                        | "carbon_monoxide"
+                        | "vibration"
+                ),
+                "unsupported IAS zone type"
+            );
+            ensure!(
+                !flags.is_empty() && flags.len() <= 4,
+                "IAS zone requires one to four flags"
+            );
+            ensure!(
+                flags
+                    .iter()
+                    .enumerate()
+                    .all(|(i, flag)| !flags[..i].contains(flag)),
+                "duplicate IAS flag"
+            );
+            ensure!(
+                endpoint.is_none_or(|id| (1..=240).contains(&id)),
+                "invalid IAS endpoint"
+            );
+        }
+        if let Self::ElectricityMeter { measurements } = self {
+            ensure!(
+                (1..=6).contains(&measurements.len()),
+                "electricity meter requires one to six measurements"
+            );
+            for measurement in measurements {
+                ensure!(
+                    measurement
+                        .endpoint
+                        .is_none_or(|id| (1..=240).contains(&id)),
+                    "invalid meter endpoint"
+                );
+                ensure!(
+                    measurement
+                        .fixed
+                        .is_none_or(|ratio| ratio.multiplier > 0 && ratio.divisor > 0),
+                    "zero fixed scale"
+                );
+            }
+        }
         if let Self::Light {
             brightness,
             color_temp,
