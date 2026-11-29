@@ -330,7 +330,7 @@
       <dl class="info" id="catalogInfo"></dl>
       <div class="actions">
         <button id="catalogCheckRelease">Check GitHub Releases</button>
-        <a id="catalogDownload" hidden>Download catalog from GitHub</a>
+        <button id="catalogInstallRelease" hidden disabled>Install from GitHub</button>
       </div>
       <p id="catalogReleaseStatus" class="desc" role="status" hidden></p>
       <div class="ctl">
@@ -2378,57 +2378,53 @@ let catalogBusy = false;
 let catalogCanRollback = false;
 let installedCatalogVersion = null;
 
+let selectedCatalogRelease = null;
+let catalogChecking = false;
+
 $("#catalogCheckRelease").onclick = async () => {
-  const button = $("#catalogCheckRelease");
   const status = $("#catalogReleaseStatus");
-  const download = $("#catalogDownload");
-  download.hidden = true;
+  selectedCatalogRelease = null;
+  catalogChecking = true;
   status.hidden = false;
   status.textContent = "Checking GitHub Releases…";
-  button.disabled = true;
+  updateCatalogButtons();
   try {
-    await loadCatalog();
-    const repo = "spinline/zhub";
-    const response = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=25`, {
-      credentials: "omit", redirect: "error", signal: AbortSignal.timeout(10000),
-    });
-    if (!response.ok) throw new Error("Could not check GitHub Releases.");
-    const releases = await response.json();
-    const release = releases.find(row => !row.draft && !row.prerelease &&
-      /^catalog-1-[0-9a-f]{12}-[0-9a-f]{12}$/.test(row.tag_name));
+    const {release, installed} = await api("/api/catalog/release", null, "GET");
     if (!release) {
       status.textContent = "No catalog release is published yet.";
       return;
     }
-    const version = release.tag_name.slice("catalog-".length);
-    if (version === installedCatalogVersion) {
+    const {version, added, changed, removed} = release.changes;
+    if (version === installed) {
       status.textContent = `Catalog ${version} is already installed.`;
       return;
     }
-    const url = `https://github.com/${repo}/releases/download/${release.tag_name}/device-catalog.zpc`;
-    const asset = release.assets.find(row => row.name === "device-catalog.zpc" && row.browser_download_url === url);
-    if (!asset || !/^sha256:[0-9a-f]{64}$/.test(asset.digest)) throw new Error("The release has no verified catalog asset.");
-    const notes = JSON.parse(release.body);
-    const counts = ["added", "changed", "removed"];
-    if (notes.version !== version || !counts.every(key => Number.isSafeInteger(notes[key]) && notes[key] >= 0))
-      throw new Error("Invalid catalog release metadata.");
-    status.textContent = `Catalog ${version} · Since the previous release: ${notes.added} added, ${notes.changed} changed, ${notes.removed} removed.`;
-    download.href = url;
-    download.onclick = () => {
-      $("#catalogChecksum").value = asset.digest.slice("sha256:".length);
-      updateCatalogButtons();
-    };
-    download.hidden = false;
+    status.textContent = `Catalog ${version} · Since the previous release: ${added} added, ${changed} changed, ${removed} removed.`;
+    selectedCatalogRelease = {version, checksum: release.checksum};
   } catch (error) {
     status.textContent = error.message;
   } finally {
-    button.disabled = false;
+    catalogChecking = false;
+    updateCatalogButtons();
   }
 };
+
+$("#catalogInstallRelease").onclick = () => updateCatalog(async () => {
+  const result = await api("/api/catalog/release", selectedCatalogRelease);
+  selectedCatalogRelease = null;
+  $("#catalogReleaseStatus").textContent = `Catalog ${result.version} is installed.`;
+  return `Installed ${result.profiles} profiles.`;
+});
+
 function updateCatalogButtons() {
-  $("#catalogInstall").disabled = catalogBusy || !$("#catalogFile").files.length ||
+  const release = $("#catalogInstallRelease");
+  const installable = selectedCatalogRelease && selectedCatalogRelease.version !== installedCatalogVersion;
+  release.hidden = !installable;
+  release.disabled = !installable || catalogBusy || catalogChecking;
+  $("#catalogCheckRelease").disabled = catalogBusy || catalogChecking;
+  $("#catalogInstall").disabled = catalogBusy || catalogChecking || !$("#catalogFile").files.length ||
     !/^[0-9a-f]{64}$/i.test($("#catalogChecksum").value.trim());
-  $("#catalogRollback").disabled = catalogBusy || !catalogCanRollback;
+  $("#catalogRollback").disabled = catalogBusy || catalogChecking || !catalogCanRollback;
 }
 
 async function loadCatalog() {

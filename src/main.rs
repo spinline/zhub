@@ -1,5 +1,6 @@
 mod backup;
 mod devices;
+mod catalog_release;
 mod firmware;
 mod hub;
 mod hue_reset;

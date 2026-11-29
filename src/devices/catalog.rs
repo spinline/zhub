@@ -1092,8 +1092,12 @@ fn sync_directory(directory: &Path) {
     }
 }
 
-fn install_file(directory: &Path, staged: &Path) -> Result<Arc<Catalog>> {
+fn install_file(directory: &Path, staged: &Path, version: Option<&str>) -> Result<Arc<Catalog>> {
     let candidate = Arc::new(Catalog::packed(staged, true)?);
+    if let Some(version) = version {
+        ensure!(matches!(&candidate.index, Index::Packed { metadata, .. } if metadata.version == version),
+            "Downloaded catalog version does not match the GitHub release");
+    }
     let active = directory.join(PACKED_FILE);
     let previous = directory.join(PREVIOUS_FILE);
     let backup = staged.with_extension("backup");
@@ -1113,8 +1117,14 @@ fn install_file(directory: &Path, staged: &Path) -> Result<Arc<Catalog>> {
     Ok(candidate)
 }
 
-pub fn activate(directory: &Path, staged: &Path) -> Result<usize> {
-    let candidate = install_file(directory, staged)?;
+pub(crate) fn active_version() -> Option<String> {
+    let active = GENERATED.read().unwrap();
+    let Index::Packed { metadata, .. } = &active.as_ref()?.index else { return None; };
+    Some(metadata.version.clone())
+}
+
+pub fn activate(directory: &Path, staged: &Path, version: Option<&str>) -> Result<usize> {
+    let candidate = install_file(directory, staged, version)?;
     let count = candidate.index.len();
     *GENERATED.write().unwrap() = Some(candidate);
     Ok(count)
@@ -1173,9 +1183,11 @@ mod tests {
             bytes
         };
         std::fs::write(&staged, bytes("first")).unwrap();
-        let first = install_file(&dir, &staged).unwrap();
+        assert!(install_file(&dir, &staged, Some("wrong-version")).is_err());
+        assert!(!dir.join(PACKED_FILE).exists());
+        let first = install_file(&dir, &staged, Some("first")).unwrap();
         std::fs::write(&staged, bytes("second")).unwrap();
-        let second = install_file(&dir, &staged).unwrap();
+        let second = install_file(&dir, &staged, None).unwrap();
         let description = |catalog: &Catalog| catalog.find(Some("SNZB-02P"), None)
             .unwrap().definition.description.to_string();
         assert_eq!(description(&first), "first");
@@ -1230,7 +1242,7 @@ mod tests {
         std::fs::write(directory.join(PACKED_FILE), b"previous catalog").unwrap();
         let bad = directory.join("invalid.next");
         std::fs::write(&bad, b"corrupt").unwrap();
-        assert!(activate(&directory, &bad).is_err());
+        assert!(activate(&directory, &bad, None).is_err());
         assert_eq!(std::fs::read(directory.join(PACKED_FILE)).unwrap(), b"previous catalog");
         std::fs::remove_dir_all(directory).unwrap();
     }

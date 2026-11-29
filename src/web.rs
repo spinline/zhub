@@ -18,7 +18,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio::io::AsyncWriteExt;
 use sha2::{Digest, Sha256};
 
-use crate::{firmware, hub::Hub, store::UiAuth};
+use crate::{catalog_release, firmware, hub::Hub, store::UiAuth};
 use crate::devices::catalog;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
@@ -29,6 +29,7 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/", get(index))
         .route("/api/state", get(state))
         .route("/api/catalog", get(catalog_status).put(upload_catalog))
+        .route("/api/catalog/release", get(check_catalog_release).post(install_catalog_release))
         .route("/api/catalog/rollback", post(rollback_catalog))
         .route("/api/scenes", get(scene_list).post(scene_command))
         .route("/api/scenes/refresh", post(scene_refresh))
@@ -360,9 +361,53 @@ async fn upload_catalog(State(hub): State<Arc<Hub>>, request: Request) -> ApiRes
     // The staging file stays owned by the blocking task if the HTTP client disconnects.
     let count = tokio::task::spawn_blocking(move || {
         let _update = _update;
-        update_catalog_profiles(&hub, || catalog::activate(&directory, staged.path()))
+        update_catalog_profiles(&hub, || catalog::activate(&directory, staged.path(), None))
     }).await??;
     Ok(Json(json!({"profiles": count})))
+}
+
+async fn check_catalog_release() -> ApiResult {
+    let update = catalog::UPDATE_LOCK.try_lock()
+        .map_err(|_| anyhow::anyhow!("A catalog operation is already running"))?;
+    let release = tokio::task::spawn_blocking(move || {
+        let _update = update;
+        catalog_release::latest()
+    }).await??;
+    Ok(Json(json!({"release": release, "installed": catalog::active_version()})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogReleaseSelection {
+    version: String,
+    checksum: String,
+}
+
+async fn install_catalog_release(
+    State(hub): State<Arc<Hub>>,
+    Json(selection): Json<CatalogReleaseSelection>,
+) -> ApiResult {
+    let update = catalog::UPDATE_LOCK.try_lock()
+        .map_err(|_| anyhow::anyhow!("A catalog operation is already running"))?;
+    let result = tokio::task::spawn_blocking(move || {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _update = update;
+        let release = catalog_release::latest()?.ok_or_else(|| anyhow::anyhow!("No catalog release is published yet"))?;
+        let version = &release.changes.version;
+        anyhow::ensure!(selection.version == *version && selection.checksum == release.checksum,
+            "The GitHub release changed. Check for updates again.");
+        anyhow::ensure!(catalog::active_version().as_deref() != Some(version), "This catalog is already installed");
+        let directory = hub.data_directory();
+        let suffix = u64::from_le_bytes(crate::store::random_bytes::<8>());
+        let path = directory.join(format!(".catalog-{suffix:016x}.next"));
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
+        let staged = CatalogUpload(path);
+        release.download(&mut file)?;
+        drop(file);
+        let count = update_catalog_profiles(&hub, || catalog::activate(directory, staged.path(), Some(version)))?;
+        Ok::<_, anyhow::Error>(json!({"profiles": count, "version": version}))
+    }).await??;
+    Ok(Json(result))
 }
 
 async fn rollback_catalog(State(hub): State<Arc<Hub>>) -> ApiResult {

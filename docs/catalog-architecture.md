@@ -116,11 +116,13 @@ the running bridge. Catalog changes preserve stored Zigbee and Matter identity.
 Review the reporting and binding tabs before explicitly changing configuration
 on a paired device.
 
-From Settings, the browser can check the public Zhub repository on GitHub's
-HTTPS API. The version includes both the upstream revision and a digest of the
-compiler inputs. Release notes show changes against the preceding release.
-The GitHub download link supplies the SHA-256 published by GitHub for the
-specific release asset. After downloading, select the local package and use
-the existing verified streaming upload. The GitHub asset CDN does not permit
-cross-origin reads, so checking for an update and installing the file remain
-separate browser actions. Manual local packages still work offline.
+In **Settings → Device catalog**, use **Check GitHub Releases** to view the
+published version and changes against the preceding release, then choose
+**Install from GitHub**. The version includes both the upstream revision and a
+digest of the compiler inputs. Zhub uses the host's `curl` and trusted CA
+certificates to query only the public Zhub repository on GitHub's HTTPS API
+and stream its catalog asset to a temporary file. It checks the asset size,
+GitHub's SHA-256 digest and the catalog version before applying the same atomic
+installation and rollback mechanism as local uploads. On Entware, the web
+service's PATH must include the directory containing `curl`. Manual local
+packages still work offline.
