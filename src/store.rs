@@ -462,6 +462,30 @@ impl Persisted {
         })
     }
 
+    /// A process restart discards all RAM-backed OTA sessions.
+    pub fn recover_interrupted_ota(&mut self) -> bool {
+        let mut changed = false;
+        for device in self.devices.values_mut() {
+            let Some(update) = device.state.get_mut("update").and_then(Json::as_object_mut) else {
+                continue;
+            };
+            let (state, reason) = match update.get("state").and_then(Json::as_str) {
+                Some("downloading" | "updating" | "cancelling") =>
+                    ("interrupted", "Zhub restarted during the firmware update."),
+                Some("rebooting") =>
+                    ("unverified", "Zhub restarted before the installed firmware could be verified."),
+                _ => continue,
+            };
+            update.insert("state".into(), Json::from(state));
+            update.insert("error".into(), Json::from(reason));
+            for field in ["progress", "bytes_per_second", "remaining"] {
+                update.remove(field);
+            }
+            changed = true;
+        }
+        changed
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read(path) {
             Ok(bytes) => {
@@ -620,6 +644,34 @@ mod tests {
         let saved = serde_json::to_value(device).unwrap();
         assert!(saved.get("settings").is_none() && saved.get("zone_type").is_none());
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn ota_restart_recovers_only_interrupted_sessions() {
+        let mut data = Persisted::default();
+        for state in ["downloading", "updating", "cancelling", "rebooting", "idle", "available", "failed"] {
+            let mut device = Device::new(state.to_owned(), 1);
+            device.state.insert("update".into(), serde_json::json!({
+                "state": state, "installed_version": 12, "latest_version": 15,
+                "progress": 75, "bytes_per_second": 60, "remaining": 5
+            }));
+            data.devices.insert(state.to_owned(), device);
+        }
+        let bytes = serde_json::to_vec(&data).unwrap();
+        let mut restored: Persisted = serde_json::from_slice(&bytes).unwrap();
+        assert!(restored.recover_interrupted_ota());
+        for (old, new) in [("downloading", "interrupted"), ("updating", "interrupted"), ("cancelling", "interrupted"), ("rebooting", "unverified")] {
+            let update = &restored.devices[old].state["update"];
+            assert_eq!(update["state"], new);
+            assert_eq!(update["installed_version"], 12);
+            assert_eq!(update["latest_version"], 15);
+            assert!(update.get("progress").is_none());
+            assert!(update["error"].is_string());
+        }
+        for status in ["idle", "available", "failed"] {
+            assert_eq!(data.devices[status].state, restored.devices[status].state);
+        }
+        assert!(!restored.recover_interrupted_ota());
     }
 
     #[test]

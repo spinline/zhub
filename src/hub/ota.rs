@@ -5,6 +5,41 @@ use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 const SYNC_WAIT: Duration = Duration::from_secs(30);
 const PROGRESS_INTERVAL: Duration = Duration::from_secs(2);
+const VERIFY_RETRY_DELAY: Duration = Duration::from_secs(10);
+const VERIFY_REPLY_WAIT: Duration = Duration::from_secs(12);
+
+async fn verify_firmware<F: Future<Output = Option<wire::Query>>>(
+    expected: wire::Identity,
+    delay: Duration,
+    mut probe: impl FnMut() -> F,
+) -> bool {
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(delay).await;
+        }
+        if probe().await.is_some_and(|query| query.current == expected) {
+            return true;
+        }
+    }
+    false
+}
+
+fn block_delay(
+    now: Instant,
+    last_block: Option<Instant>,
+    foreground: Option<Instant>,
+    requested: Duration,
+) -> Duration {
+    let Some(last_block) = last_block else {
+        return Duration::ZERO;
+    };
+    let busy = foreground
+        .is_some_and(|time| now.saturating_duration_since(time) < Duration::from_millis(500));
+    let minimum = Duration::from_millis(if busy { 180 } else { 60 });
+    requested
+        .max(minimum)
+        .saturating_sub(now.saturating_duration_since(last_block))
+}
 
 #[derive(Clone, Copy)]
 struct Destination {
@@ -31,8 +66,43 @@ impl Hub {
         })
     }
 
+    fn ota_destination(&self, device: &Device) -> Result<Destination> {
+        let dst = Self::ota_endpoint(device)?;
+        let ieee = parse_eui64(&device.ieee)?;
+        let core = self.stack.state.core.lock();
+        Self::ota_destination_from_map(dst, ieee, &core.nib.address_map)
+    }
+
+    fn ota_destination_from_map(
+        mut dst: Destination,
+        ieee: Eui64,
+        addresses: &ziggurat_driver::zigbee_stack::AddressMap,
+    ) -> Result<Destination> {
+        if let Some(current) = addresses.nwk_for(ieee) {
+            dst.nwk = current.0;
+        } else if addresses.claimed_by_other(Nwk(dst.nwk), ieee) {
+            bail!("OTA target no longer owns its previous network address");
+        }
+        Ok(dst)
+    }
+
+    pub(super) fn ota_source(&self, nwk: u16) -> Option<String> {
+        // The stack can learn the new short address before the hub handles the announce.
+        let mapped = self
+            .stack
+            .state
+            .core
+            .lock()
+            .nib
+            .address_map
+            .eui64_for(Nwk(nwk));
+        mapped
+            .map(|address| eui64_to_string(&address))
+            .or_else(|| self.ieee_for_nwk(nwk))
+    }
+
     fn ota_send(&self, dst: Destination, seq: u8, command: u8, body: &[u8]) -> Result<()> {
-        self.send(
+        self.send_with_priority(
             dst.nwk,
             dst.profile,
             cluster::OTA,
@@ -47,10 +117,15 @@ impl Hub {
                 body,
             ),
             true,
+            if command == 5 && body.first() == Some(&0) {
+                TxPriority::UserLow
+            } else {
+                TxPriority::UserNormal
+            },
         )
     }
 
-    async fn ota_probe(&self, dst: Destination) -> Result<wire::Query> {
+    async fn ota_probe(&self, ieee: &str, dst: Destination, wait: Duration) -> Result<wire::Query> {
         let notice = zcl::frame(
             zcl::FC_CLUSTER_SPECIFIC | zcl::FC_SERVER_TO_CLIENT | zcl::FC_DISABLE_DEFAULT_RESPONSE,
             self.next_seq(),
@@ -60,7 +135,7 @@ impl Hub {
         let result = self
             .request(
                 PendingKey::OtaVersion {
-                    nwk: dst.nwk,
+                    ieee: parse_eui64(ieee)?.0,
                     ep: dst.ep,
                 },
                 dst.nwk,
@@ -69,7 +144,7 @@ impl Hub {
                 HUB_ENDPOINT,
                 dst.ep,
                 notice,
-                Some(SYNC_WAIT),
+                Some(wait),
             )
             .await?;
         wire::Query::parse(&result).context("device returned an invalid OTA query")
@@ -80,8 +155,8 @@ impl Hub {
         ieee: &str,
     ) -> Result<(Device, Destination, wire::Query, Option<wire::Candidate>)> {
         let device = self.device(ieee).context("device not found")?;
-        let dst = Self::ota_endpoint(&device)?;
-        let query = self.ota_probe(dst).await?;
+        let dst = self.ota_destination(&device)?;
+        let query = self.ota_probe(ieee, dst, SYNC_WAIT).await?;
         let model = device.model.clone();
         let manufacturer = device.manufacturer.clone();
         let candidate = tokio::task::spawn_blocking(move || {
@@ -142,13 +217,18 @@ impl Hub {
             image: None,
             sent: 0,
             page_id: 0,
+            block_task: None,
+            last_block: None,
             last_publish: now,
             offered: false,
             ended: false,
         };
         let progress = active.progress();
-        *self.ota.lock().unwrap() = Some(active);
-        self.set_state_values(ieee, vec![("update", progress.clone())]);
+        {
+            let mut slot = self.ota.lock().unwrap();
+            *slot = Some(active);
+            self.set_state_values(ieee, vec![("update", progress.clone())]);
+        }
         drop(guard);
         let hub = self.clone();
         let ieee = ieee.to_owned();
@@ -172,7 +252,17 @@ impl Hub {
                             active.image = Some(image);
                             active.started = Instant::now();
                             active.last_request = active.started;
-                            Ok(active.progress())
+                            hub.set_state_values(&ieee, vec![("update", active.progress())]);
+                            if let Ok(current) = hub
+                                .device(&ieee)
+                                .context("device not found")
+                                .and_then(|device| hub.ota_destination(&device))
+                            {
+                                active.endpoint = current.ep;
+                                hub.ota_send(current, hub.next_seq(), 0, &[0, 100])
+                            } else {
+                                Err(anyhow!("OTA target unavailable"))
+                            }
                         }
                     } else {
                         return;
@@ -182,13 +272,7 @@ impl Hub {
                 Err(error) => Err(error.into()),
             };
             match result {
-                Ok(status) => {
-                    hub.set_state_values(&ieee, vec![("update", status)]);
-                    if let Err(error) = hub.ota_send(dst, hub.next_seq(), 0, &[0, 100]) {
-                        hub.ota_finish(&ieee, &cancel, "failed", Some(error.to_string()));
-                        return;
-                    }
-                }
+                Ok(()) => {}
                 Err(error) => {
                     let state = if cancel.load(AtomicOrdering::Relaxed) {
                         "cancelled"
@@ -201,25 +285,23 @@ impl Hub {
             }
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                let action = {
-                    let ota = hub.ota.lock().unwrap();
-                    let Some(active) = ota
-                        .as_ref()
-                        .filter(|active| Arc::ptr_eq(&active.cancel, &cancel))
-                    else {
-                        return;
-                    };
-                    if active.ended {
-                        return;
-                    }
-                    if active.expired(Instant::now()) {
-                        Some(("failed", Some("device timed out during OTA".into())))
-                    } else {
-                        None
-                    }
+                let mut slot = hub.ota.lock().unwrap();
+                let Some(active) = slot
+                    .as_ref()
+                    .filter(|active| Arc::ptr_eq(&active.cancel, &cancel))
+                else {
+                    return;
                 };
-                if let Some((state, error)) = action {
-                    hub.ota_finish(&ieee, &cancel, state, error);
+                if active.ended {
+                    return;
+                }
+                if active.expired(Instant::now()) {
+                    hub.ota_finish_locked(
+                        &ieee,
+                        &mut slot,
+                        "failed",
+                        Some("device timed out during OTA".into()),
+                    );
                     return;
                 }
             }
@@ -228,36 +310,67 @@ impl Hub {
     }
 
     fn ota_finish(&self, ieee: &str, token: &Arc<AtomicBool>, state: &str, error: Option<String>) {
-        let active = {
-            let mut slot = self.ota.lock().unwrap();
-            if !slot
-                .as_ref()
-                .is_some_and(|active| Arc::ptr_eq(&active.cancel, token))
-            {
-                return;
-            }
-            slot.take().unwrap()
+        let mut slot = self.ota.lock().unwrap();
+        if slot
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(&active.cancel, token))
+        {
+            self.ota_finish_locked(ieee, &mut slot, state, error);
+        }
+    }
+
+    fn ota_finish_locked(
+        &self,
+        ieee: &str,
+        slot: &mut Option<wire::Active>,
+        state: &str,
+        error: Option<String>,
+    ) {
+        let Some(active) = slot.take() else { return };
+        if let Some(task) = &active.block_task {
+            task.abort();
+        }
+        let (state, error) = if active.cancel.load(AtomicOrdering::Relaxed) {
+            ("cancelled", None)
+        } else {
+            (state, error)
         };
-        self.set_state_values(ieee,vec![("update",json!({
-            "state":state,"installed_version":if state=="idle" {active.image.as_ref().map_or(active.query.current.version,|image|image.identity.version)} else {active.query.current.version},
-            "latest_version":active.image.as_ref().map(|image|image.identity.version),"error":error
+        let latest_version = active.image.as_ref().map(|image| image.identity.version);
+        let installed_version = if state == "idle" {
+            latest_version.unwrap_or(active.query.current.version)
+        } else {
+            active.query.current.version
+        };
+        self.set_state_values(ieee, vec![("update", json!({
+            "state":state, "installed_version":installed_version, "latest_version":latest_version, "error":error
         }))]);
     }
 
     pub fn ota_cancel(&self, ieee: &str) -> Result<Json> {
-        let (token, downloading) = {
-            let ota = self.ota.lock().unwrap();
-            let active = ota
-                .as_ref()
-                .filter(|active| active.ieee == ieee && !active.ended)
-                .context("device has no active OTA update")?;
-            active.cancel.store(true, AtomicOrdering::Relaxed);
-            (active.cancel.clone(), active.image.is_none())
-        };
-        if !downloading {
-            self.ota_finish(ieee, &token, "cancelled", None);
+        let mut ota = self.ota.lock().unwrap();
+        let active = ota
+            .as_mut()
+            .filter(|active| active.ieee == ieee && !active.ended)
+            .context("device has no active OTA update")?;
+        active.cancel.store(true, AtomicOrdering::Relaxed);
+        if active.image.is_none() {
+            let mut status = active.progress();
+            status["state"] = json!("cancelling");
+            self.set_state_values(ieee, vec![("update", status.clone())]);
+            return Ok(status);
         }
-        Ok(json!({"state":if downloading {"cancelling"} else {"cancelled"}}))
+        self.ota_finish_locked(ieee, &mut ota, "cancelled", None);
+        Ok(json!({"state":"cancelled"}))
+    }
+
+    pub fn interrupt_ota_on_shutdown(&self) {
+        let mut slot = self.ota.lock().unwrap();
+        let Some(active) = slot.take() else { return };
+        active.cancel.store(true, AtomicOrdering::Relaxed);
+        if let Some(task) = active.block_task {
+            task.abort();
+        }
+        self.data.lock().unwrap().recover_interrupted_ota();
     }
 
     pub fn ota_mqtt_id(&self, id: &str) -> Result<String> {
@@ -307,26 +420,32 @@ impl Hub {
                 self.update_device(ieee, |device| {
                     device.ota_file_version = Some(query.current.version)
                 });
-                self.complete(PendingKey::OtaVersion { nwk, ep }, body.to_vec());
+                if let Ok(address) = parse_eui64(ieee) {
+                    self.complete(
+                        PendingKey::OtaVersion {
+                            ieee: address.0,
+                            ep,
+                        },
+                        body.to_vec(),
+                    );
+                }
                 let mut token_to_complete = None;
                 let offer = {
                     let mut ota = self.ota.lock().unwrap();
                     ota.as_mut()
-                        .filter(|a| a.ieee == ieee && a.endpoint == ep)
+                        .filter(|active| active.ieee == ieee)
                         .and_then(|active| {
-                            let image = active.image.as_ref()?;
-                            if active.ended && query.current == image.identity {
+                            if active.ended
+                                && active
+                                    .image
+                                    .as_ref()
+                                    .is_some_and(|image| query.current == image.identity)
+                            {
                                 token_to_complete = Some(active.cancel.clone());
                             }
-                            if active.ended
-                                || active.cancel.load(AtomicOrdering::Relaxed)
-                                || query != active.query
-                            {
-                                return None;
-                            }
-                            active.last_request = Instant::now();
-                            active.offered = true;
-                            Some(image.offer())
+                            (active.endpoint == ep)
+                                .then(|| active.offer_for(query, Instant::now()))
+                                .flatten()
                         })
                 };
                 let _ = self.ota_send(dst, seq, 2, offer.as_deref().unwrap_or(&[wire::NO_IMAGE]));
@@ -348,176 +467,292 @@ impl Hub {
                         return;
                     }
                 };
-                let job = {
-                    let mut ota = self.ota.lock().unwrap();
-                    ota.as_mut()
-                        .filter(|a| a.ieee == ieee && a.endpoint == ep && a.offered && !a.ended)
-                        .and_then(|active| {
-                            let image = active.image.as_ref()?;
-                            if response.image != image.identity
-                                || response.offset > active.sent
-                                || response.offset >= image.size
-                                || active.cancel.load(AtomicOrdering::Relaxed)
-                            {
-                                return None;
-                            }
-                            active.page_id = active.page_id.wrapping_add(1);
-                            active.last_request = Instant::now();
-                            Some((active.page_id, image.size))
-                        })
-                };
-                let Some((job, size)) = job else {
+                let mut slot = self.ota.lock().unwrap();
+                let Some(active) = slot
+                    .as_mut()
+                    .filter(|active| active.ieee == ieee && active.endpoint == ep)
+                else {
                     let _ = self.ota_send(dst, seq, 5, &[wire::ABORT]);
                     return;
                 };
-                if let Some((page, spacing)) = response.page {
-                    let hub = self.clone();
-                    let ieee = ieee.to_owned();
+                let Some(size) = active.accept_block(response, Instant::now()) else {
+                    let _ = self.ota_send(dst, seq, 5, &[wire::ABORT]);
+                    return;
+                };
+                let hub = self.clone();
+                let ieee = ieee.to_owned();
+                let job = active.page_id;
+                let token = active.cancel.clone();
+                active.block_task = Some(
                     tokio::spawn(async move {
+                        let (page, spacing) = response.page.unwrap_or((64, 0));
                         let mut offset = response.offset;
-                        let end = offset.saturating_add(u32::from(page)).min(size);
+                        let end = if response.page.is_some() {
+                            offset.saturating_add(u32::from(page)).min(size)
+                        } else {
+                            offset.saturating_add(u32::from(response.max)).min(size)
+                        };
                         while offset < end {
-                            let Some(next) = hub.ota_block(
-                                &ieee,
-                                dst,
-                                seq,
-                                response,
-                                job,
-                                offset,
-                                (end - offset) as usize,
-                            ) else {
+                            let Some(next) = hub
+                                .ota_block(
+                                    &ieee,
+                                    dst,
+                                    seq,
+                                    response,
+                                    &token,
+                                    job,
+                                    offset,
+                                    (end - offset) as usize,
+                                    Duration::from_millis(u64::from(spacing)),
+                                )
+                                .await
+                            else {
                                 break;
                             };
                             offset = next;
-                            if offset < end {
-                                tokio::time::sleep(Duration::from_millis(
-                                    u64::from(spacing).max(60),
-                                ))
-                                .await;
+                            if response.page.is_none() {
+                                break;
                             }
                         }
-                    });
-                } else {
-                    self.ota_block(ieee, dst, seq, response, job, response.offset, 64);
-                }
+                    })
+                    .abort_handle(),
+                );
             }
             0x06 if body.len() == 9 => {
-                let token = {
-                    let ota = self.ota.lock().unwrap();
-                    ota.as_ref()
-                        .filter(|a| {
-                            a.ieee == ieee
-                                && a.endpoint == ep
-                                && a.offered
-                                && !a.cancel.load(AtomicOrdering::Relaxed)
-                        })
-                        .and_then(|active| {
-                            Some((
-                                active.cancel.clone(),
-                                active.image.as_ref()?.identity,
-                                active.sent == active.image.as_ref()?.size,
-                            ))
-                        })
+                let Some(identity) = wire::Identity::parse(&body[1..]) else {
+                    return;
                 };
-                if let Some((token, identity, complete)) = token {
-                    if wire::Identity::parse(&body[1..]) != Some(identity) {
-                        return;
-                    }
-                    if body[0] != 0 || !complete {
-                        self.ota_finish(
-                            ieee,
-                            &token,
-                            "failed",
-                            Some(format!(
-                                "device ended OTA with status 0x{:02x} before successful transfer",
-                                body[0]
-                            )),
-                        );
-                    } else if let Err(error) = self.ota_send(dst, seq, 7, &wire::upgrade(identity))
-                    {
-                        self.ota_finish(ieee, &token, "failed", Some(error.to_string()));
-                    } else {
-                        {
-                            let mut lock = self.ota.lock().unwrap();
-                            if let Some(active) = lock
-                                .as_mut()
-                                .filter(|active| Arc::ptr_eq(&active.cancel, &token))
-                            {
-                                active.ended = true;
-                            }
-                        }
-                        self.set_state_values(ieee,vec![("update",json!({"state":"rebooting","progress":100,
-                            "installed_version":device.ota_file_version,"latest_version":identity.version}))]);
-                        let hub = self.clone();
-                        let ieee = ieee.to_owned();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_secs(20)).await;
-                            let report = hub
-                                .ota_probe(dst)
-                                .await
-                                .ok()
-                                .filter(|query| query.current == identity);
-                            hub.ota_finish(&ieee,&token,if report.is_some() {"idle"} else {"unverified"},
-                                report.is_none().then(||"transfer completed, but the new firmware version was not confirmed".into()));
-                        });
-                    }
+                let mut slot = self.ota.lock().unwrap();
+                let Some(active) = slot
+                    .as_mut()
+                    .filter(|active| active.ieee == ieee && active.endpoint == ep)
+                else {
+                    return;
+                };
+                if active.ended
+                    && active
+                        .image
+                        .as_ref()
+                        .is_some_and(|image| image.identity == identity)
+                    && body[0] == 0
+                {
+                    // The device may retry Upgrade End if it missed our response.
+                    let _ = self.ota_send(dst, seq, 7, &wire::upgrade(identity));
+                    return;
                 }
+                let Some(complete) = active.received_end(identity, body[0]) else {
+                    return;
+                };
+                let token = active.cancel.clone();
+                if !complete {
+                    self.ota_finish_locked(
+                        ieee,
+                        &mut slot,
+                        "failed",
+                        Some(format!(
+                            "device ended OTA with status 0x{:02x} before successful transfer",
+                            body[0],
+                        )),
+                    );
+                    return;
+                }
+                if let Err(error) = self.ota_send(dst, seq, 7, &wire::upgrade(identity)) {
+                    self.ota_finish_locked(ieee, &mut slot, "failed", Some(error.to_string()));
+                    return;
+                }
+                self.set_state_values(ieee, vec![("update", json!({
+                    "state":"rebooting", "progress":100, "installed_version":device.ota_file_version, "latest_version":identity.version
+                }))]);
+                let hub = self.clone();
+                let ieee = ieee.to_owned();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(20)).await;
+                    let verified = verify_firmware(identity, VERIFY_RETRY_DELAY, || async {
+                        let pending = hub
+                            .ota
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|active| Arc::ptr_eq(&active.cancel, &token));
+                        if !pending {
+                            return None;
+                        }
+                        let current = hub.ota_destination(&hub.device(&ieee)?).ok()?;
+                        hub.ota_probe(&ieee, current, VERIFY_REPLY_WAIT).await.ok()
+                    })
+                    .await;
+                    hub.ota_finish(
+                        &ieee,
+                        &token,
+                        if verified { "idle" } else { "unverified" },
+                        (!verified).then(|| {
+                            "transfer completed, but the new firmware version was not confirmed"
+                                .into()
+                        }),
+                    );
+                });
             }
             _ => {}
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn ota_block(
+    async fn ota_block(
         &self,
         ieee: &str,
         dst: Destination,
         seq: u8,
         request: wire::Block,
+        token: &Arc<AtomicBool>,
         job: u64,
         offset: u32,
         max: usize,
+        spacing: Duration,
     ) -> Option<u32> {
-        let (result, token) = {
-            let ota = self.ota.lock().unwrap();
-            let active = ota.as_ref().filter(|a| {
-                a.ieee == ieee
-                    && a.page_id == job
-                    && !a.ended
-                    && !a.cancel.load(AtomicOrdering::Relaxed)
-            })?;
-            (
-                active.image.as_ref()?.block(request, offset, max),
-                active.cancel.clone(),
+        loop {
+            let delay = {
+                let mut slot = self.ota.lock().unwrap();
+                let active = slot.as_mut().filter(|active| {
+                    Arc::ptr_eq(&active.cancel, token)
+                        && active.page_id == job
+                        && !active.ended
+                        && !active.cancel.load(AtomicOrdering::Relaxed)
+                })?;
+                let foreground = *self.ota_foreground.lock().unwrap();
+                let delay = block_delay(Instant::now(), active.last_block, foreground, spacing);
+                if delay.is_zero() {
+                    let (payload, next) = match active.image.as_ref()?.block(request, offset, max) {
+                        Ok(data) => data,
+                        Err(error) => {
+                            let _ = self.ota_send(dst, seq, 5, &[wire::ABORT]);
+                            self.ota_finish_locked(
+                                ieee,
+                                &mut slot,
+                                "failed",
+                                Some(error.to_string()),
+                            );
+                            return None;
+                        }
+                    };
+                    self.ota_send(dst, seq, 5, &payload).ok()?;
+                    let now = Instant::now();
+                    active.last_block = Some(now);
+                    active.sent = active.sent.max(next);
+                    if now.duration_since(active.last_publish) >= PROGRESS_INTERVAL {
+                        active.last_publish = now;
+                        self.set_state_values(ieee, vec![("update", active.progress())]);
+                    }
+                    return Some(next);
+                }
+                delay
+            };
+            tokio::time::sleep(delay).await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn block_spacing_increases_after_other_zigbee_traffic() {
+        let now = Instant::now();
+        let last = Some(now - Duration::from_millis(50));
+        let quiet = Some(now - Duration::from_secs(1));
+        assert_eq!(
+            block_delay(now, last, quiet, Duration::ZERO),
+            Duration::from_millis(10)
+        );
+        assert_eq!(
+            block_delay(now, last, Some(now), Duration::ZERO),
+            Duration::from_millis(130)
+        );
+        assert_eq!(
+            block_delay(now, last, Some(now), Duration::from_millis(250)),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            block_delay(now, None, Some(now), Duration::ZERO),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn startup_preserves_interrupted_ota_for_interviewed_devices() {
+        let mut saved = Persisted::default();
+        let ieee = "00:00:00:00:00:00:00:01";
+        let mut device = Device::new(ieee.into(), 1);
+        device.interviewed = true;
+        device
+            .state
+            .insert("update".into(), json!({"state":"updating","progress":20}));
+        saved.devices.insert(ieee.into(), device);
+        apply_default_names(&mut saved);
+        assert!(saved.recover_interrupted_ota());
+        assert_eq!(saved.devices[ieee].state["update"]["state"], "interrupted");
+    }
+
+    #[tokio::test]
+    async fn verification_retries_with_the_latest_address_and_checks_version() {
+        let identity = wire::Identity {
+            manufacturer: 1,
+            image_type: 2,
+            version: 3,
+        };
+        let mut device = Device::new("00:00:00:00:00:00:00:01".into(), 0x1234);
+        device.endpoints.push(store::Endpoint {
+            id: 1,
+            profile: HA_PROFILE,
+            out_clusters: vec![cluster::OTA],
+            ..Default::default()
+        });
+        let ieee = parse_eui64(&device.ieee).unwrap();
+        let mut address_map = ziggurat_driver::zigbee_stack::AddressMap::new(Nwk(0), Eui64([0; 8]));
+        address_map.update_mapping(ieee, Nwk(0x1234));
+        let addresses = RefCell::new(Vec::new());
+        let verified = verify_firmware(identity, Duration::ZERO, || {
+            let dst = Hub::ota_destination_from_map(
+                Hub::ota_endpoint(&device).unwrap(),
+                ieee,
+                &address_map,
             )
-        };
-        let (payload, next) = match result {
-            Ok(data) => data,
-            Err(error) => {
-                let _ = self.ota_send(dst, seq, 5, &[wire::ABORT]);
-                self.ota_finish(ieee, &token, "failed", Some(error.to_string()));
-                return None;
-            }
-        };
-        if token.load(AtomicOrdering::Relaxed) || self.ota_send(dst, seq, 5, &payload).is_err() {
-            return None;
-        }
-        let status = {
-            let mut ota = self.ota.lock().unwrap();
-            let active = ota
-                .as_mut()
-                .filter(|a| Arc::ptr_eq(&a.cancel, &token) && a.page_id == job)?;
-            active.sent = active.sent.max(next);
-            if active.last_publish.elapsed() >= PROGRESS_INTERVAL {
-                active.last_publish = Instant::now();
-                Some(active.progress())
+            .unwrap();
+            addresses.borrow_mut().push(dst.nwk);
+            // The Zigbee stack learns the new address before a device announce reaches the hub.
+            address_map.update_mapping(ieee, Nwk(0x5678));
+            let current = if dst.nwk == 0x1234 {
+                wire::Identity {
+                    version: 2,
+                    ..identity
+                }
             } else {
-                None
-            }
-        };
-        if let Some(status) = status {
-            self.set_state_values(ieee, vec![("update", status)]);
-        }
-        Some(next)
+                identity
+            };
+            std::future::ready(Some(wire::Query {
+                current,
+                hardware: None,
+            }))
+        })
+        .await;
+        assert!(verified);
+        assert_eq!(*addresses.borrow(), [0x1234, 0x5678]);
+        assert_eq!(device.nwk, 0x1234);
+        address_map.forget_address(Nwk(0x5678));
+        address_map.update_mapping(Eui64([2; 8]), Nwk(0x1234));
+        assert!(
+            Hub::ota_destination_from_map(Hub::ota_endpoint(&device).unwrap(), ieee, &address_map)
+                .is_err()
+        );
+
+        let attempts = Cell::new(0);
+        let verified = verify_firmware(identity, Duration::ZERO, || {
+            attempts.set(attempts.get() + 1);
+            std::future::ready(None)
+        })
+        .await;
+        assert!(!verified);
+        assert_eq!(attempts.get(), 3);
     }
 }

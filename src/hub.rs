@@ -163,7 +163,7 @@ pub struct DeviceView {
 enum PendingKey {
     Zdo { cluster: u16, tsn: u8 },
     Zcl { nwk: u16, seq: u8 },
-    OtaVersion { nwk: u16, ep: u8 },
+    OtaVersion { ieee: [u8; 8], ep: u8 },
 }
 
 pub struct Hub {
@@ -218,6 +218,7 @@ pub struct Hub {
     scene_lock: tokio::sync::Mutex<()>,
     ota: Mutex<Option<crate::ota::Active>>,
     ota_control: tokio::sync::Mutex<()>,
+    ota_foreground: Mutex<Option<Instant>>,
     mqtt_status: Mutex<String>,
 }
 
@@ -365,7 +366,9 @@ fn untouched_name(device: &Device) -> bool {
 fn prune_state(device: &mut Device) {
     let features = devices::features(device);
     let has_color = crate::light_color::Capabilities::from_features(&features).enabled();
-    device.state.retain(|key, _| (has_color && key == "color") || features.iter().any(|f| f.key == key.as_str()));
+    device.state.retain(|key, _| {
+        key == "update" || (has_color && key == "color") || features.iter().any(|f| f.key == key.as_str())
+    });
 }
 
 /// Gives interviewed devices that still have an automatic name a name from their
@@ -713,6 +716,7 @@ impl Hub {
         );
 
         apply_default_names(&mut data);
+        let recovered_ota = data.recover_interrupted_ota();
         let mqtt_settings = data.settings.mqtt.clone();
         let matter_settings = data.settings.matter.clone();
         let (matter_commands, matter_command_rx) = mpsc::unbounded_channel();
@@ -763,6 +767,7 @@ impl Hub {
             mqtt_status: Mutex::new("disabled".into()),
             ota: Mutex::new(None),
             ota_control: tokio::sync::Mutex::new(()),
+            ota_foreground: Mutex::new(None),
             offline: Mutex::new(HashSet::new()),
             scanning: tokio::sync::Mutex::new(()),
             web_scan: Mutex::new(None),
@@ -771,7 +776,7 @@ impl Hub {
 
         tokio::spawn(hub.clone().notification_loop());
         tokio::spawn(hub.clone().saver());
-        if reporting_reads_added {
+        if reporting_reads_added || recovered_ota {
             hub.dirty.notify_one();
         }
         tokio::spawn(hub.clone().table_snapshots());
@@ -898,6 +903,7 @@ impl Hub {
         self.stack
             .send_aps_groupcast(id, HA_PROFILE, cluster_id, HUB_ENDPOINT, RADIUS, frame, TxPriority::UserNormal)
             .map_err(|e| anyhow!("cannot send to the group: {e:?}"))?;
+        self.note_ota_foreground();
         for member in members {
             let Some(device) = self.device(&member.ieee) else {
                 continue;
@@ -1551,6 +1557,9 @@ impl Hub {
             return;
         };
         let ieee = self.ieee_for_nwk(source);
+        if cluster_id != cluster::OTA {
+            self.note_ota_foreground();
+        }
 
         if !header.cluster_specific() {
             match header.command {
@@ -1587,8 +1596,8 @@ impl Hub {
         if cluster_id == cluster::OTA && !header.server_to_client() && header.manufacturer.is_none()
             && dst_ep == HUB_ENDPOINT
         {
-            if let Some(ieee) = &ieee {
-                self.handle_ota(ieee,source,src_ep,&header,payload);
+            if let Some(ieee) = self.ota_source(source) {
+                self.handle_ota(&ieee, source, src_ep, &header, payload);
             }
             return;
         }
@@ -1865,6 +1874,25 @@ impl Hub {
         data: Vec<u8>,
         aps_ack: bool,
     ) -> Result<()> {
+        self.send_with_priority(nwk, profile, cluster_id, src_ep, dst_ep, data, aps_ack, TxPriority::UserNormal)
+    }
+
+    fn note_ota_foreground(&self) {
+        *self.ota_foreground.lock().unwrap() = Some(Instant::now());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_with_priority(
+        &self,
+        nwk: u16,
+        profile: u16,
+        cluster_id: u16,
+        src_ep: u8,
+        dst_ep: u8,
+        data: Vec<u8>,
+        aps_ack: bool,
+        priority: TxPriority,
+    ) -> Result<()> {
         let sleepy = self.is_sleepy(nwk);
         self.stack
             .send_aps_unicast(
@@ -1879,11 +1907,14 @@ impl Hub {
                 data,
                 None,
                 sleepy,
-                TxPriority::UserNormal,
+                priority,
                 RouteDirective::StackDecides,
             )
-            .map(drop)
-            .map_err(|e| anyhow!("cannot queue the send: {e:?}"))
+            .map_err(|e| anyhow!("cannot queue the send: {e:?}"))?;
+        if cluster_id != cluster::OTA {
+            self.note_ota_foreground();
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2039,7 +2070,7 @@ impl Hub {
             &[0x00, 100],
         );
         self.request(
-            PendingKey::OtaVersion { nwk: device.nwk, ep: ep.id },
+            PendingKey::OtaVersion { ieee: parse_eui64(&device.ieee)?.0, ep: ep.id },
             device.nwk,
             ep.profile,
             cluster::OTA,
@@ -3154,6 +3185,7 @@ impl Hub {
         self.stack
             .send_aps_groupcast(id, HA_PROFILE, cluster_id, HUB_ENDPOINT, RADIUS, frame, TxPriority::UserNormal)
             .map_err(|e| anyhow!("cannot send to the group: {e:?}"))?;
+        self.note_ota_foreground();
         info!("Group {id} {key} = {value}");
         for device in member_devices {
             // Only members that have the feature

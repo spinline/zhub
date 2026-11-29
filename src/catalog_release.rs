@@ -1,7 +1,10 @@
 //! Fetch verified catalog releases from the fixed Zhub GitHub repository.
 
 use std::io::{Read, Write};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -121,6 +124,17 @@ pub(crate) fn curl<T>(
     redirects: bool,
     read: impl FnOnce(&mut dyn Read) -> Result<T>,
 ) -> Result<T> {
+    curl_with_cancel(url, timeout, max_size, redirects, None, read)
+}
+
+pub(crate) fn curl_with_cancel<T>(
+    url: &str,
+    timeout: &str,
+    max_size: u64,
+    redirects: bool,
+    cancel: Option<&AtomicBool>,
+    read: impl FnOnce(&mut dyn Read) -> Result<T>,
+) -> Result<T> {
     let mut command = Command::new("curl");
     command
         .args([
@@ -146,21 +160,84 @@ pub(crate) fn curl<T>(
     if redirects {
         command.args(["--location", "--max-redirs", "4"]);
     }
-    let mut child = command.arg(url).spawn().map_err(|error| match error.kind() {
+    let child = command.arg(url).spawn().map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => anyhow::anyhow!(
             "GitHub updates require curl on the hub. On Entware, install curl with working CA certificates."),
         _ => anyhow::Error::new(error).context("Cannot start curl"),
     })?;
+    let (result, status) = read_child(child, cancel, read)?;
+    let result = result?;
+    ensure!(status.success(), "GitHub HTTPS request failed ({status})");
+    Ok(result)
+}
+
+// The OTA reader can block in a pipe read even when curl has stopped receiving data.
+fn read_child<T>(
+    mut child: Child,
+    cancel: Option<&AtomicBool>,
+    read: impl FnOnce(&mut dyn Read) -> Result<T>,
+) -> Result<(Result<T>, ExitStatus)> {
     let mut stdout = child.stdout.take().expect("curl stdout is piped");
+    if let Some(cancel) = cancel {
+        let child = Mutex::new(child);
+        return std::thread::scope(|scope| {
+            let (reader_done, finished) = mpsc::channel();
+            let child_for_thread = &child;
+            let watcher = std::thread::Builder::new()
+                .name("ota-curl".into())
+                .stack_size(128 * 1024)
+                .spawn_scoped(scope, move || -> Result<ExitStatus> {
+                    let mut child = child_for_thread.lock().unwrap();
+                    let mut reader_finished = false;
+                    loop {
+                        if cancel.load(Ordering::Relaxed) {
+                            let _ = child.kill();
+                            child.wait().context("cannot reap cancelled curl")?;
+                            anyhow::bail!("OTA cancelled");
+                        }
+                        if let Some(status) = child.try_wait().context("cannot poll curl")? {
+                            return Ok(status);
+                        }
+                        if reader_finished {
+                            std::thread::sleep(Duration::from_millis(100));
+                            continue;
+                        }
+                        match finished.recv_timeout(Duration::from_millis(100)) {
+                            Ok(true) => reader_finished = true,
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            Ok(false) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                let _ = child.kill();
+                                return child.wait().context("cannot reap curl");
+                            }
+                        }
+                    }
+                });
+            let watcher = match watcher {
+                Ok(watcher) => watcher,
+                Err(error) => {
+                    let mut child = child.lock().unwrap();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(error).context("cannot start OTA download monitor");
+                }
+            };
+            let result = read(&mut stdout);
+            drop(stdout);
+            let _ = reader_done.send(result.is_ok());
+            let status = watcher
+                .join()
+                .map_err(|_| anyhow::anyhow!("OTA download monitor failed"))??;
+            ensure!(!cancel.load(Ordering::Relaxed), "OTA cancelled");
+            Ok((result, status))
+        });
+    }
     let result = read(&mut stdout);
     drop(stdout);
     if result.is_err() {
         let _ = child.kill();
     }
     let status = child.wait().context("Cannot wait for curl")?;
-    let result = result?;
-    ensure!(status.success(), "GitHub HTTPS request failed ({status})");
-    Ok(result)
+    Ok((result, status))
 }
 
 pub(crate) fn latest() -> Result<Option<CatalogRelease>> {
@@ -243,6 +320,33 @@ mod tests {
 
     fn parse(releases: Value) -> Result<Option<CatalogRelease>> {
         release_from_metadata(releases.to_string().as_bytes())
+    }
+
+    #[test]
+    fn cancel_kills_a_child_that_stalls_with_stdout_open() {
+        let child = Command::new("/bin/sleep")
+            .arg("10")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let cancel = AtomicBool::new(false);
+        let (reading, ready) = mpsc::channel();
+        let started = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            let cancel_from_thread = &cancel;
+            scope.spawn(move || {
+                ready.recv().unwrap();
+                cancel_from_thread.store(true, Ordering::Relaxed);
+            });
+            let outcome = read_child(child, Some(&cancel), |pipe| {
+                reading.send(()).unwrap();
+                let mut byte = [0];
+                std::io::Read::read_exact(pipe, &mut byte)?;
+                Ok(())
+            });
+            assert_eq!(outcome.unwrap_err().to_string(), "OTA cancelled");
+        });
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 
     #[test]

@@ -202,6 +202,7 @@ async fn run(args: Args, logging: std::sync::Arc<logging::Logging>) -> Result<()
         _ = hub.restart_requested() => info!("Restarting"),
     }
 
+    hub.interrupt_ota_on_shutdown();
     hub.refresh_tables();
     hub.save_now().await?;
     info!("State saved");

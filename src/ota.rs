@@ -380,10 +380,14 @@ impl Image {
             .mode(0o600)
             .open(&guard.0)?;
         std::fs::remove_file(&guard.0)?;
-        let bytes =
-            crate::catalog_release::curl(&candidate.url, "180", max_length, false, |reader| {
-                copy_verified(reader, &mut file, &candidate.sha512, max_length, cancel)
-            })?;
+        let bytes = crate::catalog_release::curl_with_cancel(
+            &candidate.url,
+            "180",
+            max_length,
+            false,
+            Some(cancel),
+            |reader| copy_verified(reader, &mut file, &candidate.sha512, max_length, cancel),
+        )?;
         file.sync_data()?;
         // The unlinked spool is reclaimed on close, including after a crash.
         Self::open(file, candidate, query, ieee, bytes)
@@ -493,6 +497,8 @@ pub struct Active {
     pub image: Option<Image>,
     pub sent: u32,
     pub page_id: u64,
+    pub block_task: Option<tokio::task::AbortHandle>,
+    pub last_block: Option<Instant>,
     pub last_publish: Instant,
     pub offered: bool,
     pub ended: bool,
@@ -502,6 +508,52 @@ impl Active {
     pub fn expired(&self, now: Instant) -> bool {
         now.duration_since(self.last_request) >= IDLE_TIMEOUT
             || now.duration_since(self.started) >= MAX_SESSION
+    }
+
+    pub fn offer_for(&mut self, query: Query, now: Instant) -> Option<Vec<u8>> {
+        if self.ended
+            || self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+            || query != self.query
+        {
+            return None;
+        }
+        let image = self.image.as_ref()?;
+        self.last_request = now;
+        self.offered = true;
+        Some(image.offer())
+    }
+
+    pub fn accept_block(&mut self, request: Block, now: Instant) -> Option<u32> {
+        let image = self.image.as_ref()?;
+        if !self.offered
+            || self.ended
+            || self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+            || request.image != image.identity
+            || request.offset > self.sent
+            || request.offset >= image.size
+        {
+            return None;
+        }
+        if let Some(task) = self.block_task.take() {
+            task.abort();
+        }
+        self.page_id = self.page_id.wrapping_add(1);
+        self.last_request = now;
+        Some(image.size)
+    }
+
+    pub fn received_end(&mut self, identity: Identity, status: u8) -> Option<bool> {
+        let image = self.image.as_ref()?;
+        if self.ended
+            || !self.offered
+            || identity != image.identity
+            || self.cancel.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return None;
+        }
+        let complete = status == 0 && self.sent == image.size;
+        self.ended = complete;
+        Some(complete)
     }
 
     pub fn progress(&self) -> serde_json::Value {
@@ -687,23 +739,95 @@ mod tests {
         assert!(Image::open(test_file(&bad), &candidate, query, [0; 8], 700).is_err());
     }
 
-    #[test]
-    fn timeout_and_malformed_block_handling() {
-        let now = Instant::now();
-        let session = Active {
+    fn session(now: Instant, query: Query, image: Option<Image>) -> Active {
+        Active {
             ieee: "device".into(),
             endpoint: 3,
-            query: query(),
+            query,
             cancel: Arc::new(AtomicBool::new(false)),
             started: now,
             last_request: now,
-            image: None,
+            image,
             sent: 0,
             page_id: 0,
+            block_task: None,
+            last_block: None,
             last_publish: now,
             offered: false,
             ended: false,
+        }
+    }
+
+    #[test]
+    fn ota_lifecycle_offer_transfer_retry_upgrade_and_cancel() {
+        let now = Instant::now();
+        let query = query();
+        let bytes = sample(query, 134, false);
+        let candidate = candidate(query, &bytes);
+        let image = Image::open(
+            test_file(&bytes),
+            &candidate,
+            query,
+            [0; 8],
+            bytes.len() as u64,
+        )
+        .unwrap();
+        let identity = image.identity;
+        let mut active = session(now, query, None);
+        assert!(active.offer_for(query, now).is_none());
+        assert_eq!(active.progress()["state"], "downloading");
+        active.image = Some(image);
+        let mut wrong_query = query;
+        wrong_query.current.version += 1;
+        assert!(active.offer_for(wrong_query, now).is_none());
+        let mut request = Block {
+            image: identity,
+            offset: 0,
+            max: 50,
+            page: None,
+            address: None,
         };
+        assert!(active.accept_block(request, now).is_none());
+        assert_eq!(active.offer_for(query, now).unwrap()[0], 0);
+        assert_eq!(active.progress()["state"], "updating");
+
+        request.offset = 50;
+        assert!(active.accept_block(request, now).is_none());
+        request.offset = 0;
+        for (offset, expected) in [(0, 50), (0, 50), (50, 100), (100, 134)] {
+            request.offset = offset;
+            request.page = (offset == 50).then_some((50, 80));
+            assert_eq!(active.accept_block(request, now), Some(134));
+            let (_, next) = active
+                .image
+                .as_ref()
+                .unwrap()
+                .block(request, offset, 64)
+                .unwrap();
+            assert_eq!(next, expected);
+            active.sent = active.sent.max(next);
+        }
+        assert_eq!(active.progress()["progress"], 100.0);
+        assert_eq!(active.received_end(query.current, 0), None);
+        assert_eq!(active.received_end(identity, 0), Some(true));
+        assert!(active.ended);
+        assert!(active.offer_for(query, now).is_none());
+        assert!(active.accept_block(request, now).is_none());
+
+        active.ended = false;
+        active.sent = 50;
+        assert_eq!(active.received_end(identity, 0), Some(false));
+        active
+            .cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(active.accept_block(request, now).is_none());
+        assert!(active.received_end(identity, 0).is_none());
+    }
+
+    #[test]
+    fn timeout_and_malformed_block_handling() {
+        let now = Instant::now();
+        let session = session(now, query(), None);
         assert!(!session.expired(now + Duration::from_secs(1)));
         assert!(session.expired(now + IDLE_TIMEOUT));
         let mut body = vec![0];
