@@ -355,6 +355,7 @@ function convert(definition, manufacturer, zigbeeModel) {
   };
 }
 
+export { ts, convert as convertTuyaDefinition };
 function sourceIndex(source) {
   const parsed = ts.createSourceFile("tuya.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   requireThat(parsed.parseDiagnostics.length === 0, "invalid upstream TypeScript");

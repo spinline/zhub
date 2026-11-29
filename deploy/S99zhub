@@ -5,6 +5,7 @@
 ARGS="--device /dev/ttyUSB0 --baudrate 460800 --flow-control software --log-level info,ziggurat_driver=warn"
 BIN=/opt/bin/zhub
 LOG=/opt/var/log/zhub.log
+SERVICE_LOG="$LOG.service"
 PIDFILE=/opt/var/run/zhub.pid
 MAX_LOG=1048576
 
@@ -32,13 +33,13 @@ start() {
         child=""
         trap '[ -n "$child" ] && kill "$child" 2>/dev/null; wait "$child"; exit 0' TERM INT
         while true; do
-            if [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt "$MAX_LOG" ]; then
-                mv "$LOG" "$LOG.1"
+            if [ -f "$SERVICE_LOG" ] && [ "$(wc -c < "$SERVICE_LOG")" -gt "$MAX_LOG" ]; then
+                mv "$SERVICE_LOG" "$SERVICE_LOG.1"
             fi
-            $BIN $ARGS >> "$LOG" 2>&1 &
+            $BIN $ARGS --log-file "$LOG" >> "$SERVICE_LOG" 2>&1 &
             child=$!
             wait "$child"
-            echo "$(date '+%F %T') zhub exited (code $?), restarting in 5 s" >> "$LOG"
+            echo "$(date '+%F %T') zhub exited (code $?), restarting in 5 s" >> "$SERVICE_LOG"
             sleep 5
         done
     ) < /dev/null > /dev/null 2>&1 &

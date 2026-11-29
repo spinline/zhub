@@ -442,7 +442,7 @@ impl Bridge {
                 let view = self.view(endpoint)?;
                 Ok(Info {
                     name: view.device.name.clone(),
-                    vendor: view.definition.map(|d| d.vendor.to_owned()).or(view.device.manufacturer.clone()).unwrap_or_default(),
+                    vendor: view.definition.map(|d| d.vendor.to_string()).or(view.device.manufacturer.clone()).unwrap_or_default(),
                     product: view.device.model.clone().unwrap_or_default(),
                     serial: target.key(),
                     reachable: !view.offline,

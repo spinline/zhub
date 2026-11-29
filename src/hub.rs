@@ -137,7 +137,7 @@ pub struct DeviceView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub definition: Option<devices::DefinitionInfo>,
     /// The UI schema: the device's features
-    pub features: Vec<Feature>,
+    pub features: devices::Shared<[Feature]>,
     pub interviewing: bool,
     /// A sleepy device to be interviewed when it wakes up
     pub waiting_for_wake: bool,
@@ -169,6 +169,7 @@ pub struct Hub {
     ieee: Eui64,
     state_path: PathBuf,
     data: Mutex<Persisted>,
+    save_lock: Mutex<()>,
     dirty: Notify,
     reporting_write: tokio::sync::Mutex<()>,
     pending: Mutex<HashMap<PendingKey, oneshot::Sender<Vec<u8>>>>,
@@ -221,10 +222,10 @@ struct WebScan {
 }
 
 /// Requests from the UI to the Matter bridge
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub enum MatterCommand {
     /// Lets a controller add the bridge (another controller, or after losing the pairing)
-    OpenCommissioning,
+    OpenCommissioning { reply: oneshot::Sender<Result<()>> },
     /// Forgets every controller: removes the fabrics and opens commissioning
     Reset,
 }
@@ -356,8 +357,8 @@ fn untouched_name(device: &Device) -> bool {
 
 /// Drops stale state keys the definition does not know (e.g. after the definition changed)
 fn prune_state(device: &mut Device) {
-    let keys: Vec<&str> = devices::features(device).iter().map(|f| f.key).collect();
-    device.state.retain(|key, _| keys.contains(&key.as_str()));
+    let features = devices::features(device);
+    device.state.retain(|key, _| features.iter().any(|f| f.key == key.as_str()));
 }
 
 /// Gives interviewed devices that still have an automatic name a name from their
@@ -433,7 +434,7 @@ fn apply_zcl_records(device: &mut Device, cluster_id: u16, manufacturer: Option<
             conv,
             manufacturer: code,
             ..
-        } = feature.source
+        } = feature.source.clone()
         else {
             continue;
         };
@@ -441,7 +442,7 @@ fn apply_zcl_records(device: &mut Device, cluster_id: u16, manufacturer: Option<
         if cluster != cluster_id || code.is_some_and(|code| manufacturer != Some(code)) {
             continue;
         }
-        let precision = match (device.model.as_deref(), feature.key) {
+        let precision = match (device.model.as_deref(), feature.key.as_str()) {
             (Some("SNZB-02P" | "SNZB-02D"), "temperature") => device.options.get("temperature_precision"),
             (Some("SNZB-02P" | "SNZB-02D"), "humidity") => device.options.get("humidity_precision"),
             _ => None,
@@ -461,7 +462,7 @@ fn apply_zcl_records(device: &mut Device, cluster_id: u16, manufacturer: Option<
                     let factor = 10_f64.powi(digits as i32);
                     decoded = json!((value * factor + 0.5).floor() / factor);
                 }
-                device.state.insert(feature.key.to_owned(), decoded);
+                device.state.insert(feature.key.to_string(), decoded);
             }
         }
     }
@@ -478,7 +479,7 @@ fn apply_tuya_datapoints<'a>(device: &mut Device, datapoints: &'a [tuya::Datapoi
         }
         for feature in matching {
             let value = match feature.source {
-                Source::Tuya { conv, .. } => match dp.as_int() {
+                Source::Tuya { ref conv, .. } => match dp.as_int() {
                     Some(raw) => feature.decode_int(raw),
                     None => conv.decode_text(&String::from_utf8_lossy(&dp.data)),
                 },
@@ -486,7 +487,7 @@ fn apply_tuya_datapoints<'a>(device: &mut Device, datapoints: &'a [tuya::Datapoi
                 Source::Attr { .. } | Source::Command(_) | Source::Actions(_) | Source::ThermostatSchedule => None,
             };
             if let Some(value) = value {
-                device.state.insert(feature.key.to_owned(), value);
+                device.state.insert(feature.key.to_string(), value);
             }
         }
     }
@@ -662,6 +663,7 @@ impl Hub {
             ieee,
             state_path: opts.state_path,
             data: Mutex::new(data),
+            save_lock: Mutex::new(()),
             dirty: Notify::new(),
             reporting_write: tokio::sync::Mutex::new(()),
             pending: Mutex::new(HashMap::new()),
@@ -778,6 +780,15 @@ impl Hub {
             bail!("Matter is disabled");
         }
         self.matter_commands.send(command).map_err(|_| anyhow!("the Matter bridge is not running"))
+    }
+
+    pub async fn open_matter_commissioning(&self) -> Result<()> {
+        let (reply, result) = oneshot::channel();
+        self.matter_command(MatterCommand::OpenCommissioning { reply })?;
+        tokio::time::timeout(Duration::from_secs(5), result)
+            .await
+            .context("the Matter bridge did not answer")?
+            .context("the Matter bridge stopped before opening pairing")?
     }
 
     // ---- For the Matter bridge ----
@@ -1130,8 +1141,13 @@ impl Hub {
         data.devices.values().map(|d| self.view(d, &data.settings)).collect()
     }
 
+    pub fn data_directory(&self) -> &std::path::Path {
+        self.state_path.parent().filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."))
+    }
+
     fn view(&self, device: &Device, settings: &store::Settings) -> DeviceView {
-        let features: Vec<_> = devices::features(device).into_iter().copied().collect();
+        let features = devices::feature_snapshot(device);
         let mut pending = Vec::new();
         let mut pending_reporting_reads = Vec::new();
         let reporting_fields = {
@@ -1605,14 +1621,14 @@ impl Hub {
         if !repeat {
             info!("{ieee} {key} = {name}");
             self.update_device(ieee, |d| {
-                d.state.insert(key.to_owned(), json!(name));
+                d.state.insert(key.to_string(), json!(name));
             });
             // Every press, also one that repeats the last value (the state then does not
             // change and no device event goes out)
             let _ = self.events.send(Event::Action {
                 ieee: ieee.to_owned(),
                 name: device.name.clone(),
-                key: key.to_owned(),
+                key: key.to_string(),
                 action: name,
             });
         }
@@ -2095,7 +2111,7 @@ impl Hub {
         let features = devices::features(&device);
 
         // Manufacturer-specific attributes go in requests of their own
-        let mut reports: BTreeMap<(u16, Option<u16>), Vec<(&str, ReportConfig)>> = BTreeMap::new();
+        let mut reports: BTreeMap<(u16, Option<u16>), Vec<(String, ReportConfig)>> = BTreeMap::new();
         let mut reads: BTreeMap<(u16, Option<u16>), Vec<u16>> = BTreeMap::new();
         for feature in &features {
             let Source::Attr {
@@ -2116,12 +2132,12 @@ impl Hub {
             if let Some(report) = report
                 && !reporting::uses_polling(&device, cluster)
             {
-                reports.entry((cluster, manufacturer)).or_default().push((feature.key, ReportConfig {
+                reports.entry((cluster, manufacturer)).or_default().push((feature.key.to_string(), ReportConfig {
                     attribute: attr,
                     ty,
-                    min_interval: device.reporting.get(feature.key).map_or(report.min, |r| r.minimum_report_interval),
-                    max_interval: device.reporting.get(feature.key).map_or(report.max, |r| r.maximum_report_interval),
-                    reportable_change: device.reporting.get(feature.key).map_or(report.change, |r| r.reportable_change),
+                    min_interval: device.reporting.get(feature.key.as_str()).map_or(report.min, |r| r.minimum_report_interval),
+                    max_interval: device.reporting.get(feature.key.as_str()).map_or(report.max, |r| r.maximum_report_interval),
+                    reportable_change: device.reporting.get(feature.key.as_str()).map_or(report.change, |r| r.reportable_change),
                 }));
             }
         }
@@ -2133,7 +2149,7 @@ impl Hub {
             };
             if !device.interviewed {
                 let ids: Vec<_> = entries.iter()
-                    .filter(|(key, _)| !device.initial_reporting.contains_key(*key))
+                    .filter(|(key, _)| !device.initial_reporting.contains_key(key.as_str()))
                     .map(|(_, config)| config.attribute)
                     .collect();
                 for chunk in ids.chunks(READ_CHUNK) {
@@ -2188,7 +2204,7 @@ impl Hub {
         }
 
         drop(_guard);
-        for &cluster_id in devices::extra_binds(&device) {
+        for &cluster_id in devices::extra_binds(&device).iter() {
             if let Some(ep) = device.endpoint_with_any(cluster_id) {
                 self.bind(ieee, nwk, device_ieee, ep, cluster_id).await;
             }
@@ -2263,14 +2279,14 @@ impl Hub {
                 ..
             } => {
                 if device.rx_on_when_idle {
-                    self.write_attribute(&device, feature, &value).await?;
+                    self.write_attribute(&device, &feature, &value).await?;
                     return Ok(false);
                 }
                 // Most sleepy devices (TRVZB) take it at their next poll, within a second
                 // or so: try once and answer like a mains device; queue only if it
                 // does not arrive
                 if self.take_writing_slot(ieee, SLOT_WAIT).await {
-                    let first = self.write_attribute_within(&device, feature, &value, Some(EAGER_WRITE_WAIT)).await;
+                    let first = self.write_attribute_within(&device, &feature, &value, Some(EAGER_WRITE_WAIT)).await;
                     self.writing.lock().unwrap().remove(ieee);
                     match first {
                         Ok(()) => {
@@ -2303,7 +2319,7 @@ impl Hub {
                 Ok(true)
             }
             Source::Attr { cluster, write, .. } => {
-                self.light_command(&device, feature, cluster, write, &value).await?;
+                self.light_command(&device, &feature, cluster, write, &value).await?;
                 Ok(false)
             }
             // Validation already refuses these
@@ -2433,7 +2449,7 @@ impl Hub {
         .await?;
         // Reports follow shortly; the UI need not wait
         self.update_device(&device.ieee, |d| {
-            d.state.insert(feature.key.to_owned(), value.clone());
+            d.state.insert(feature.key.to_string(), value.clone());
             if write == Write::Level {
                 d.state.insert("on".into(), json!(number() > 0.0));
             }
@@ -2495,7 +2511,7 @@ impl Hub {
         }
         info!("{} {} = {value}", device.ieee, feature.key);
         self.update_device(&device.ieee, |d| {
-            d.state.insert(feature.key.to_owned(), value.clone());
+            d.state.insert(feature.key.to_string(), value.clone());
         });
         Ok(())
     }
@@ -2662,7 +2678,7 @@ impl Hub {
             } else if let Some(attribute) = key.strip_prefix(reporting::REPORTING_READ_PREFIX) {
                 self.read_pending_reporting(&device.ieee, attribute, wait).await
             } else {
-                let Some(feature) = features.iter().find(|f| f.key == key) else {
+                let Some(feature) = features.iter().find(|f| f.key == key.as_str()) else {
                     continue;
                 };
                 self.write_attribute_within(device, feature, &value, wait).await
@@ -2820,13 +2836,13 @@ impl Hub {
         let _ = self.events.send(Event::Groups { groups: self.groups() });
     }
 
-    /// A new, empty group; ids count up from 1 as in Zigbee2MQTT
+    /// A new, empty group with an ID that has not been retired.
     pub fn create_group(&self, name: &str) -> Result<u16> {
         let name = name.trim();
         let id = {
             let mut data = self.data.lock().unwrap();
             Self::check_control_name(&data, name, None, None)?;
-            let id = (1..=0xFFF7).find(|id| !data.groups.iter().any(|g| g.id == *id)).context("no free group id")?;
+            let id = data.next_group_id().context("no free group id")?;
             data.groups.push(store::Group {
                 id,
                 name: name.to_owned(),
@@ -2862,8 +2878,8 @@ impl Hub {
         Ok(())
     }
 
-    /// Asks every member to leave the group, then forgets it (a member that does not
-    /// answer keeps the membership, which is harmless without the group)
+    /// Asks every member to leave, then retires the ID. Devices can retain group
+    /// memberships or bindings even after the group has been removed from Zhub.
     pub async fn delete_group(&self, id: u16) -> Result<()> {
         let _scene_lock=self.scene_lock.lock().await;
         let members = {
@@ -2879,6 +2895,7 @@ impl Hub {
             let mut data=self.data.lock().unwrap();
             data.groups.retain(|g| g.id != id);
             data.scenes.retain(|s|s.group_id!=id);
+            data.retired_group_ids.insert(id);
         }
         info!("Group {id} deleted");
         self.groups_changed();
@@ -3200,9 +3217,9 @@ impl Hub {
             }
             let definition = devices::definition_info(&device).map(|d| nm::Definition {
                 model: device.model.clone().unwrap_or_default(),
-                vendor: d.vendor.to_owned(),
-                description: d.description.to_owned(),
-                supports: devices::features(&device).iter().map(|f| f.key).collect::<Vec<_>>().join(", "),
+                vendor: d.vendor.to_string(),
+                description: d.description.to_string(),
+                supports: devices::features(&device).iter().map(|f| f.key.as_str()).collect::<Vec<_>>().join(", "),
             });
             nodes.push(Node {
                 ieee_addr: nm::eui64_hex(&device.ieee),
@@ -3357,10 +3374,14 @@ impl Hub {
         snapshot
     }
 
-    pub async fn save_now(&self) -> Result<()> {
-        let snapshot = self.snapshot();
-        let path = self.state_path.clone();
-        tokio::task::spawn_blocking(move || snapshot.save(&path)).await??;
+    pub async fn save_now(self: &Arc<Self>) -> Result<()> {
+        let hub = self.clone();
+        tokio::task::spawn_blocking(move || {
+            // Take the snapshot after acquiring the lock so a later write cannot
+            // replace a newer snapshot while the service is shutting down.
+            let _guard = hub.save_lock.lock().unwrap();
+            hub.snapshot().save(&hub.state_path)
+        }).await??;
         Ok(())
     }
 
@@ -3743,12 +3764,12 @@ mod tests {
             assert_eq!(devices::features(&device).len(), count);
             assert_eq!(devices::catalog::tuya_endpoint(&device), Some(1));
             for (index, feature) in devices::features(&device).into_iter().enumerate() {
-                assert_eq!(feature.key, format!("state_l{}", index + 1));
+                assert_eq!(feature.key.as_str(), format!("state_l{}", index + 1));
                 let dp = if index < 6 { index as u8 + 1 } else { index as u8 - 6 + 0x65 };
                 let on = index % 2 == 0;
                 assert!(apply_tuya_datapoints(&mut device, &[tuya::Datapoint::bool(dp, on)]).is_empty());
-                assert_eq!(device.state[feature.key], json!(on));
-                assert_tuya_catalog_write(&device, feature.key, json!(!on), tuya::Datapoint::bool(dp, !on));
+                assert_eq!(device.state[feature.key.as_str()], json!(on));
+                assert_tuya_catalog_write(&device, feature.key.as_str(), json!(!on), tuya::Datapoint::bool(dp, !on));
             }
             assert_eq!(device.state.len(), count);
             tested_relays += 1;
@@ -3992,7 +4013,7 @@ mod tests {
         let opts = Options {
             device: "mock".into(), baudrate: 460_800, state_path: dir.join("state.json"),
             channel: 11, tx_power: 0, sniff: false, flow_control: crate::radio::Flow::None,
-            logging: crate::logging::Logging::init("off", false).unwrap(),
+            logging: crate::logging::Logging::init("off", false, None).unwrap(),
         };
         let hub = Hub::start(opts, saved, crate::radio::Radio { phy, ieee }).await.unwrap();
 
@@ -4103,6 +4124,14 @@ mod tests {
     }
 
     #[test]
+    fn tuya_writes_use_the_datapoint_type() {
+        assert_eq!(tuya_datapoint(1, tuya::dp_type::BOOL, 1).unwrap(), tuya::Datapoint::bool(1, true));
+        assert_eq!(tuya_datapoint(2, tuya::dp_type::ENUM, 0).unwrap(), tuya::Datapoint::enumeration(2, 0));
+        assert_eq!(tuya_datapoint(16, tuya::dp_type::VALUE, 215).unwrap(), tuya::Datapoint::value(16, 215));
+        assert!(tuya_datapoint(45, tuya::dp_type::BITMAP, 0).is_err());
+    }
+
+    #[test]
     fn time_response_supports_both_epochs() {
         // 2026-01-01 00:00:00 UTC, UTC+3
         let now = 1_767_225_600;
@@ -4117,14 +4146,6 @@ mod tests {
 
         let unix = time_read_response(&[0x0000], now, 0, TimeBase::Unix1970);
         assert_eq!(&unix[4..], &(now as u32).to_le_bytes());
-    }
-
-    #[test]
-    fn tuya_writes_use_the_datapoint_type() {
-        assert_eq!(tuya_datapoint(1, tuya::dp_type::BOOL, 1).unwrap(), tuya::Datapoint::bool(1, true));
-        assert_eq!(tuya_datapoint(2, tuya::dp_type::ENUM, 0).unwrap(), tuya::Datapoint::enumeration(2, 0));
-        assert_eq!(tuya_datapoint(16, tuya::dp_type::VALUE, 215).unwrap(), tuya::Datapoint::value(16, 215));
-        assert!(tuya_datapoint(45, tuya::dp_type::BITMAP, 0).is_err());
     }
 
     #[test]

@@ -1,8 +1,11 @@
-//! Logging: stderr (the service redirects it to a file) plus the recent lines in memory
+//! Logging: stderr or a rotating file, plus the recent lines in memory
 //! for the UI's log viewer. The filter can be changed while running.
 
 use std::collections::VecDeque;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -13,6 +16,7 @@ use tracing_subscriber::{EnvFilter, Registry, reload};
 
 /// Lines kept for the UI
 const KEEP_LINES: usize = 1000;
+const MAX_LOG_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Line {
@@ -49,40 +53,107 @@ impl Buffer {
     }
 }
 
-/// Writes each event to stderr and, once complete, to the buffer
-struct Tee {
-    buffer: Arc<Buffer>,
+struct RotatingFile {
+    path: PathBuf,
+    previous: PathBuf,
+    file: File,
+    bytes: u64,
+    failed: bool,
 }
 
-struct TeeWriter {
+fn open_log(path: &Path) -> io::Result<File> {
+    OpenOptions::new().create(true).append(true).mode(0o600).open(path)
+}
+
+impl RotatingFile {
+    fn open(path: &Path) -> io::Result<Self> {
+        let mut previous = path.as_os_str().to_owned();
+        previous.push(".1");
+        let file = open_log(path)?;
+        let bytes = file.metadata()?.len();
+        Ok(Self { path: path.to_owned(), previous: previous.into(), file, bytes, failed: false })
+    }
+
+    fn append(&mut self, text: &[u8]) -> io::Result<()> {
+        let text = if text.len() as u64 > MAX_LOG_BYTES {
+            b"[Log entry exceeded the file size limit]\n".as_slice()
+        } else {
+            text
+        };
+        if self.bytes + text.len() as u64 > MAX_LOG_BYTES {
+            // Create the new file first so an open error leaves the current log intact.
+            let mut next = self.path.as_os_str().to_owned();
+            next.push(".next");
+            let next = PathBuf::from(next);
+            let file = OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&next)?;
+            fs::rename(&self.path, &self.previous)?;
+            if let Err(error) = fs::rename(&next, &self.path) {
+                fs::rename(&self.previous, &self.path)?;
+                return Err(error);
+            }
+            self.file = file;
+            self.bytes = 0;
+        }
+        let result = self.file.write_all(text);
+        if result.is_ok() {
+            self.bytes += text.len() as u64;
+        } else if let Ok(metadata) = self.file.metadata() {
+            self.bytes = metadata.len();
+        }
+        result
+    }
+}
+
+/// Writes each complete event to the output and the UI buffer.
+struct Tee {
     buffer: Arc<Buffer>,
+    file: Option<Mutex<RotatingFile>>,
+}
+
+struct TeeWriter<'a> {
+    tee: &'a Tee,
     text: Vec<u8>,
 }
 
-impl Write for TeeWriter {
+impl Write for TeeWriter<'_> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         self.text.extend_from_slice(data);
-        io::stderr().write_all(data)?;
         Ok(data.len())
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        io::stderr().flush()
+        Ok(())
     }
 }
 
-impl Drop for TeeWriter {
+impl Drop for TeeWriter<'_> {
     fn drop(&mut self) {
-        self.buffer.push(&String::from_utf8_lossy(&self.text));
+        if self.text.is_empty() {
+            return;
+        }
+        self.tee.buffer.push(&String::from_utf8_lossy(&self.text));
+        if let Some(file) = &self.tee.file {
+            let mut file = file.lock().unwrap();
+            match file.append(&self.text) {
+                Ok(()) => file.failed = false,
+                Err(error) if !file.failed => {
+                    file.failed = true;
+                    let _ = writeln!(io::stderr(), "Cannot write log {}: {error}", file.path.display());
+                }
+                Err(_) => {}
+            }
+        } else {
+            let _ = io::stderr().write_all(&self.text);
+        }
     }
 }
 
 impl<'a> MakeWriter<'a> for Tee {
-    type Writer = TeeWriter;
+    type Writer = TeeWriter<'a>;
 
     fn make_writer(&'a self) -> Self::Writer {
         TeeWriter {
-            buffer: self.buffer.clone(),
+            tee: self,
             text: Vec::new(),
         }
     }
@@ -96,16 +167,19 @@ pub struct Logging {
 
 impl Logging {
     /// Installs the global subscriber with the given filter (e.g. "info,ziggurat_driver=warn")
-    pub fn init(filter: &str, ansi: bool) -> Result<Arc<Self>> {
+    pub fn init(filter: &str, ansi: bool, log_path: Option<&Path>) -> Result<Arc<Self>> {
         let parsed = EnvFilter::try_new(filter).with_context(|| format!("invalid log level: {filter}"))?;
         let (layer, handle) = reload::Layer::new(parsed);
         let buffer = Arc::new(Buffer::default());
+        let file = log_path.map(|path| {
+            RotatingFile::open(path).with_context(|| format!("cannot open log {}", path.display()))
+        }).transpose()?.map(Mutex::new);
         tracing_subscriber::registry()
             .with(layer)
             .with(
                 tracing_subscriber::fmt::layer()
                     .with_ansi(ansi)
-                    .with_writer(Tee { buffer: buffer.clone() }),
+                    .with_writer(Tee { buffer: buffer.clone(), file }),
             )
             .init();
         Ok(Arc::new(Self {
@@ -130,6 +204,27 @@ impl Logging {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rotates_a_live_log_and_keeps_only_the_previous_file() {
+        let dir = std::env::temp_dir().join(format!("zhub-log-test-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("zhub.log");
+        let previous = dir.join("zhub.log.1");
+        fs::write(&path, vec![b'a'; MAX_LOG_BYTES as usize]).unwrap();
+        fs::write(&previous, b"old generation").unwrap();
+
+        let mut log = RotatingFile::open(&path).unwrap();
+        log.append(b"first\n").unwrap();
+        log.append(b"second\n").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first\nsecond\n");
+        assert_eq!(fs::metadata(&previous).unwrap().len(), MAX_LOG_BYTES);
+
+        log.append(&vec![b'b'; MAX_LOG_BYTES as usize]).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().len(), MAX_LOG_BYTES);
+        assert_eq!(fs::read(&previous).unwrap(), b"first\nsecond\n");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn buffer_keeps_the_newest_lines() {

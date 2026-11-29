@@ -1,0 +1,94 @@
+# Device catalog implementation plan
+
+The legacy loader parses all profile bodies at startup and keeps them for the
+life of the process. It scans manufacturer and model strings on each lookup.
+Compiled features borrow their strings and enum tables from that permanent
+storage, and device views copy those references into web and MQTT events.
+Removing a profile from the loader alone would therefore leave outstanding
+references.
+
+1. Give compiled definitions, features and queued events safe shared ownership.
+   Keep native constants and the existing Zigbee, MQTT and Matter handlers.
+   Index legacy JSON with offsets and load individual profiles through a bounded
+   cache. Treat a catalog replacement as a new generation.
+2. Preserve legacy local overrides, bundled catalog matches and the native and
+   generic fallbacks. Verify exact manufacturer and model matching, including
+   the bundled thermostat's identification before its model arrives.
+3. Build an AST-based Zigbee2MQTT compiler on the existing Tuya importer.
+   Reproduce the checked-in generated profiles and report every unsupported
+   converter or incomplete definition. Enable only fully translated profiles.
+4. Produce release artifacts with source revision, license and checksums. Use a
+   pinned input for reproducibility and keep production device overrides local.
+5. Expose catalog summary and device provenance through the authenticated web
+   API and verify an imported catalog before an atomic replacement. Retain one
+   previous generation for rollback.
+6. Measure startup and lookup costs with 100, 1,000, 5,000 and 10,000 profiles.
+   Run the existing Matter-on and Matter-off regression suites and check Linux
+   targets independently. Report the hardware and measurement boundaries.
+
+## Runtime and update format
+
+The existing JSON profile schema supplies each packed profile body. The package
+has a small header with source commit, version and license, followed by sorted
+20-byte index records and the JSON bodies. Lookup binary-searches the file index
+and checks the exact model and manufacturer before using a hashed match.
+Zhub keeps up to 32 compiled profiles per catalog. Paired devices and in-flight
+events may keep an active shared definition alive after its cache entry expires.
+
+The legacy JSON file retains its existing 1 MiB limit. It is indexed a profile at
+a time on startup and preserved on disk. Use a packed file for a large catalog.
+Selection order is legacy local, bundled, native Rust, generated and generic.
+The existing Zigbee state and Matter pairing data have the same format.
+
+The authenticated uploader accepts packages up to 64 MiB. It stages the upload
+beside the active file, verifies its SHA-256 and validates all records before
+renaming it into place. The previous package can be restored from Settings.
+The SHA-256 verifies integrity against the value from the release. Keep source
+and checksum together when transferring the package to an offline hub.
+
+## Build and verify a catalog
+
+Run these commands on a development or CI machine. Zhub's runtime remains a
+native binary.
+
+```sh
+npm ci --prefix tools/tuya-catalog --ignore-scripts
+node --test tools/tuya-catalog/import.test.mjs tools/z2m-compiler/compiler.test.mjs
+node tools/z2m-compiler/compiler.mjs verify-reference /path/to/pinned/tuya.ts
+node tools/z2m-compiler/compiler.mjs build /path/to/zigbee-herdsman-converters catalog-artifacts
+zhub --catalog-validate catalog-artifacts/device-catalog.zpc
+```
+
+The reference revision is in `tools/tuya-catalog/selection.json`. The CI workflow
+checks for an upstream revision without a catalog release. It compares the new
+catalog with the last published one when available. Manual dispatch can publish
+the verified package, checksum, source license and detailed conversion report.
+
+The compiler reads the TypeScript AST without executing converter code. The
+automatic path covers recognized Tuya datapoint mappings and a conservative
+subset of Modern Extend. Custom functions, advanced configuration, cluster
+commands and unrecognized endpoint mappings are reported for manual work.
+Existing native device behavior stays available. The 92-profile reference
+compares the JSON output field by field. Runtime validation also checks declared
+writes and read conversions against Zhub's encoders. These tests use simulated
+values and cover no new physical Zigbee devices.
+
+## Measured lookup costs
+
+Release build with Matter disabled, Apple Silicon macOS. Each package contains
+copies of an existing 17-feature relay profile with distinct fingerprints.
+Each row is the median of five processes. Peak RSS is from `wait4`. Cache-miss
+time averages 100 to 1,000 distinct lookups with the OS disk cache left intact.
+Cache-hit time averages 100,000 repeated lookups. These runs isolate the
+catalog path from the hub, radio and Matter.
+
+| Profiles | Package bytes | Peak RSS (MiB) | Open (µs) | Cache miss (µs) | Cache hit (ns) |
+|---:|---:|---:|---:|---:|---:|
+| 100 | 316,314 | 7.03 | 20 | 13.36 | 11.69 |
+| 1,000 | 3,162,114 | 7.05 | 24 | 14.95 | 12.80 |
+| 5,000 | 15,810,114 | 7.09 | 23 | 15.81 | 12.80 |
+| 10,000 | 31,620,114 | 7.05 | 21 | 16.33 | 12.99 |
+
+Create the fixtures with `node tools/z2m-compiler/benchmark.mjs /tmp/zhub-benchmark`
+and run `zhub --catalog-benchmark` with a generated package path. To measure
+production memory separately, sample the running hub on the target host.

@@ -1,0 +1,104 @@
+name: Device catalog
+
+on:
+  schedule:
+    - cron: '29 4 * * 1'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the verified package as a catalog release
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: device-catalog
+  cancel-in-progress: false
+
+jobs:
+  catalog:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          url=https://github.com/Koenkk/zigbee-herdsman-converters.git
+          sha=$(git ls-remote "$url" HEAD | cut -f1)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          tag="catalog-${sha:0:12}"
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,isDraft \
+            --jq 'map(select(.isDraft == false and (.tagName | startswith("catalog-")))) | .[0].tagName // ""' > "$RUNNER_TEMP/previous-catalog-tag"
+          if [[ "$GITHUB_EVENT_NAME" == schedule ]] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'build=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git init "$RUNNER_TEMP/herdsman"
+          git -C "$RUNNER_TEMP/herdsman" fetch --depth=1 "$url" "$sha"
+          git -C "$RUNNER_TEMP/herdsman" checkout --detach FETCH_HEAD
+          reference=$(node -p 'require("./tools/tuya-catalog/selection.json").upstream')
+          [[ "$reference" =~ ^[0-9a-f]{40}$ ]]
+          git -C "$RUNNER_TEMP/herdsman" fetch --depth=1 "$url" "$reference"
+          git -C "$RUNNER_TEMP/herdsman" show "$reference:src/devices/tuya.ts" > "$RUNNER_TEMP/reference-tuya.ts"
+          echo 'build=true' >> "$GITHUB_OUTPUT"
+      - if: steps.upstream.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          npm ci --prefix tools/tuya-catalog --ignore-scripts
+          node --test tools/tuya-catalog/import.test.mjs tools/z2m-compiler/compiler.test.mjs
+          node tools/z2m-compiler/compiler.mjs verify-reference "$RUNNER_TEMP/reference-tuya.ts"
+          previous=()
+          tag=$(cat "$RUNNER_TEMP/previous-catalog-tag")
+          if [[ -n "$tag" ]]; then
+            mkdir "$RUNNER_TEMP/previous-catalog"
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern catalog.json --dir "$RUNNER_TEMP/previous-catalog"
+            previous+=("$RUNNER_TEMP/previous-catalog/catalog.json")
+          fi
+          node tools/z2m-compiler/compiler.mjs build "$RUNNER_TEMP/herdsman" catalog-artifacts "${previous[@]}"
+      - if: steps.upstream.outputs.build == 'true'
+        run: |
+          rustup toolchain install nightly-2026-10-16 --profile minimal
+          cargo +nightly-2026-10-16 test --locked
+          cargo +nightly-2026-10-16 test --locked --features matter
+          (cd catalog-artifacts && sha256sum -c device-catalog.zpc.sha256)
+          cargo +nightly-2026-10-16 run --locked -- --catalog-validate catalog-artifacts/device-catalog.zpc
+      - if: always() && steps.upstream.outputs.build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: device-catalog
+          path: catalog-artifacts/
+          retention-days: 5
+          if-no-files-found: ignore
+    outputs:
+      tag: ${{ steps.upstream.outputs.tag }}
+
+  release:
+    needs: catalog
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: device-catalog
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.catalog.outputs.tag }}
+        run: |
+          sha256sum -c device-catalog.zpc.sha256
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
+            --title "Device catalog $TAG" --notes "Verified catalog package and upstream compatibility report." \
+            device-catalog.zpc device-catalog.zpc.sha256 catalog.json report.json LICENSE.upstream

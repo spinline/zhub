@@ -377,6 +377,15 @@ fn prepare_restore(backup: &mut Backup, old: &Backup) {
                 .saturating_add(RESTORE_COUNTER_INCREMENT);
         }
     }
+    if same_network {
+        // Devices can retain memberships for groups created after the backup.
+        backup.state.retired_group_ids.extend(&old.state.retired_group_ids);
+        for group in &old.state.groups {
+            if !backup.state.groups.iter().any(|restored| restored.id == group.id) {
+                backup.state.retired_group_ids.insert(group.id);
+            }
+        }
+    }
     // Keep existing Matter identities on a Zigbee-only restore of this coordinator.
     if backup.matter.is_empty() && same_coordinator && !old.matter.is_empty() {
         backup.matter.clone_from(&old.matter);

@@ -1,16 +1,18 @@
 //! Data-only device profiles. Tuya datapoints and ZCL attributes use the same
 //! feature handling as Rust definitions.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::os::unix::fs::FileExt;
+use std::sync::{Arc, Mutex, OnceLock};
+use sha2::{Digest, Sha256};
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
-use super::{Card, Conv, Definition, Feature, Kind, Place, Report, Source, TimeBase, Write};
+use super::{Card, Conv, Definition, Feature, Kind, Place, Report, Source, TimeBase, Write, Shared, EnumLabels};
 use crate::store::Device;
 use crate::tuya::dp_type;
 use crate::zcl::types;
@@ -22,12 +24,63 @@ const MAX_CATALOG_BYTES: u64 = 1024 * 1024;
 static BUNDLED_CATALOG: OnceLock<Catalog> = OnceLock::new();
 static SONOFF_CATALOG: OnceLock<Catalog> = OnceLock::new();
 static LOCAL_CATALOG: OnceLock<Catalog> = OnceLock::new();
+static GENERATED: std::sync::RwLock<Option<Arc<Catalog>>> = std::sync::RwLock::new(None);
+pub const PACKED_FILE: &str = "device-catalog.zpc";
+const PREVIOUS_FILE: &str = "device-catalog.previous";
+pub static UPDATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub const MAX_PACKED_BYTES: u64 = 64 * 1024 * 1024;
+const MAGIC: &[u8; 8] = b"ZHUBPC01";
+const RECORD_SIZE: u64 = 20;
+const CACHE_CAPACITY: usize = 32;
+const MAX_PROFILE_BYTES: usize = 256 * 1024;
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub(super) struct Catalog {
-    version: u8,
-    profiles: Vec<Profile>,
+    source: CatalogSource,
+    index: Index,
+    cache: Mutex<VecDeque<(u64, Arc<LoadedProfile>)>>,
+}
+
+enum Index {
+    Legacy(Box<[Record]>),
+    Packed { start: u64, count: usize, metadata: Metadata },
+}
+
+#[derive(serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Metadata {
+    version: String,
+    source_commit: String,
+    license: String,
+}
+
+impl Index {
+    fn len(&self) -> usize {
+        match self {
+            Self::Legacy(entries) => entries.len(),
+            Self::Packed { count, .. } => *count,
+        }
+    }
+}
+
+enum CatalogSource {
+    Embedded(&'static [u8]),
+    Disk(Mutex<File>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Record {
+    hash: u64,
+    offset: u64,
+    size: u32,
+}
+
+struct LoadedProfile {
+    model: Option<Shared<str>>,
+    manufacturer: Option<Shared<str>>,
+    definition: Shared<Definition>,
+    query_on_announce: bool,
+    tuya_endpoint: Option<u8>,
+    mqtt_on_off: Vec<Shared<str>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -49,10 +102,6 @@ struct Profile {
     #[serde(default)]
     time_base: TimeBase,
     features: Vec<Field>,
-    #[serde(skip)]
-    compiled_features: OnceLock<Vec<Feature>>,
-    #[serde(skip)]
-    definition: OnceLock<Definition>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -70,8 +119,6 @@ struct Field {
     #[serde(default)]
     mqtt_on_off: bool,
     kind: FieldKind,
-    #[serde(skip)]
-    enum_values: OnceLock<EnumValues>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,12 +128,6 @@ struct ZclAttribute {
     attribute: u16,
     data_type: u8,
     report: Option<Report>,
-}
-
-#[derive(Debug)]
-struct EnumValues {
-    labels: Vec<&'static str>,
-    raw: Vec<(i64, &'static str)>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -167,16 +208,9 @@ const fn yes() -> bool {
     true
 }
 
-impl Catalog {
-    pub(super) fn parse(text: &[u8]) -> Result<Self> {
-        let catalog: Self = serde_json::from_slice(text).context("invalid device profile JSON")?;
-        ensure!(
-            catalog.version == 1,
-            "unsupported device profile version {}",
-            catalog.version
-        );
-        let mut fingerprints = BTreeSet::new();
-        for profile in &catalog.profiles {
+impl Profile {
+    fn validate(&self) -> Result<()> {
+        let profile = self;
             ensure!(
                 !profile.model.trim().is_empty()
                     && profile
@@ -207,12 +241,6 @@ impl Catalog {
                     .is_none_or(|ep| (1..=240).contains(&ep)),
                 "invalid Tuya endpoint for {}",
                 profile.model
-            );
-            ensure!(
-                fingerprints.insert((&profile.model, &profile.manufacturer)),
-                "duplicate device profile for {} / {:?}",
-                profile.model,
-                profile.manufacturer
             );
             let mut keys = BTreeSet::new();
             let mut datapoints = BTreeSet::new();
@@ -255,46 +283,30 @@ impl Catalog {
                     );
                 }
             }
+        Ok(())
+    }
+
+    fn compile(self) -> LoadedProfile {
+        let mqtt_on_off = self.features.iter().filter(|field| field.mqtt_on_off)
+            .map(|field| Shared::owned(field.key.clone())).collect();
+        LoadedProfile {
+            model: None,
+            manufacturer: None,
+            definition: Shared::Owned(Arc::new(Definition {
+                fingerprint: &[],
+                vendor: self.vendor.map_or(Shared::Static("Tuya"), Shared::owned),
+                description: Shared::owned(self.description),
+                name: self.name.map(Shared::owned),
+                card: self.card,
+                features: Shared::Owned(self.features.into_iter().map(Field::compile).collect()),
+                binds: Shared::Owned(self.binds.into()),
+                time_base: self.time_base,
+                tuya_time_since_2000: self.tuya_time_since_2000,
+            })),
+            query_on_announce: self.query_on_announce,
+            tuya_endpoint: self.tuya_endpoint,
+            mqtt_on_off,
         }
-        Ok(catalog)
-    }
-
-    fn profile(
-        &'static self,
-        device: &Device,
-        allow_missing_model: bool,
-    ) -> Option<&'static Profile> {
-        self.profiles
-            .iter()
-            .filter(|profile| {
-                profile
-                    .manufacturer
-                    .as_deref()
-                    .is_none_or(|manufacturer| device.manufacturer.as_deref() == Some(manufacturer))
-                    && match device.model.as_deref() {
-                        Some(model) => model == profile.model,
-                        None => allow_missing_model && profile.manufacturer.is_some(),
-                    }
-            })
-            .max_by_key(|profile| profile.manufacturer.is_some())
-    }
-}
-
-impl Profile {
-    fn definition(&'static self) -> &'static Definition {
-        self.definition.get_or_init(|| Definition {
-            fingerprint: &[],
-            vendor: self.vendor.as_deref().unwrap_or("Tuya"),
-            description: &self.description,
-            name: self.name.as_deref(),
-            card: self.card,
-            features: self
-                .compiled_features
-                .get_or_init(|| self.features.iter().map(Field::compile).collect()),
-            binds: &self.binds,
-            time_base: self.time_base,
-            tuya_time_since_2000: self.tuya_time_since_2000,
-        })
     }
 }
 
@@ -437,7 +449,7 @@ impl Field {
         Ok(())
     }
 
-    fn compile(&'static self) -> Feature {
+    fn compile(self) -> Feature {
         let source = |dp_type, conv| match &self.zcl {
             Some(zcl) => Source::Attr {
                 cluster: zcl.cluster,
@@ -469,13 +481,13 @@ impl Field {
                 range_keys,
             } => (
                 Kind::Numeric {
-                    unit,
+                    unit: Shared::owned(unit.clone()),
                     min: *min,
                     max: *max,
                     step: *step,
                     range_keys: range_keys
                         .as_ref()
-                        .map(|[min, max]| (min.as_str(), max.as_str())),
+                        .map(|[min, max]| (Shared::owned(min.clone()), Shared::owned(max.clone()))),
                 },
                 source(
                     dp_type::VALUE,
@@ -496,29 +508,13 @@ impl Field {
                 ),
             ),
             FieldKind::Enum { wire, options } => {
-                let values = self.enum_values.get_or_init(|| {
-                    let mut seen = BTreeSet::new();
-                    EnumValues {
-                        labels: options
-                            .iter()
-                            .map(|o| o.value.as_str())
-                            .filter(|value| seen.insert(*value))
-                            .collect(),
-                        raw: options
-                            .iter()
-                            .map(|o| (i64::from(o.raw), o.value.as_str()))
-                            .collect(),
-                    }
-                });
-                (
-                    Kind::Enum {
-                        values: &values.labels,
-                    },
-                    source(
-                        wire.map_or(dp_type::VALUE, DiscreteWire::ty),
-                        Conv::Enum(&values.raw),
-                    ),
-                )
+                let mut seen = BTreeSet::new();
+                let raw: Arc<[(i64, Shared<str>)]> = options.iter()
+                    .map(|o| (i64::from(o.raw), Shared::owned(o.value.clone()))).collect();
+                let labels = options.iter().zip(raw.iter()).filter(|(option, _)| seen.insert(option.value.as_str()))
+                    .map(|(_, (_, label))| label.clone()).collect();
+                (Kind::Enum { values: EnumLabels::Owned(labels) },
+                    source(wire.map_or(dp_type::VALUE, DiscreteWire::ty), Conv::CatalogEnum(raw)))
             }
             FieldKind::Bitmap => (
                 super::common::numeric("", None, None, None),
@@ -570,38 +566,325 @@ impl Field {
                 },
             ),
         };
-        let feature = Feature::new(&self.key, &self.label, kind, self.place, source)
-            .describe(&self.description);
-        if self.writable {
-            feature
-        } else {
-            feature.read_only()
+        let access = if self.writable { source.access() } else { super::Access::Read };
+        Feature { key: Shared::owned(self.key), label: Shared::owned(self.label),
+            description: Shared::owned(self.description), kind, source, place: self.place,
+            access, presets: &[] }
+    }
+}
+
+fn fingerprint(model: Option<&str>, manufacturer: Option<&str>) -> u64 {
+    let mut hash = Sha256::new();
+    for field in [model, manufacturer] {
+        hash.update([u8::from(field.is_some())]);
+        if let Some(field) = field {
+            hash.update((field.len() as u64).to_le_bytes());
+            hash.update(field.as_bytes());
+        }
+    }
+    u64::from_le_bytes(hash.finalize()[..8].try_into().unwrap())
+}
+
+struct JsonScan<R> {
+    reader: R,
+    offset: u64,
+}
+
+impl<R: BufRead> JsonScan<R> {
+    fn peek(&mut self) -> Result<Option<u8>> {
+        Ok(self.reader.fill_buf()?.first().copied())
+    }
+
+    fn byte(&mut self) -> Result<u8> {
+        let byte = self.peek()?.context("unexpected end of catalog")?;
+        self.reader.consume(1);
+        self.offset += 1;
+        Ok(byte)
+    }
+
+    fn skip_space(&mut self) -> Result<()> {
+        while matches!(self.peek()?, Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.byte()?;
+        }
+        Ok(())
+    }
+
+    fn expect(&mut self, expected: u8) -> Result<()> {
+        self.skip_space()?;
+        ensure!(self.byte()? == expected, "invalid catalog JSON at byte {}", self.offset);
+        Ok(())
+    }
+
+    fn string(&mut self) -> Result<String> {
+        self.expect(b'"')?;
+        let mut raw = vec![b'"'];
+        loop {
+            ensure!(raw.len() < 256, "catalog key is too long");
+            let byte = self.byte()?;
+            raw.push(byte);
+            match byte {
+                b'\\' => raw.push(self.byte()?),
+                b'"' => return Ok(serde_json::from_slice(&raw)?),
+                _ => {}
+            }
+        }
+    }
+
+    fn object(&mut self, raw: &mut Vec<u8>) -> Result<u64> {
+        self.expect(b'{')?;
+        let offset = self.offset - 1;
+        raw.clear();
+        raw.push(b'{');
+        let mut depth = 1;
+        let mut quoted = false;
+        while depth != 0 {
+            ensure!(raw.len() < MAX_PROFILE_BYTES, "device profile is too large");
+            let byte = self.byte()?;
+            raw.push(byte);
+            if quoted {
+                match byte {
+                    b'\\' => raw.push(self.byte()?),
+                    b'"' => quoted = false,
+                    _ => {}
+                }
+            } else {
+                match byte {
+                    b'"' => quoted = true,
+                    b'{' => depth += 1,
+                    b'}' => depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+        Ok(offset)
+    }
+
+    fn next(&mut self, end: u8) -> Result<bool> {
+        self.skip_space()?;
+        match self.byte()? {
+            b',' => Ok(true),
+            byte if byte == end => Ok(false),
+            _ => anyhow::bail!("invalid catalog separator at byte {}", self.offset),
         }
     }
 }
 
-fn profile(device: &Device) -> Option<&'static Profile> {
-    LOCAL_CATALOG
-        .get()
-        .and_then(|catalog| catalog.profile(device, false))
-        .or_else(|| {
-            BUNDLED_CATALOG
-                .get_or_init(|| {
-                    Catalog::parse(BUNDLED.as_bytes()).expect("bundled device profiles are valid")
+fn scan_index(reader: impl BufRead, allow_missing_model: bool) -> Result<Box<[Record]>> {
+    let mut scan = JsonScan { reader, offset: 0 };
+    let mut records = Vec::new();
+    let mut fields = BTreeSet::new();
+    let mut keys = BTreeSet::new();
+    let mut raw = Vec::new();
+    scan.expect(b'{')?;
+    loop {
+        let key = scan.string()?;
+        ensure!(fields.insert(key.clone()), "duplicate catalog field {key}");
+        scan.expect(b':')?;
+        match key.as_str() {
+            "version" => scan.expect(b'1').context("unsupported catalog version")?,
+            "profiles" => {
+                scan.expect(b'[')?;
+                scan.skip_space()?;
+                if scan.peek()? == Some(b']') {
+                    scan.byte()?;
+                } else {
+                    loop {
+                        let offset = scan.object(&mut raw)?;
+                        let profile: Profile = serde_json::from_slice(&raw)
+                            .with_context(|| format!("invalid profile at byte {offset}"))?;
+                        profile.validate()?;
+                        let key = (profile.model, profile.manufacturer);
+                        let manufacturer = key.1.as_deref();
+                        let record = |model| Record { hash: fingerprint(model, manufacturer), offset, size: raw.len() as u32 };
+                        records.push(record(Some(key.0.as_str())));
+                        if allow_missing_model && manufacturer.is_some() {
+                            records.push(record(None));
+                        }
+                        ensure!(keys.insert(key), "duplicate device profile at byte {offset}");
+                        if !scan.next(b']')? { break; }
+                    }
+                }
+            }
+            _ => anyhow::bail!("unknown catalog field {key}"),
+        }
+        if !scan.next(b'}')? { break; }
+    }
+    scan.skip_space()?;
+    ensure!(fields.len() == 2 && scan.peek()?.is_none(), "incomplete catalog or trailing JSON");
+    records.sort_unstable();
+    Ok(records.into_boxed_slice())
+}
+
+impl Catalog {
+    fn embedded(bytes: &'static [u8], allow_missing_model: bool) -> Result<Self> {
+        let index = scan_index(Cursor::new(bytes), allow_missing_model)?;
+        Ok(Self { source: CatalogSource::Embedded(bytes), index: Index::Legacy(index), cache: Mutex::default() })
+    }
+
+    fn disk(path: &Path) -> Result<Self> {
+        let file = File::open(path)?;
+        ensure!(file.metadata()?.len() <= MAX_CATALOG_BYTES, "legacy catalog exceeds its 1 MiB limit");
+        let index = scan_index(BufReader::new(&file), false)?;
+        Ok(Self { source: CatalogSource::Disk(Mutex::new(file)), index: Index::Legacy(index), cache: Mutex::default() })
+    }
+
+    fn packed(path: &Path, validate: bool) -> Result<Self> {
+        let file = File::open(path)?;
+        let length = file.metadata()?.len();
+        ensure!((16..=MAX_PACKED_BYTES).contains(&length), "invalid packed catalog size");
+        let mut header = [0; 16];
+        file.read_exact_at(&mut header, 0)?;
+        ensure!(&header[..8] == MAGIC, "unknown packed catalog format");
+        let count = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
+        let metadata_len = u32::from_le_bytes(header[12..].try_into().unwrap()) as usize;
+        ensure!((1..=4096).contains(&metadata_len), "invalid catalog metadata size");
+        let start = 16 + metadata_len as u64;
+        let data_start = start + count as u64 * RECORD_SIZE;
+        ensure!(data_start <= length, "truncated catalog index");
+        let mut json = vec![0; metadata_len];
+        file.read_exact_at(&mut json, 16)?;
+        let metadata: Metadata = serde_json::from_slice(&json)?;
+        ensure!(!metadata.version.is_empty() && metadata.source_commit.len() == 40
+            && metadata.source_commit.bytes().all(|b| b.is_ascii_hexdigit())
+            && !metadata.license.is_empty(), "incomplete catalog metadata");
+        let catalog = Self { source: CatalogSource::Disk(Mutex::new(file)),
+            index: Index::Packed { start, count, metadata }, cache: Mutex::default() };
+        if validate {
+            let mut offset = data_start;
+            let mut previous = None;
+            for index in 0..count {
+                let record = catalog.record(index)?;
+                ensure!(previous.is_none_or(|previous| record.hash > previous),
+                    "duplicate fingerprint or unsorted packed index");
+                ensure!(record.offset == offset, "invalid packed profile offset");
+                offset += u64::from(record.size);
+                ensure!(offset <= length, "packed profile exceeds end of file");
+                let profile = catalog.load_profile(record)?;
+                profile.validate()?;
+                ensure!(fingerprint(Some(&profile.model), profile.manufacturer.as_deref()) == record.hash,
+                    "packed fingerprint does not match its profile");
+                profile.check_values()?;
+                previous = Some(record.hash);
+            }
+            ensure!(offset == length, "trailing packed catalog data");
+        }
+        Ok(catalog)
+    }
+
+    fn record(&self, i: usize) -> Result<Record> {
+        match &self.index {
+            Index::Legacy(index) => Ok(index[i]),
+            Index::Packed { start, .. } => {
+                let CatalogSource::Disk(file) = &self.source else { unreachable!() };
+                let mut raw = [0; RECORD_SIZE as usize];
+                file.lock().unwrap().read_exact_at(&mut raw, start + i as u64 * RECORD_SIZE)?;
+                Ok(Record {
+                    hash: u64::from_le_bytes(raw[..8].try_into().unwrap()),
+                    offset: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+                    size: u32::from_le_bytes(raw[16..].try_into().unwrap()),
                 })
-                .profile(device, true)
-        })
+            }
+        }
+    }
+
+    fn load_profile(&self, record: Record) -> Result<Profile> {
+        ensure!((1..=MAX_PROFILE_BYTES).contains(&(record.size as usize)), "invalid profile size");
+        match &self.source {
+            CatalogSource::Embedded(bytes) => {
+                let start = record.offset as usize;
+                Ok(serde_json::from_slice(&bytes[start..start + record.size as usize])?)
+            }
+            CatalogSource::Disk(file) => {
+                let mut file = file.lock().unwrap();
+                file.seek(SeekFrom::Start(record.offset))?;
+                let mut bytes = vec![0; record.size as usize];
+                file.read_exact(&mut bytes)?;
+                Ok(serde_json::from_slice(&bytes)?)
+            }
+        }
+    }
+
+    fn find(&self, model: Option<&str>, manufacturer: Option<&str>) -> Option<Arc<LoadedProfile>> {
+        let mut cache = self.cache.lock().unwrap();
+        if let Some(pos) = cache.iter().position(|(_, profile)| profile.matches(model, manufacturer)) {
+            let entry = cache.remove(pos).unwrap();
+            let profile = entry.1.clone();
+            cache.push_front(entry);
+            return Some(profile);
+        }
+        let hash = fingerprint(model, manufacturer);
+        let (mut lo, mut hi) = (0, self.index.len());
+        while lo < hi {
+            let middle = lo + (hi - lo) / 2;
+            if self.record(middle).ok()?.hash < hash { lo = middle + 1; } else { hi = middle; }
+        }
+        for i in lo..self.index.len() {
+            let record = self.record(i).ok()?;
+            if record.hash != hash { break; }
+            match self.load_profile(record) {
+                Ok(raw) if manufacturer == raw.manufacturer.as_deref()
+                    && model.is_none_or(|model| model == raw.model) => {
+                    if let Err(error) = raw.validate() {
+                        tracing::warn!("Invalid device profile: {error:#}");
+                        return None;
+                    }
+                    let mut profile = raw.compile();
+                    profile.model = model.map(|model| Shared::owned(model.to_owned()));
+                    profile.manufacturer = manufacturer.map(|manufacturer| Shared::owned(manufacturer.to_owned()));
+                    let profile = Arc::new(profile);
+                    cache.push_front((record.offset, profile.clone()));
+                    if cache.len() > CACHE_CAPACITY { cache.pop_back(); }
+                    return Some(profile);
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!("Cannot read device profile: {error:#}"),
+            }
+        }
+        None
+    }
+
+    fn profile(&self, device: &Device, allow_missing_model: bool) -> Option<Arc<LoadedProfile>> {
+        let model = device.model.as_deref();
+        let manufacturer = device.manufacturer.as_deref();
+        match model {
+            Some(model) => manufacturer.and_then(|m| self.find(Some(model), Some(m)))
+                .or_else(|| self.find(Some(model), None)),
+            None if allow_missing_model => manufacturer.and_then(|m| self.find(None, Some(m))),
+            None => None,
+        }
+    }
+}
+
+impl LoadedProfile {
+    fn matches(&self, model: Option<&str>, manufacturer: Option<&str>) -> bool {
+        self.model.as_deref() == model && self.manufacturer.as_deref() == manufacturer
+    }
+}
+
+fn resolved_profile(device: &Device) -> Option<(&'static str, Arc<LoadedProfile>)> {
+    LOCAL_CATALOG.get().and_then(|catalog| catalog.profile(device, false))
+        .map(|profile| ("local", profile))
+        .or_else(|| BUNDLED_CATALOG.get_or_init(|| Catalog::embedded(BUNDLED.as_bytes(), true)
+            .expect("bundled device profiles are valid")).profile(device, true).map(|profile| ("bundled", profile)))
+        .or_else(|| SONOFF_CATALOG.get_or_init(|| Catalog::embedded(SONOFF.as_bytes(), false)
+            .expect("bundled SONOFF profiles are valid")).profile(device, false).map(|profile| ("bundled", profile)))
         .or_else(|| {
-            SONOFF_CATALOG
-                .get_or_init(|| {
-                    Catalog::parse(SONOFF.as_bytes()).expect("bundled SONOFF profiles are valid")
-                })
-                .profile(device, false)
+            if super::native_definition(device).is_some() { return None; }
+            let catalog = GENERATED.read().unwrap().clone()?;
+            catalog.profile(device, false).map(|profile| ("generated", profile))
         })
 }
 
-pub(super) fn definition(device: &Device) -> Option<&'static Definition> {
-    profile(device).map(Profile::definition)
+fn profile(device: &Device) -> Option<Arc<LoadedProfile>> {
+    resolved_profile(device).map(|(_, profile)| profile)
+}
+
+pub(super) fn definition_with_source(device: &Device) -> Option<(Shared<Definition>, &'static str)> {
+    resolved_profile(device).map(|(source, profile)| (profile.definition.clone(), source))
+}
+
+pub(super) fn definition(device: &Device) -> Option<Shared<Definition>> {
+    profile(device).map(|profile| profile.definition.clone())
 }
 
 pub(crate) fn query_on_announce(device: &Device) -> bool {
@@ -613,37 +896,177 @@ pub(crate) fn tuya_endpoint(device: &Device) -> Option<u8> {
 }
 
 pub(crate) fn mqtt_on_off(device: &Device, key: &str) -> bool {
-    profile(device).is_some_and(|profile| {
-        profile
-            .features
-            .iter()
-            .any(|field| field.mqtt_on_off && field.key == key)
+    profile(device).is_some_and(|profile| profile.mqtt_on_off.iter().any(|field| field == &key))
+}
+
+pub fn load_local(data_dir: &Path) -> Result<Option<usize>> {
+    match Catalog::packed(&data_dir.join(PACKED_FILE), false) {
+        Ok(catalog) => *GENERATED.write().unwrap() = Some(Arc::new(catalog)),
+        Err(error) if error.downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) => {}
+        Err(error) => tracing::warn!("Cannot open generated catalog: {error:#}"),
+    }
+    let path = data_dir.join(FILE_NAME);
+    let catalog = match Catalog::disk(&path) {
+        Ok(catalog) => catalog,
+        Err(error) if error.downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::NotFound) => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("cannot load {}", path.display())),
+    };
+    let count = catalog.index.len();
+    LOCAL_CATALOG.set(catalog).map_err(|_| anyhow::anyhow!("local device catalog is already loaded"))?;
+    Ok(Some(count))
+}
+
+pub fn validate_packed(path: &Path) -> Result<usize> {
+    Ok(Catalog::packed(path, true)?.index.len())
+}
+
+impl Profile {
+    fn check_values(self) -> Result<()> {
+        let model = self.model.clone();
+        let device = Device::new("00:00:00:00:00:00:00:00".into(), 0);
+        for feature in self.compile().definition.features.iter() {
+            if feature.access != super::Access::ReadWrite { continue; }
+            let samples = match &feature.kind {
+                Kind::Binary => vec![serde_json::json!(false), serde_json::json!(true)],
+                Kind::Numeric { min, max, .. } => vec![serde_json::json!(min.or(*max).unwrap_or(0.0)),
+                    serde_json::json!(max.or(*min).unwrap_or(0.0))],
+                Kind::Enum { values } => values.iter().map(|v| serde_json::json!(v)).collect(),
+                _ => continue,
+            };
+            for sample in samples {
+                let value = feature.validate(&device, sample)
+                    .with_context(|| format!("{model}/{} invalid sample", feature.key))?;
+                let raw = feature.encode(&value)?;
+                match feature.source {
+                    Source::Attr { attr, ty, .. } => {
+                        let bytes = crate::zcl::encode_int(ty, raw)
+                            .with_context(|| format!("{model}/{} does not fit its ZCL type", feature.key))?;
+                        ensure!(!crate::zcl::write_attribute_payload(attr, ty, &bytes).is_empty());
+                    }
+                    Source::Tuya { dp, dp_type, .. } => {
+                        let dp = match dp_type {
+                            dp_type::VALUE => crate::tuya::Datapoint::value(dp, raw.try_into()?),
+                            dp_type::BOOL => {
+                                ensure!((0..=1).contains(&raw), "invalid Tuya BOOL");
+                                crate::tuya::Datapoint::bool(dp, raw != 0)
+                            }
+                            dp_type::ENUM => crate::tuya::Datapoint::enumeration(dp, raw.try_into()?),
+                            _ => anyhow::bail!("unsupported writable Tuya wire type"),
+                        };
+                        let decoded = crate::tuya::parse_datapoints(&crate::tuya::data_request(1, &[dp]));
+                        ensure!(decoded.first().and_then(|dp| dp.as_int()) == Some(raw));
+                    }
+                    _ => continue,
+                }
+                ensure!(feature.decode_int(raw).is_some(), "{model}/{} write has no matching read value", feature.key);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn benchmark(path: &Path) -> Result<serde_json::Value> {
+    use std::time::Instant;
+    let start = Instant::now();
+    let catalog = Catalog::packed(path, false)?;
+    let open_us = start.elapsed().as_micros();
+    let count = catalog.index.len();
+    ensure!(count > 0, "empty benchmark catalog");
+    let samples = count.min(1_000);
+    let mut cold_ns = 0;
+    for sample in 0..samples {
+        let model = format!("BENCH-{:05}", sample * count / samples);
+        let start = Instant::now();
+        let profile = catalog.find(Some(&model), Some("Benchmark")).context("missing benchmark profile")?;
+        cold_ns += start.elapsed().as_nanos();
+        std::hint::black_box(profile);
+    }
+    catalog.find(Some("BENCH-00000"), Some("Benchmark")).context("missing benchmark profile")?;
+    let start = Instant::now();
+    for _ in 0..100_000 {
+        std::hint::black_box(catalog.find(Some("BENCH-00000"), Some("Benchmark")));
+    }
+    Ok(serde_json::json!({"profiles": count, "open_us": open_us,
+        "cold_samples": samples, "cold_mean_us": cold_ns as f64 / samples as f64 / 1000.0,
+        "warm_mean_ns": start.elapsed().as_nanos() as f64 / 100_000.0,
+        "cached": catalog.cache.lock().unwrap().len()}))
+}
+
+pub fn status(directory: &Path) -> serde_json::Value {
+    let generated = GENERATED.read().unwrap().clone();
+    let metadata = generated.as_ref().and_then(|catalog| match &catalog.index {
+        Index::Packed { metadata, .. } => Some(metadata),
+        _ => None,
+    });
+    let loaded = [LOCAL_CATALOG.get(), BUNDLED_CATALOG.get(), SONOFF_CATALOG.get(), generated.as_deref()]
+        .into_iter().flatten().map(|catalog| catalog.cache.lock().unwrap().len()).sum::<usize>();
+    serde_json::json!({
+        "metadata": metadata,
+        "generated_profiles": generated.as_ref().map_or(0, |catalog| catalog.index.len()),
+        "local_profiles": LOCAL_CATALOG.get().map_or(0, |catalog| catalog.index.len()),
+        "loaded_profiles": loaded,
+        "can_rollback": directory.join(PREVIOUS_FILE).is_file(),
     })
 }
 
-/// Read an optional site catalog alongside state.json. Its entries take precedence
-/// over bundled profiles. A bad or missing file never prevents the hub from starting.
-pub fn load_local(data_dir: &Path) -> Result<Option<usize>> {
-    let path = data_dir.join(FILE_NAME);
-    let file = match File::open(&path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("cannot open {}", path.display())),
+fn sync_directory(directory: &Path) {
+    if let Err(error) = File::open(directory).and_then(|file| file.sync_all()) {
+        tracing::warn!("Cannot sync catalog directory: {error}");
+    }
+}
+
+fn install_file(directory: &Path, staged: &Path) -> Result<Arc<Catalog>> {
+    let candidate = Arc::new(Catalog::packed(staged, true)?);
+    let active = directory.join(PACKED_FILE);
+    let previous = directory.join(PREVIOUS_FILE);
+    let backup = staged.with_extension("backup");
+    match std::fs::hard_link(&active, &backup) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            File::create(&backup)?.sync_all()?;
+        }
+        Err(_) => {
+            std::fs::copy(&active, &backup)?;
+            File::open(&backup)?.sync_all()?;
+        }
+    }
+    std::fs::rename(&backup, previous)?;
+    std::fs::rename(staged, active)?;
+    sync_directory(directory);
+    Ok(candidate)
+}
+
+pub fn activate(directory: &Path, staged: &Path) -> Result<usize> {
+    let candidate = install_file(directory, staged)?;
+    let count = candidate.index.len();
+    *GENERATED.write().unwrap() = Some(candidate);
+    Ok(count)
+}
+
+fn restore_file(directory: &Path) -> Result<Option<Arc<Catalog>>> {
+    let active = directory.join(PACKED_FILE);
+    let previous = directory.join(PREVIOUS_FILE);
+    let restore = if previous.metadata()?.len() == 0 {
+        std::fs::remove_file(active)?;
+        if let Err(error) = std::fs::remove_file(previous) {
+            tracing::warn!("Cannot remove catalog rollback marker: {error}");
+        }
+        None
+    } else {
+        let previous_catalog = Arc::new(Catalog::packed(&previous, true)?);
+        std::fs::rename(previous, active)?;
+        Some(previous_catalog)
     };
-    let mut bytes = Vec::new();
-    file.take(MAX_CATALOG_BYTES + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_CATALOG_BYTES,
-        "device catalog exceeds 1 MiB"
-    );
-    let catalog =
-        Catalog::parse(&bytes).with_context(|| format!("cannot load {}", path.display()))?;
-    let count = catalog.profiles.len();
-    ensure!(
-        LOCAL_CATALOG.set(catalog).is_ok(),
-        "local device catalog has already been loaded"
-    );
-    Ok(Some(count))
+    sync_directory(directory);
+    Ok(restore)
+}
+
+pub fn rollback(directory: &Path) -> Result<()> {
+    let restore = restore_file(directory)?;
+    *GENERATED.write().unwrap() = restore;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -652,16 +1075,90 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn packed_replacement_and_rollback_leave_open_generations_usable() {
+        let dir = std::env::temp_dir().join(format!("zhub-packed-{}",
+            u64::from_le_bytes(crate::store::random_bytes::<8>())));
+        std::fs::create_dir(&dir).unwrap();
+        let staged = dir.join("incoming.next");
+        let bytes = |description| {
+            let mut profile = serde_json::from_str::<serde_json::Value>(SONOFF).unwrap()["profiles"][0].clone();
+            profile["description"] = json!(description);
+            let body = serde_json::to_vec(&profile).unwrap();
+            let metadata = serde_json::to_vec(&json!({
+                "version": description, "source_commit": "0".repeat(40), "license": "MIT",
+            })).unwrap();
+            let mut bytes = MAGIC.to_vec();
+            bytes.extend(1u32.to_le_bytes());
+            bytes.extend((metadata.len() as u32).to_le_bytes());
+            bytes.extend(metadata);
+            bytes.extend(fingerprint(Some("SNZB-02P"), None).to_le_bytes());
+            bytes.extend((bytes.len() as u64 + 12).to_le_bytes());
+            bytes.extend((body.len() as u32).to_le_bytes());
+            bytes.extend(body);
+            bytes
+        };
+        std::fs::write(&staged, bytes("first")).unwrap();
+        let first = install_file(&dir, &staged).unwrap();
+        std::fs::write(&staged, bytes("second")).unwrap();
+        let second = install_file(&dir, &staged).unwrap();
+        let description = |catalog: &Catalog| catalog.find(Some("SNZB-02P"), None)
+            .unwrap().definition.description.to_string();
+        assert_eq!(description(&first), "first");
+        assert_eq!(description(&second), "second");
+        assert_eq!(description(&restore_file(&dir).unwrap().unwrap()), "first");
+        assert_eq!(description(&second), "second");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_lookup_loads_one_profile_and_eviction_keeps_outstanding_features_alive() {
+        let directory = std::env::temp_dir().join(format!("zhub-catalog-test-{}",
+            u64::from_le_bytes(crate::store::random_bytes::<8>())));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join(FILE_NAME);
+        let mut original: serde_json::Value = serde_json::from_str(BUNDLED).unwrap();
+        let template = original["profiles"][0].clone();
+        original["profiles"] = serde_json::Value::Array((0..=CACHE_CAPACITY).map(|n| {
+            let mut row = template.clone();
+            row["model"] = json!(format!("Model {n}"));
+            row["manufacturer"] = json!("test");
+            row
+        }).collect());
+        std::fs::write(&path, serde_json::to_vec(&original).unwrap()).unwrap();
+        let catalog = Catalog::disk(&path).unwrap();
+        assert_eq!(catalog.cache.lock().unwrap().len(), 0);
+        let first = catalog.find(Some("Model 0"), Some("test")).unwrap();
+        assert!(Arc::ptr_eq(&first, &catalog.find(Some("Model 0"), Some("test")).unwrap()));
+        let features = first.definition.features.clone();
+        drop(first);
+        for n in 1..=CACHE_CAPACITY {
+            assert!(catalog.find(Some(&format!("Model {n}")), Some("test")).is_some());
+        }
+        let cache = catalog.cache.lock().unwrap();
+        assert_eq!(cache.len(), CACHE_CAPACITY);
+        assert!(!cache.iter().any(|(_, profile)| profile.matches(Some("Model 0"), Some("test"))));
+        drop(cache);
+        assert!(features.iter().any(|feature| feature.key == "setpoint"));
+        assert!(catalog.find(Some("Model 0"), Some("other")).is_none());
+        std::fs::write(directory.join(PACKED_FILE), b"previous catalog").unwrap();
+        let bad = directory.join("invalid.next");
+        std::fs::write(&bad, b"corrupt").unwrap();
+        assert!(activate(&directory, &bad).is_err());
+        assert_eq!(std::fs::read(directory.join(PACKED_FILE)).unwrap(), b"previous catalog");
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
     fn rejects_an_invalid_catalog_before_registering_its_profiles() {
         let mut examples: serde_json::Value =
             serde_json::from_str(include_str!("../../profiles/examples.json")).unwrap();
         examples["profiles"][0]["features"][0]["kind"]["divisor"] = serde_json::json!(0);
-        assert!(Catalog::parse(&serde_json::to_vec(&examples).unwrap()).is_err());
-        assert!(Catalog::parse(br#"{"version":2,"profiles":[]}"#).is_err());
+        assert!(scan_index(Cursor::new(serde_json::to_vec(&examples).unwrap()), false).is_err());
+        assert!(scan_index(Cursor::new(br#"{"version":2,"profiles":[]}"#), false).is_err());
 
         let mut sonoff: serde_json::Value = serde_json::from_str(SONOFF).unwrap();
         sonoff["profiles"][0]["features"][0]["dp"] = json!(1);
-        assert!(Catalog::parse(&serde_json::to_vec(&sonoff).unwrap()).is_err());
+        assert!(scan_index(Cursor::new(serde_json::to_vec(&sonoff).unwrap()), false).is_err());
     }
 
     #[test]
@@ -687,11 +1184,11 @@ mod tests {
         assert_eq!(bundled.description, previous.description);
         assert_eq!(bundled.name, previous.name);
         assert_eq!(bundled.card, previous.card);
-        assert_eq!(bundled.binds, previous.binds);
+        assert_eq!(&*bundled.binds, &*previous.binds);
         assert_eq!(bundled.time_base, previous.time_base);
         assert_eq!(bundled.tuya_time_since_2000, previous.tuya_time_since_2000);
         assert_eq!(json!(bundled.features), json!(previous.features));
-        let source = |feature: &Feature| match feature.source {
+        let source = |feature: &Feature| match feature.source.clone() {
             Source::Attr {
                 cluster,
                 attr,
@@ -700,15 +1197,20 @@ mod tests {
                 write,
                 report,
                 conv,
-            } => (cluster, attr, ty, manufacturer, write, report, conv),
+            } => (cluster, attr, ty, manufacturer, write, report, conv.clone()),
             _ => panic!("{} must be a ZCL attribute", feature.key),
         };
-        for (new, old) in bundled.features.iter().zip(previous.features) {
+        for (new, old) in bundled.features.iter().zip(previous.features.iter()) {
             if matches!(old.source, Source::ThermostatSchedule) {
                 assert!(matches!(new.source, Source::ThermostatSchedule));
                 continue;
             }
-            assert_eq!(source(new), source(old), "{}", new.key);
+            let (c, a, t, m, w, r, new_conv) = source(new);
+            let (oc, oa, ot, om, ow, or, old_conv) = source(old);
+            assert_eq!((c,a,t,m,w,r), (oc,oa,ot,om,ow,or), "{}", new.key);
+            if let (Conv::CatalogEnum(new), Conv::Enum(old)) = (&new_conv, &old_conv) {
+                assert_eq!(new.iter().map(|(id, value)| (*id, value.as_str())).collect::<Vec<_>>(), *old);
+            } else { assert_eq!(new_conv, old_conv); }
             for raw in [-32768, -115, 0, 1, 2, 157, 199, 200, 254, 255, 2213, 65535] {
                 assert_eq!(new.decode_int(raw), old.decode_int(raw), "{}", new.key);
             }
@@ -720,7 +1222,7 @@ mod tests {
                         crate::zcl::encode_int(ty, feature.encode(&value).unwrap()).unwrap();
                     crate::zcl::write_attribute_payload(attr, ty, &bytes)
                 };
-                let values = match old.kind {
+                let values = match &old.kind {
                     Kind::Numeric {
                         min: Some(min),
                         max: Some(max),
@@ -742,13 +1244,10 @@ mod tests {
         }
         assert_eq!(
             super::super::default_name(&device).as_deref(),
-            Some(previous.name.unwrap_or(model))
+            Some(previous.name.as_deref().unwrap_or(model))
         );
         device.manufacturer = Some("SONOFF".into());
-        assert!(std::ptr::eq(
-            super::super::definition(&device).unwrap(),
-            bundled
-        ));
+        assert_eq!(json!(super::super::definition(&device).unwrap().features), json!(bundled.features));
         device.model = None;
         assert!(definition(&device).is_none());
     }

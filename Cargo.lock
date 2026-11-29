@@ -260,12 +260,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd307490d624467aa6f74b0eabb77633d1f758a7b25f12bceb0b22e08d9726f6"
 
 [[package]]
-name = "base64ct"
-version = "1.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
-
-[[package]]
 name = "bitflags"
 version = "1.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -612,7 +606,6 @@ checksum = "a878c850e9e421b20262e9b41f9c860e4785fa07541c266b62ff9d1ef998a80a"
 dependencies = [
  "const-oid",
  "der_derive",
- "flagset",
  "zeroize",
 ]
 
@@ -925,12 +918,6 @@ dependencies = [
  "rand_core",
  "subtle",
 ]
-
-[[package]]
-name = "flagset"
-version = "0.4.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b7ac824320a75a52197e8f2d787f6a38b6718bb6897a35142d749af3c0e8f4fe"
 
 [[package]]
 name = "flume"
@@ -2125,8 +2112,8 @@ dependencies = [
 
 [[package]]
 name = "rs-matter"
-version = "0.4.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=25221701eb466af685e8c921f6caa7404385fa16#25221701eb466af685e8c921f6caa7404385fa16"
+version = "0.5.0"
+source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "bitflags 2.13.2",
  "defmt",
@@ -2154,8 +2141,8 @@ dependencies = [
 
 [[package]]
 name = "rs-matter-bdx"
-version = "0.4.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=25221701eb466af685e8c921f6caa7404385fa16#25221701eb466af685e8c921f6caa7404385fa16"
+version = "0.5.0"
+source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "defmt",
  "log",
@@ -2168,8 +2155,8 @@ dependencies = [
 
 [[package]]
 name = "rs-matter-cert"
-version = "0.4.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=25221701eb466af685e8c921f6caa7404385fa16#25221701eb466af685e8c921f6caa7404385fa16"
+version = "0.5.0"
+source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "defmt",
  "der",
@@ -2185,8 +2172,8 @@ dependencies = [
 
 [[package]]
 name = "rs-matter-codegen"
-version = "0.4.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=25221701eb466af685e8c921f6caa7404385fa16#25221701eb466af685e8c921f6caa7404385fa16"
+version = "0.5.0"
+source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "convert_case",
  "miette",
@@ -2204,8 +2191,8 @@ dependencies = [
 
 [[package]]
 name = "rs-matter-crypto"
-version = "0.4.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=25221701eb466af685e8c921f6caa7404385fa16#25221701eb466af685e8c921f6caa7404385fa16"
+version = "0.5.0"
+source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "aes",
  "ccm",
@@ -2229,13 +2216,12 @@ dependencies = [
  "sha1",
  "sha2",
  "signature",
- "x509-cert",
 ]
 
 [[package]]
 name = "rs-matter-dm"
-version = "0.4.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=25221701eb466af685e8c921f6caa7404385fa16#25221701eb466af685e8c921f6caa7404385fa16"
+version = "0.5.0"
+source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "async-channel",
  "bitflags 2.13.2",
@@ -2265,8 +2251,8 @@ dependencies = [
 
 [[package]]
 name = "rs-matter-dm-clusters"
-version = "0.4.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=25221701eb466af685e8c921f6caa7404385fa16#25221701eb466af685e8c921f6caa7404385fa16"
+version = "0.5.0"
+source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "bitflags 2.13.2",
  "defmt",
@@ -2280,8 +2266,8 @@ dependencies = [
 
 [[package]]
 name = "rs-matter-dm-core"
-version = "0.4.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=25221701eb466af685e8c921f6caa7404385fa16#25221701eb466af685e8c921f6caa7404385fa16"
+version = "0.5.0"
+source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "cfg-if",
  "defmt",
@@ -2297,8 +2283,8 @@ dependencies = [
 
 [[package]]
 name = "rs-matter-im"
-version = "0.4.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=25221701eb466af685e8c921f6caa7404385fa16#25221701eb466af685e8c921f6caa7404385fa16"
+version = "0.5.0"
+source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "defmt",
  "log",
@@ -2314,8 +2300,8 @@ dependencies = [
 
 [[package]]
 name = "rs-matter-im-core"
-version = "0.4.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=25221701eb466af685e8c921f6caa7404385fa16#25221701eb466af685e8c921f6caa7404385fa16"
+version = "0.5.0"
+source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "defmt",
  "log",
@@ -2329,8 +2315,8 @@ dependencies = [
 
 [[package]]
 name = "rs-matter-macros"
-version = "0.4.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=25221701eb466af685e8c921f6caa7404385fa16#25221701eb466af685e8c921f6caa7404385fa16"
+version = "0.5.0"
+source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2340,8 +2326,8 @@ dependencies = [
 
 [[package]]
 name = "rs-matter-node"
-version = "0.4.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=25221701eb466af685e8c921f6caa7404385fa16#25221701eb466af685e8c921f6caa7404385fa16"
+version = "0.5.0"
+source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "defmt",
  "log",
@@ -2360,8 +2346,8 @@ dependencies = [
 
 [[package]]
 name = "rs-matter-node-core"
-version = "0.4.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=25221701eb466af685e8c921f6caa7404385fa16#25221701eb466af685e8c921f6caa7404385fa16"
+version = "0.5.0"
+source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
@@ -2381,8 +2367,8 @@ dependencies = [
 
 [[package]]
 name = "rs-matter-onboard"
-version = "0.4.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=25221701eb466af685e8c921f6caa7404385fa16#25221701eb466af685e8c921f6caa7404385fa16"
+version = "0.5.0"
+source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "defmt",
  "log",
@@ -2399,8 +2385,8 @@ dependencies = [
 
 [[package]]
 name = "rs-matter-pairing"
-version = "0.4.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=25221701eb466af685e8c921f6caa7404385fa16#25221701eb466af685e8c921f6caa7404385fa16"
+version = "0.5.0"
+source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "defmt",
  "log",
@@ -2413,8 +2399,8 @@ dependencies = [
 
 [[package]]
 name = "rs-matter-respond"
-version = "0.4.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=25221701eb466af685e8c921f6caa7404385fa16#25221701eb466af685e8c921f6caa7404385fa16"
+version = "0.5.0"
+source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "defmt",
  "log",
@@ -2429,8 +2415,8 @@ dependencies = [
 
 [[package]]
 name = "rs-matter-sc"
-version = "0.4.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=25221701eb466af685e8c921f6caa7404385fa16#25221701eb466af685e8c921f6caa7404385fa16"
+version = "0.5.0"
+source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "defmt",
  "log",
@@ -2449,8 +2435,8 @@ dependencies = [
 
 [[package]]
 name = "rs-matter-stack"
-version = "0.4.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=25221701eb466af685e8c921f6caa7404385fa16#25221701eb466af685e8c921f6caa7404385fa16"
+version = "0.5.0"
+source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "async-io",
  "cfg-if",
@@ -2473,8 +2459,8 @@ dependencies = [
 
 [[package]]
 name = "rs-matter-tlv"
-version = "0.4.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=25221701eb466af685e8c921f6caa7404385fa16#25221701eb466af685e8c921f6caa7404385fa16"
+version = "0.5.0"
+source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "defmt",
  "log",
@@ -2488,8 +2474,8 @@ dependencies = [
 
 [[package]]
 name = "rs-matter-transport"
-version = "0.4.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=25221701eb466af685e8c921f6caa7404385fa16#25221701eb466af685e8c921f6caa7404385fa16"
+version = "0.5.0"
+source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "async-channel",
  "async-io",
@@ -2516,8 +2502,8 @@ dependencies = [
 
 [[package]]
 name = "rs-matter-utils"
-version = "0.4.1"
-source = "git+https://github.com/project-chip/rs-matter?rev=25221701eb466af685e8c921f6caa7404385fa16#25221701eb466af685e8c921f6caa7404385fa16"
+version = "0.5.0"
+source = "git+https://github.com/project-chip/rs-matter?rev=caeeff5835ed31af12b36da3146ac55c751535c8#caeeff5835ed31af12b36da3146ac55c751535c8"
 dependencies = [
  "bitflags 2.13.2",
  "critical-section",
@@ -2783,16 +2769,6 @@ name = "spin"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0134f9043ed38b087ac4f7d4af44c79e2c9e5094421fe3164f435ce585953b10"
-
-[[package]]
-name = "spki"
-version = "0.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
-dependencies = [
- "base64ct",
- "der",
-]
 
 [[package]]
 name = "stable_deref_trait"
@@ -3548,17 +3524,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "05f360fc0b24296329c78fda852a1e9ae82de9cf7b27dae4b7f62f118f77b9ed"
 dependencies = [
  "tap",
-]
-
-[[package]]
-name = "x509-cert"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "105ef4642d9cb137ef83d623d0e4bf08b8adf69e9918ca904a174adb6d3d038b"
-dependencies = [
- "const-oid",
- "der",
- "spki",
 ]
 
 [[package]]

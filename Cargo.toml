@@ -21,7 +21,7 @@ embedded-io-adapters = { version = "0.7", features = ["tokio-1"] }
 sha2 = "0.11"
 rumqttc = { version = "0.24", default-features = false }
 # Matter bridge (feature "matter"); a pinned commit, the crate is not released often
-rs-matter = { git = "https://github.com/project-chip/rs-matter", rev = "25221701eb466af685e8c921f6caa7404385fa16", features = ["groups"], optional = true }
+rs-matter = { git = "https://github.com/project-chip/rs-matter", rev = "caeeff5835ed31af12b36da3146ac55c751535c8", features = ["groups"], optional = true }
 embassy-futures = { version = "0.1", optional = true }
 embassy-time = { version = "0.5", features = ["std"], optional = true }
 embassy-time-queue-utils = { version = "0.3", features = ["generic-queue-64"], optional = true }

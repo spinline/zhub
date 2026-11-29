@@ -295,7 +295,9 @@ The bridge publishes a retained health snapshot on `<base_topic>/bridge/health`
 when it connects and every 10 minutes. It includes Zigbee2MQTT-style system,
 process, MQTT and device metrics, plus zhub's radio timeouts and offline counts.
 
-Log: `/opt/var/log/zhub.log`. `--sniff` logs MAC command frames for diagnostics (the
+The service writes to `/opt/var/log/zhub.log` and keeps one previous file
+(`zhub.log.1`), rotating at 1 MiB while it runs. Process exits and stderr go to
+`zhub.log.service`. `--sniff` logs MAC command frames for diagnostics (the
 radio does not acknowledge frames while sniffing; use it only briefly).
 
 ## Backup and restore
@@ -347,6 +349,22 @@ Catalog mappings are derived from
 [Zigbee2MQTT definitions](https://github.com/Koenkk/zigbee-herdsman-converters/blob/1cfe81de2659a0dffdef61a2f0f584c6757ea050/src/devices/tuya.ts).
 Data-point reads and writes are checked in simulation. Hardware testing
 coverage varies by model.
+
+## Generated device catalogs
+
+In **Settings → Device catalog**, choose the `device-catalog.zpc` package from
+a catalog release, paste the checksum from its matching
+`device-catalog.zpc.sha256` file and install it. Zhub checks file integrity,
+profile data and supported write mappings before switching catalogs. **Roll back**
+restores the preceding catalog. These operations work offline once you have the
+files. Paired devices keep their identities and show their selected profile
+source in **About**.
+
+Local `device-profiles.json` overrides, built-in profiles and native Rust
+definitions take precedence. The compiler enables upstream definitions only
+when it can translate their behavior. The release report lists partial matches
+and custom converters that need a Rust implementation. The development and
+benchmark commands are in the [catalog architecture notes](docs/catalog-architecture.md).
 
 ## Roadmap
 

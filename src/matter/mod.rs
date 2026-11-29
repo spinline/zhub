@@ -290,19 +290,22 @@ async fn run(
     let manual_code = group_code(&comm.compute_pairing_code());
     info!("Matter bridge up on UDP {MATTER_PORT}; pairing code {manual_code}");
 
+    let publish_status = || {
+        let controllers = matter.with_state(|s| s.fabrics.iter().count());
+        let open = !matches!(matter.comm_window_state(), CommWindowState::Closed);
+        hub.set_matter_status(MatterStatus {
+            supported: true,
+            state: "running".into(),
+            qr: Some(qr.clone()),
+            manual_code: Some(manual_code.clone()),
+            qr_svg: Some(qr_svg.clone()),
+            controllers,
+            commissioning_open: open,
+        });
+    };
     let status = async {
         loop {
-            let controllers = matter.with_state(|s| s.fabrics.iter().count());
-            let open = !matches!(matter.comm_window_state(), CommWindowState::Closed);
-            hub.set_matter_status(MatterStatus {
-                supported: true,
-                state: "running".into(),
-                qr: Some(qr.clone()),
-                manual_code: Some(manual_code.clone()),
-                qr_svg: Some(qr_svg.clone()),
-                controllers,
-                commissioning_open: open,
-            });
+            publish_status();
             async_io::Timer::after(STATUS_INTERVAL).await;
         }
     };
@@ -310,11 +313,19 @@ async fn run(
     let control = async {
         loop {
             match select(commands.recv(), settings.changed()).await {
-                Either::First(Some(MatterCommand::OpenCommissioning)) => {
-                    match im.open_basic_comm_window(COMMISSIONING_WINDOW) {
-                        Ok(()) => info!("Matter commissioning window open for {} min", COMMISSIONING_WINDOW / 60),
-                        Err(e) => warn!("Matter commissioning window not opened: {e:?}"),
+                Either::First(Some(MatterCommand::OpenCommissioning { reply })) => {
+                    if reply.is_closed() {
+                        continue;
                     }
+                    let result = im.open_basic_comm_window(COMMISSIONING_WINDOW).map_err(|e| {
+                        warn!("Matter commissioning window not opened: {e:?}");
+                        anyhow::anyhow!("Could not open Matter pairing: {e:?}")
+                    });
+                    if result.is_ok() {
+                        info!("Matter commissioning window open for {} min", COMMISSIONING_WINDOW / 60);
+                        publish_status();
+                    }
+                    let _ = reply.send(result);
                 }
                 Either::First(Some(MatterCommand::Reset)) => return Stop::Reset,
                 Either::First(None) | Either::Second(Err(_)) => return Stop::Closed,

@@ -149,7 +149,7 @@ async fn session(hub: Arc<Hub>, cfg: MqttSettings, health: Arc<Mutex<MqttHealth>
                     let _ = incoming_tx.send(None);
                 }
                 Ok(MqttEvent::Incoming(Incoming::Publish(p))) => {
-                    let _ = incoming_tx.send(Some((p.topic, p.payload.to_vec())));
+                    let _ = incoming_tx.send(Some(p));
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -188,7 +188,7 @@ async fn session(hub: Arc<Hub>, cfg: MqttSettings, health: Arc<Mutex<MqttHealth>
                     bridge.publish_health().await;
                     health_timer.reset();
                 }
-                Some(Some((topic, payload))) => bridge.incoming(&topic, &payload).await,
+                Some(Some(publish)) => bridge.incoming(&publish.topic, &publish.payload, publish.retain).await,
                 None => break,
             },
             _ = health_timer.tick() => bridge.publish_health().await,
@@ -303,7 +303,7 @@ impl Bridge {
                         "clusters":{"input":ep.in_clusters,"output":ep.out_clusters},
                         "scenes":self.hub.scene_list(&v.device.ieee,Some(ep.id),None).unwrap_or_default().iter().map(|s|json!({"id":s["id"],"name":s["name"]})).collect::<Vec<_>>()
                     }))).collect::<Map<String,Json>>(),
-                    "definition": v.definition.map(|d| json!({
+                    "definition": v.definition.as_ref().map(|d| json!({
                         "model": v.device.model,
                         "vendor": d.vendor,
                         "description": d.description,
@@ -559,13 +559,19 @@ impl Bridge {
         self.discovery.insert(key, new);
     }
 
-    async fn incoming(&mut self, topic: &str, payload: &[u8]) {
+    async fn incoming(&mut self, topic: &str, payload: &[u8], retained: bool) {
         if topic == format!("{}/status", self.cfg.discovery_prefix) {
             // Home Assistant restarted: announce everything again
             if payload == b"online" {
                 self.discovery.clear();
                 self.publish_all().await;
             }
+            return;
+        }
+        // The broker replays stored messages when we (re)subscribe. State topics
+        // may be retained, but stale control requests must not run again.
+        if retained {
+            debug!("Ignoring retained MQTT request on {topic}");
             return;
         }
         let Some(rest) = topic.strip_prefix(&format!("{}/", self.base())) else {
@@ -735,7 +741,7 @@ fn device_discovery(view: &DeviceView, cfg: &MqttSettings, state_topic: &str) ->
     let mut device = json!({
         "identifiers": [format!("zhub_{ieee}")],
         "name": view.device.name,
-        "manufacturer": view.definition.map_or(view.device.manufacturer.as_deref().unwrap_or_default(), |d| d.vendor),
+        "manufacturer": view.definition.as_ref().map_or(view.device.manufacturer.as_deref().unwrap_or_default(), |d| d.vendor.as_str()),
     });
     // Home Assistant requires strings for optional device metadata; null rejects
     // every entity and trigger using this device, including the primary light.
@@ -806,15 +812,15 @@ fn device_discovery(view: &DeviceView, cfg: &MqttSettings, state_topic: &str) ->
         climate.insert("temperature_state_template".into(), json!("{{ value_json.setpoint }}"));
         climate.insert("temperature_command_topic".into(), json!(command_topic));
         climate.insert("temperature_command_template".into(), json!(r#"{"setpoint": {{ value }}}"#));
-        if let Kind::Numeric { min, max, step, .. } = setpoint.kind {
+        if let Kind::Numeric { min, max, step, .. } = &setpoint.kind {
             let (lo, hi) = setpoint.range(&view.device);
-            if let Some(v) = lo.or(min) {
+            if let Some(v) = lo.or(*min) {
                 climate.insert("min_temp".into(), json!(v));
             }
-            if let Some(v) = hi.or(max) {
+            if let Some(v) = hi.or(*max) {
                 climate.insert("max_temp".into(), json!(v));
             }
-            if let Some(v) = step {
+            if let Some(v) = *step {
                 climate.insert("temp_step".into(), json!(v));
                 climate.insert("precision".into(), json!(if v < 1.0 { 0.1 } else { 1.0 }));
             }
@@ -824,7 +830,7 @@ fn device_discovery(view: &DeviceView, cfg: &MqttSettings, state_topic: &str) ->
             ..
         }) = feature("system_mode")
         {
-            let modes: Vec<&str> = values.iter().copied().filter(|v| HA_MODES.contains(v)).collect();
+            let modes: Vec<&str> = values.iter().filter(|v| HA_MODES.contains(v)).collect();
             if !modes.is_empty() {
                 climate.insert("modes".into(), json!(modes));
                 climate.insert("mode_state_topic".into(), json!(state_topic));
@@ -840,13 +846,13 @@ fn device_discovery(view: &DeviceView, cfg: &MqttSettings, state_topic: &str) ->
         add("climate", "climate", climate);
     }
 
-    for f in &view.features {
-        if covered.contains(&f.key) || f.place == Place::Hidden {
+    for f in view.features.iter() {
+        if covered.contains(&f.key.as_str()) || f.place == Place::Hidden {
             continue;
         }
         let value = format!("value_json.{}", f.key);
         // A binary feature's truth, for those published as words
-        let truthy = binary_words(f.key, Some(&view.device)).map_or(value.clone(), |(on, _)| format!("{value} == '{on}'"));
+        let truthy = binary_words(f.key.as_str(), Some(&view.device)).map_or(value.clone(), |(on, _)| format!("{value} == '{on}'"));
         let mut config = Map::new();
         config.insert("name".into(), json!(f.label));
         config.insert("object_id".into(), json!(format!("{}_{}", topic_name(&view.device.name), f.key)));
@@ -859,10 +865,10 @@ fn device_discovery(view: &DeviceView, cfg: &MqttSettings, state_topic: &str) ->
             }
             Place::Card | Place::Hidden => {}
         }
-        match (f.kind, f.access, f.source) {
+        match (&f.kind, f.access, &f.source) {
             (_, _, Source::Actions(_)) => {
-                let Kind::Enum { values } = f.kind else { continue };
-                for action in values {
+                let Kind::Enum { values } = &f.kind else { continue };
+                for action in values.iter() {
                     let mut trigger = Map::new();
                     trigger.insert("automation_type".into(), json!("trigger"));
                     trigger.insert("type".into(), json!("action"));
@@ -883,20 +889,20 @@ fn device_discovery(view: &DeviceView, cfg: &MqttSettings, state_topic: &str) ->
                 config.insert("command_topic".into(), json!(command_topic));
                 config.insert("command_template".into(), json!(format!(r#"{{"{}": {{{{ value }}}}}}"#, f.key)));
                 config.insert("mode".into(), json!("box"));
-                config.insert("min".into(), json!(lo.or(min).unwrap_or(-1e6)));
-                config.insert("max".into(), json!(hi.or(max).unwrap_or(1e6)));
+                config.insert("min".into(), json!(lo.or(*min).unwrap_or(-1e6)));
+                config.insert("max".into(), json!(hi.or(*max).unwrap_or(1e6)));
                 config.insert("step".into(), json!(step.unwrap_or(1.0)));
                 if !unit.is_empty() {
                     config.insert("unit_of_measurement".into(), json!(unit));
                 }
-                add("number", f.key, config);
+                add("number", f.key.as_str(), config);
             }
             (Kind::Numeric { unit, .. }, _, _) => {
                 config.insert("value_template".into(), json!(format!("{{{{ {value} }}}}")));
                 if !unit.is_empty() {
                     config.insert("unit_of_measurement".into(), json!(unit));
                 }
-                let class = match f.key {
+                let class = match f.key.as_str() {
                     "temperature" => Some("temperature"),
                     "humidity" => Some("humidity"),
                     "illuminance" => Some("illuminance"),
@@ -916,7 +922,7 @@ fn device_discovery(view: &DeviceView, cfg: &MqttSettings, state_topic: &str) ->
                     };
                     config.insert("state_class".into(), json!(state_class));
                 }
-                add("sensor", f.key, config);
+                add("sensor", f.key.as_str(), config);
             }
             (Kind::Binary, Access::ReadWrite, _) => {
                 if view.card == Card::Outlet && f.key == "on" {
@@ -928,23 +934,23 @@ fn device_discovery(view: &DeviceView, cfg: &MqttSettings, state_topic: &str) ->
                 config.insert("payload_off".into(), json!(format!(r#"{{"{}": false}}"#, f.key)));
                 config.insert("state_on".into(), json!("ON"));
                 config.insert("state_off".into(), json!("OFF"));
-                add("switch", f.key, config);
+                add("switch", f.key.as_str(), config);
             }
             (Kind::Binary, _, _) => {
                 config.insert("value_template".into(), json!(format!("{{{{ 'ON' if {truthy} else 'OFF' }}}}")));
-                if let Some(class) = match f.key {
+                if let Some(class) = match f.key.as_str() {
                     "battery_low" => Some("battery"),
                     "presence" => Some("occupancy"),
                     _ => None,
                 } {
                     config.insert("device_class".into(), json!(class));
                 }
-                add("binary_sensor", f.key, config);
+                add("binary_sensor", f.key.as_str(), config);
             }
             (Kind::Enum { values }, Access::Write, _) if values.len() == 1 => {
                 config.insert("command_topic".into(), json!(command_topic));
-                config.insert("payload_press".into(), json!(format!(r#"{{"{}": "{}"}}"#, f.key, values[0])));
-                add("button", f.key, config);
+                config.insert("payload_press".into(), json!(format!(r#"{{"{}": "{}"}}"#, f.key, values.iter().next().unwrap())));
+                add("button", f.key.as_str(), config);
             }
             (Kind::Enum { values }, Access::ReadWrite | Access::Write, _) => {
                 config.insert("options".into(), json!(values));
@@ -955,11 +961,11 @@ fn device_discovery(view: &DeviceView, cfg: &MqttSettings, state_topic: &str) ->
                 } else {
                     config.insert("optimistic".into(), json!(true));
                 }
-                add("select", f.key, config);
+                add("select", f.key.as_str(), config);
             }
             (Kind::Enum { .. } | Kind::Text, _, _) => {
                 config.insert("value_template".into(), json!(format!("{{{{ {value} }}}}")));
-                add("sensor", f.key, config);
+                add("sensor", f.key.as_str(), config);
             }
             // Schedules are edited in the hub's UI
             (Kind::Schedule { .. } | Kind::WeeklySchedule { .. }, _, _) => {}
@@ -999,7 +1005,7 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
     };
     let numeric = |f: &Feature, name: &str| {
         let mut e = json!({"type": "numeric", "name": name, "property": name, "label": f.label, "access": access(f)});
-        if let Kind::Numeric { unit, step, .. } = f.kind {
+        if let Kind::Numeric { unit, step, .. } = &f.kind {
             let (min, max) = f.range(&view.device);
             if let Some(min) = min {
                 e["value_min"] = json!(min);
@@ -1041,7 +1047,7 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
         // The measured temperature stays a feature of its own (`temperature`)
         let mut features = vec![numeric(setpoint, "current_heating_setpoint")];
         if let Some(f) = feature("system_mode")
-            && let Kind::Enum { values } = f.kind
+            && let Kind::Enum { values } = &f.kind
         {
             features.push(json!({"type": "enum", "name": "system_mode", "property": "system_mode", "label": f.label, "access": access(f), "values": values}));
             covered.push("system_mode");
@@ -1053,12 +1059,12 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
         out.push(json!({"type": "climate", "features": features}));
         covered.push("setpoint");
     }
-    for f in view.features.iter().filter(|f| !covered.contains(&f.key)) {
+    for f in view.features.iter().filter(|f| !covered.contains(&f.key.as_str())) {
         let base = |kind: &str| json!({"type": kind, "name": f.key, "property": f.key, "label": f.label, "access": access(f)});
-        let mut expose = match f.kind {
-            Kind::Numeric { .. } => numeric(f, f.key),
+        let mut expose = match &f.kind {
+            Kind::Numeric { .. } => numeric(f, f.key.as_str()),
             Kind::Binary => {
-                if let Some(endpoint) = relay_channel(f.key) && f.access == Access::ReadWrite {
+                if let Some(endpoint) = relay_channel(f.key.as_str()) && f.access == Access::ReadWrite {
                     out.push(json!({"type": "switch", "endpoint": endpoint, "features": [{
                         "type": "binary", "name": "state", "property": f.key, "label": f.label,
                         "access": 3, "value_on": "ON", "value_off": "OFF",
@@ -1066,7 +1072,7 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
                     continue;
                 }
                 let mut e = base("binary");
-                let (on, off) = binary_words(f.key, Some(&view.device)).map_or((json!(true), json!(false)), |(on, off)| (json!(on), json!(off)));
+                let (on, off) = binary_words(f.key.as_str(), Some(&view.device)).map_or((json!(true), json!(false)), |(on, off)| (json!(on), json!(off)));
                 e["value_on"] = on;
                 e["value_off"] = off;
                 e
@@ -1094,7 +1100,7 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
             expose["description"] = json!(f.description);
         }
         if matches!(f.source, Source::Tuya { .. }) && f.access == Access::ReadWrite {
-            if let Some((name, endpoint)) = relay_option(f.key) {
+            if let Some((name, endpoint)) = relay_option(f.key.as_str()) {
                 expose["name"] = json!(name);
                 expose["endpoint"] = json!(endpoint);
                 expose["access"] = json!(3);
@@ -1351,13 +1357,13 @@ pub async fn apply_to(hub: &Arc<Hub>, destination: ControlTarget<'_>, mut comman
     };
     let mut relay_countdowns = BTreeMap::new();
     if let Some(device) = target {
-        for feature in &device.features {
-            let Some(("countdown", channel)) = relay_option(feature.key) else { continue };
+        for feature in device.features.iter() {
+            let Some(("countdown", channel)) = relay_option(feature.key.as_str()) else { continue };
             let state_key = format!("state_{channel}");
             if matches!(feature.source, Source::Tuya { .. }) && command.contains_key(&state_key)
-                && let Some(value) = command.remove(feature.key)
+                && let Some(value) = command.remove(feature.key.as_str())
             {
-                relay_countdowns.insert(state_key, (feature.key, feature.validate(&device.device, value)?));
+                relay_countdowns.insert(state_key, (feature.key.clone(), feature.validate(&device.device, value)?));
             }
         }
     }
@@ -1386,7 +1392,7 @@ pub async fn apply_to(hub: &Arc<Hub>, destination: ControlTarget<'_>, mut comman
                 Ok(()) => {
                     *done_any = true;
                     if let (Some(device), Some((timer, duration))) = (target, relay_countdowns.get(&key))
-                        && let Err(error) = hub.set(&device.device.ieee, timer, duration.clone()).await
+                        && let Err(error) = hub.set(&device.device.ieee, timer.as_str(), duration.clone()).await
                     {
                         warn!("MQTT {name}/set {timer}: {error:#}");
                         *last_error = Some(error);
@@ -1555,7 +1561,7 @@ mod tests {
         DeviceView {
             card: devices::card(&device),
             definition: devices::definition_info(&device),
-            features: devices::features(&device).into_iter().copied().collect(),
+            features: devices::feature_snapshot(&device),
             interviewing: false,
             waiting_for_wake: false,
             pending: Vec::new(),
@@ -1582,12 +1588,12 @@ mod tests {
             "state_l10": false, "state_l12": true,
         }));
         device.card = Card::Outlet;
-        device.features = ["state_l1", "state_l2", "state_l3", "state_l4", "state_l5", "state_l6",
+        device.features = devices::Shared::Owned(["state_l1", "state_l2", "state_l3", "state_l4", "state_l5", "state_l6",
             "state_l7", "state_l8", "state_l9", "state_l10", "state_l11", "state_l12"]
             .into_iter().enumerate().map(|(i, key)| {
             Feature::new(key, key, Kind::Binary, Place::Card,
                 Source::Tuya { dp: i as u8 + 1, dp_type: crate::tuya::dp_type::BOOL, conv: devices::Conv::Bool { on: 1, off: 0 } })
-        }).collect();
+        }).collect());
         let payload = device_payload(&device);
         assert_eq!(payload["state_l1"], "ON");
         assert_eq!(payload["state_l2"], "OFF");

@@ -1,6 +1,8 @@
 //! Tuya devices. Datapoint maps come from zigbee-herdsman-converters `tuya.ts`, and from
 //! tuya-local where it has more detail.
 
+use super::{EnumLabels, Shared};
+
 use super::common;
 use super::{Card, Conv, Definition, Feature, Fingerprint, Kind, Place, TimeBase, Write};
 #[cfg(test)]
@@ -46,11 +48,11 @@ const WORKING_WEEK: &[(i64, &str)] = &[(0, "5_2"), (1, "6_1"), (2, "7")];
 #[cfg(test)]
 static ZWT07: Definition = Definition {
     fingerprint: &[Fingerprint::ModelManufacturer("TS0601", "_TZE200_g9a3awaj")],
-    vendor: "Tuya",
-    description: "Wall-mount thermostat",
-    name: Some("Thermostat"),
+    vendor: Shared::Static("Tuya"),
+    description: Shared::Static("Wall-mount thermostat"),
+    name: Some(Shared::Static("Thermostat")),
     card: Card::Thermostat,
-    features: &[
+    features: Shared::Static(&[
         Feature::new(
             "temperature",
             "Local temperature",
@@ -63,11 +65,11 @@ static ZWT07: Definition = Definition {
             "setpoint",
             "Heating setpoint",
             Kind::Numeric {
-                unit: "°C",
+                unit: Shared::Static("°C"),
                 min: Some(5.0),
                 max: Some(95.0),
                 step: Some(0.5),
-                range_keys: Some(("min_temperature", "max_temperature")),
+                range_keys: Some((Shared::Static("min_temperature"), Shared::Static("max_temperature"))),
             },
             Place::Card,
             dp(16, dp_type::VALUE, tenths()),
@@ -76,7 +78,7 @@ static ZWT07: Definition = Definition {
         Feature::new(
             "system_mode",
             "System mode",
-            Kind::Enum { values: &["off", "heat"] },
+            Kind::Enum { values: EnumLabels::Static(&["off", "heat"]) },
             Place::Card,
             dp(1, dp_type::BOOL, Conv::Enum(MODES)),
         )
@@ -85,7 +87,7 @@ static ZWT07: Definition = Definition {
             "preset",
             "Preset",
             Kind::Enum {
-                values: &["manual", "program"],
+                values: EnumLabels::Static(&["manual", "program"]),
             },
             Place::Card,
             dp(2, dp_type::ENUM, Conv::Enum(PRESETS)),
@@ -105,7 +107,7 @@ static ZWT07: Definition = Definition {
             "working_week",
             "Working week",
             Kind::Enum {
-                values: &["5_2", "6_1", "7"],
+                values: EnumLabels::Static(&["5_2", "6_1", "7"]),
             },
             Place::Config,
             dp(31, dp_type::ENUM, Conv::Enum(WORKING_WEEK)),
@@ -152,8 +154,8 @@ static ZWT07: Definition = Definition {
             .describe("Fault bitmap reported by the device; 0 means no fault"),
         Feature::new("product_info", "Product info", Kind::Text, Place::Diagnostic, dp(105, dp_type::STRING, Conv::Text))
             .describe("Product identifier reported by the device"),
-    ],
-    binds: &[],
+    ]),
+    binds: Shared::Static(&[]),
     time_base: TimeBase::Zigbee2000,
     tuya_time_since_2000: true,
 };
@@ -179,11 +181,11 @@ pub static TS011F: Definition = Definition {
         Fingerprint::ModelManufacturer("TS011F", "_TZ3210_yjm8rn3i"),
         Fingerprint::ModelManufacturer("TS011F", "_TZ3210_5ct6e7ye"),
     ],
-    vendor: "Tuya",
-    description: "Smart plug (with power monitoring)",
-    name: Some("Smart Plug"),
+    vendor: Shared::Static("Tuya"),
+    description: Shared::Static("Smart plug (with power monitoring)"),
+    name: Some(Shared::Static("Smart Plug")),
     card: Card::Outlet,
-    features: &[
+    features: Shared::Static(&[
         common::ON_OFF,
         common::POWER,
         common::VOLTAGE_AC,
@@ -194,7 +196,7 @@ pub static TS011F: Definition = Definition {
             "power_on_behavior",
             "Power-on behavior",
             Kind::Enum {
-                values: &["off", "on", "previous"],
+                values: EnumLabels::Static(&["off", "on", "previous"]),
             },
             Place::Config,
             common::attr(
@@ -211,7 +213,7 @@ pub static TS011F: Definition = Definition {
             "indicator_mode",
             "Indicator mode",
             Kind::Enum {
-                values: &["off", "on_when_on", "off_when_on", "relay"],
+                values: EnumLabels::Static(&["off", "on_when_on", "off_when_on", "relay"]),
             },
             Place::Config,
             common::attr(
@@ -236,7 +238,7 @@ pub static TS011F: Definition = Definition {
             "switch_type_button",
             "Switch type button",
             Kind::Enum {
-                values: &["release", "press"],
+                values: EnumLabels::Static(&["release", "press"]),
             },
             Place::Config,
             common::attr(
@@ -250,8 +252,8 @@ pub static TS011F: Definition = Definition {
         )
         .describe("Determines when the physical button actuates (on press or on release)"),
         common::IDENTIFY,
-    ],
-    binds: &[cluster::ELECTRICAL_MEASUREMENT, cluster::METERING],
+    ]),
+    binds: Shared::Static(&[cluster::ELECTRICAL_MEASUREMENT, cluster::METERING]),
     time_base: TimeBase::Zigbee2000,
     tuya_time_since_2000: false,
 };
@@ -279,8 +281,8 @@ mod tests {
         assert_eq!(profile.card, ZWT07.card);
         assert_eq!(profile.tuya_time_since_2000, ZWT07.tuya_time_since_2000);
         assert_eq!(json!(profile.features), json!(ZWT07.features));
-        for (new, old) in profile.features.iter().zip(ZWT07.features) {
-            match (new.source, old.source) {
+        for (new, old) in profile.features.iter().zip(ZWT07.features.iter()) {
+            match (&new.source, &old.source) {
                 (Source::Tuya { dp, dp_type, .. }, Source::Tuya { dp: old_dp, dp_type: old_type, .. }) => {
                     assert_eq!((dp, dp_type), (old_dp, old_type), "{}", new.key);
                     for raw in [-55, 0, 1, 2, 225] {
@@ -311,7 +313,7 @@ mod tests {
         let def = crate::devices::definition(&device).unwrap();
         assert_eq!(def.vendor, "Tuya");
         assert_eq!(def.card, Card::Outlet);
-        let keys: Vec<_> = features(&device).iter().map(|f| f.key).collect();
+        let keys: Vec<_> = features(&device).iter().map(|f| f.key.to_string()).collect();
         assert_eq!(
             keys,
             ["on", "power", "voltage", "current", "energy", "countdown", "power_on_behavior", "indicator_mode", "child_lock", "switch_type_button", "identify"]
@@ -331,14 +333,14 @@ mod tests {
 
     fn decode(dp: &Datapoint) -> Option<(&'static str, serde_json::Value)> {
         let feature = ZWT07.features.iter().find(|f| f.matches_dp(dp.id))?;
-        let Source::Tuya { conv, .. } = feature.source else {
+        let Source::Tuya { ref conv, .. } = feature.source else {
             return None;
         };
         let value = match dp.as_int() {
             Some(raw) => conv.decode_int(raw),
             None => conv.decode_text(&String::from_utf8_lossy(&dp.data)),
         }?;
-        Some((feature.key, value))
+        match &feature.key { Shared::Static(key) => Some((*key, value)), Shared::Owned(_) => unreachable!() }
     }
 
     /// Real replies of the thermostat to DATA_QUERY (from the zhub log)

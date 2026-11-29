@@ -15,8 +15,11 @@ use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
 use tokio_stream::wrappers::BroadcastStream;
+use tokio::io::AsyncWriteExt;
+use sha2::{Digest, Sha256};
 
 use crate::{firmware, hub::Hub, store::UiAuth};
+use crate::devices::catalog;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const FIRMWARE_HTML: &str = include_str!("../assets/firmware.html");
@@ -25,6 +28,8 @@ pub fn router(hub: Arc<Hub>) -> Router {
     Router::new()
         .route("/", get(index))
         .route("/api/state", get(state))
+        .route("/api/catalog", get(catalog_status).put(upload_catalog))
+        .route("/api/catalog/rollback", post(rollback_catalog))
         .route("/api/scenes", get(scene_list).post(scene_command))
         .route("/api/scenes/refresh", post(scene_refresh))
         .route("/api/events", get(events))
@@ -303,6 +308,76 @@ async fn state(State(hub): State<Arc<Hub>>) -> ApiResult {
     })))
 }
 
+async fn catalog_status(State(hub): State<Arc<Hub>>) -> ApiResult {
+    let mut status = catalog::status(hub.data_directory());
+    status["supported_paired_devices"] = json!(hub.devices().iter().filter(|device| device.definition.is_some()).count());
+    Ok(Json(status))
+}
+
+struct CatalogUpload(std::path::PathBuf);
+
+impl CatalogUpload {
+    fn path(&self) -> &std::path::Path { &self.0 }
+}
+
+impl Drop for CatalogUpload {
+    fn drop(&mut self) {
+        for path in [&self.0, &self.0.with_extension("backup")] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+async fn upload_catalog(State(hub): State<Arc<Hub>>, request: Request) -> ApiResult {
+    let checksum = request.headers().get("x-catalog-sha256")
+        .and_then(|header| header.to_str().ok())
+        .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| anyhow::anyhow!("Enter the 64-digit SHA-256 checksum from the release"))?
+        .to_ascii_lowercase();
+    let _update = catalog::UPDATE_LOCK.try_lock()
+        .map_err(|_| anyhow::anyhow!("A catalog operation is already running"))?;
+    let directory = hub.data_directory().to_path_buf();
+    let suffix = u64::from_le_bytes(crate::store::random_bytes::<8>());
+    let staged = CatalogUpload(directory.join(format!(".catalog-{suffix:016x}.next")));
+    let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&staged.0).await?;
+    let mut body = request.into_body().into_data_stream();
+    let mut len = 0u64;
+    let mut digest = Sha256::new();
+    tokio::time::timeout(Duration::from_secs(300), async {
+        while let Some(bytes) = body.next().await {
+            let bytes = bytes?;
+            len += bytes.len() as u64;
+            anyhow::ensure!(len <= catalog::MAX_PACKED_BYTES, "catalog exceeds the 64 MiB limit");
+            digest.update(&bytes);
+            file.write_all(&bytes).await?;
+        }
+        let actual: String = digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect();
+        anyhow::ensure!(actual == checksum, "catalog checksum does not match");
+        file.sync_all().await?;
+        Ok::<(), anyhow::Error>(())
+    }).await??;
+    drop(file);
+    // The staging file stays owned by the blocking task if the HTTP client disconnects.
+    let count = tokio::task::spawn_blocking(move || {
+        let _update = _update;
+        catalog::activate(&directory, staged.path())
+    }).await??;
+    for device in hub.devices() { hub.republish(&device.device.ieee); }
+    Ok(Json(json!({"profiles": count})))
+}
+
+async fn rollback_catalog(State(hub): State<Arc<Hub>>) -> ApiResult {
+    let update = catalog::UPDATE_LOCK.try_lock()
+        .map_err(|_| anyhow::anyhow!("A catalog operation is already running"))?;
+    let directory = hub.data_directory().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let _update = update;
+        catalog::rollback(&directory)
+    }).await??;
+    for device in hub.devices() { hub.republish(&device.device.ieee); }
+    Ok(Json(json!({"ok": true})))
+}
+
 #[derive(Deserialize)]
 struct GroupName {
     name: String,
@@ -376,7 +451,7 @@ async fn tx_power(State(hub): State<Arc<Hub>>, Json(body): Json<TxPower>) -> Api
 }
 
 async fn matter_open(State(hub): State<Arc<Hub>>) -> ApiResult {
-    hub.matter_command(crate::hub::MatterCommand::OpenCommissioning)?;
+    hub.open_matter_commissioning().await?;
     ok()
 }
 

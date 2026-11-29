@@ -1,5 +1,7 @@
 //! SONOFF devices (zigbee-herdsman-converters `src/devices/sonoff.ts`).
 
+use super::{EnumLabels, Shared};
+
 use super::common::{self, numeric, thermostat};
 use super::{Card, Conv, Definition, Feature, Fingerprint, Kind, Place, Source, TimeBase, Write};
 use crate::zcl::{cluster, types};
@@ -41,11 +43,11 @@ const ON_OFF_BOOL: Conv = Conv::Bool { on: 1, off: 0 };
 #[cfg(test)]
 pub(super) static SNZB_02P: Definition = Definition {
     fingerprint: &[Fingerprint::Model("SNZB-02P")],
-    vendor: "SONOFF",
-    description: "Temperature and humidity sensor",
+    vendor: Shared::Static("SONOFF"),
+    description: Shared::Static("Temperature and humidity sensor"),
     name: None,
     card: Card::Sensor,
-    features: &[
+    features: Shared::Static(&[
         common::TEMPERATURE,
         common::HUMIDITY,
         common::BATTERY,
@@ -65,8 +67,8 @@ pub(super) static SNZB_02P: Definition = Definition {
             fc11(0x2004, types::INT16, hundredths(), Write::Attribute),
         )
         .describe("Offset to add/subtract to the reported relative humidity"),
-    ],
-    binds: &[cluster::POLL_CONTROL],
+    ]),
+    binds: Shared::Static(&[cluster::POLL_CONTROL]),
     time_base: TimeBase::Zigbee2000,
     tuya_time_since_2000: false,
 };
@@ -77,11 +79,11 @@ pub(super) static SNZB_02P: Definition = Definition {
 #[cfg(test)]
 pub(super) static SNZB_02D: Definition = Definition {
     fingerprint: &[Fingerprint::Model("SNZB-02D")],
-    vendor: "SONOFF",
-    description: "Temperature and humidity sensor with screen",
+    vendor: Shared::Static("SONOFF"),
+    description: Shared::Static("Temperature and humidity sensor with screen"),
     name: None,
     card: Card::Sensor,
-    features: &[
+    features: Shared::Static(&[
         common::TEMPERATURE,
         common::HUMIDITY,
         common::BATTERY,
@@ -137,7 +139,7 @@ pub(super) static SNZB_02D: Definition = Definition {
             "temperature_units",
             "Temperature units",
             Kind::Enum {
-                values: &["celsius", "fahrenheit"],
+                values: EnumLabels::Static(&["celsius", "fahrenheit"]),
             },
             Place::Config,
             fc11(0x0007, types::UINT16, Conv::Enum(&[(0, "celsius"), (1, "fahrenheit")]), Write::Attribute),
@@ -162,8 +164,8 @@ pub(super) static SNZB_02D: Definition = Definition {
             fc11(0x2004, types::INT16, hundredths(), Write::Attribute),
         )
         .describe("Offset to add/subtract to the reported relative humidity"),
-    ],
-    binds: &[cluster::POLL_CONTROL],
+    ]),
+    binds: Shared::Static(&[cluster::POLL_CONTROL]),
     time_base: TimeBase::Zigbee2000,
     tuya_time_since_2000: false,
 };
@@ -187,11 +189,11 @@ const TEMPORARY_MODE_NAMES: &[&str] = &["boost", "timer"];
 
 pub(super) static TRVZB: Definition = Definition {
     fingerprint: &[Fingerprint::Model("TRVZB")],
-    vendor: "SONOFF",
-    description: "Zigbee thermostatic radiator valve",
-    name: Some("Radiator valve"),
+    vendor: Shared::Static("SONOFF"),
+    description: Shared::Static("Zigbee thermostatic radiator valve"),
+    name: Some(Shared::Static("Radiator valve")),
     card: Card::Thermostat,
-    features: &[
+    features: Shared::Static(&[
         thermostat::LOCAL_TEMPERATURE,
         thermostat::setpoint(4.0, 35.0, 0.5),
         thermostat::system_mode(SYSTEM_MODES, SYSTEM_MODE_NAMES),
@@ -278,7 +280,7 @@ pub(super) static TRVZB: Definition = Definition {
             "temperature_sensor_select",
             "Temperature sensor",
             Kind::Enum {
-                values: SENSOR_SELECT_NAMES,
+                values: EnumLabels::Static(SENSOR_SELECT_NAMES),
             },
             Place::Config,
             fc11(0x600E, types::UINT8, Conv::Enum(SENSOR_SELECT), Write::Attribute),
@@ -304,7 +306,7 @@ pub(super) static TRVZB: Definition = Definition {
             "temporary_mode_select",
             "Temporary mode",
             Kind::Enum {
-                values: TEMPORARY_MODE_NAMES,
+                values: EnumLabels::Static(TEMPORARY_MODE_NAMES),
             },
             Place::Config,
             fc11(0x6014, types::UINT8, Conv::Enum(TEMPORARY_MODES), Write::Attribute),
@@ -411,8 +413,8 @@ pub(super) static TRVZB: Definition = Definition {
             fc11(0x6007, types::UINT16, raw_number(), Write::No),
         )
         .describe("Valve motor running voltage"),
-    ],
-    binds: &[cluster::POLL_CONTROL],
+    ]),
+    binds: Shared::Static(&[cluster::POLL_CONTROL]),
     time_base: TimeBase::Unix1970,
     tuya_time_since_2000: false,
 };
@@ -433,23 +435,24 @@ mod tests {
     #[test]
     fn trvzb_is_found_by_model_and_hides_on_off() {
         let device = trvzb();
-        assert_eq!(definition(&device).unwrap().name, Some("Radiator valve"));
-        let keys: Vec<_> = features(&device).iter().map(|f| f.key).collect();
-        assert!(!keys.contains(&"on"));
-        assert!(keys.contains(&"setpoint"));
+        assert_eq!(definition(&device).unwrap().name.as_deref(), Some("Radiator valve"));
+        let keys: Vec<_> = features(&device).iter().map(|f| f.key.to_string()).collect();
+        assert!(!keys.iter().any(|key| key == "on"));
+        assert!(keys.iter().any(|key| key == "setpoint"));
     }
 
     #[test]
     fn trvzb_system_mode_maps_heat_to_four() {
-        let mode = definition(&trvzb()).unwrap().features.iter().find(|f| f.key == "system_mode").unwrap();
-        let Source::Attr { conv, .. } = mode.source else { panic!() };
+        let definition = definition(&trvzb()).unwrap();
+        let mode = definition.features.iter().find(|f| f.key == "system_mode").unwrap();
+        let Source::Attr { ref conv, .. } = mode.source else { panic!() };
         assert_eq!(conv.decode_int(4), Some(json!("heat")));
         assert_eq!(conv.encode(&json!("off")).unwrap(), 0);
     }
 
     #[test]
     fn trvzb_diagnostics_are_read_only() {
-        let features = definition(&trvzb()).unwrap().features;
+        let features = definition(&trvzb()).unwrap().features.clone();
         let steps = features.iter().find(|f| f.key == "closing_steps").unwrap();
         assert_eq!(steps.access, Access::Read);
         let lock = features.iter().find(|f| f.key == "child_lock").unwrap();
@@ -458,8 +461,9 @@ mod tests {
 
     #[test]
     fn duration_is_stored_in_seconds() {
-        let duration = definition(&trvzb()).unwrap().features.iter().find(|f| f.key == "temporary_mode_duration").unwrap();
-        let Source::Attr { conv, .. } = duration.source else { panic!() };
+        let definition = definition(&trvzb()).unwrap();
+        let duration = definition.features.iter().find(|f| f.key == "temporary_mode_duration").unwrap();
+        let Source::Attr { ref conv, .. } = duration.source else { panic!() };
         assert_eq!(conv.decode_int(1800), Some(json!(30.0)));
         assert_eq!(conv.encode(&json!(90)).unwrap(), 5400);
     }

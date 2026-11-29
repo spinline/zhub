@@ -1,6 +1,8 @@
 //! Philips Hue devices (zigbee-herdsman-converters `src/devices/philips.ts`,
 //! `src/lib/philips.ts`).
 
+use super::{EnumLabels, Shared};
+
 use anyhow::{Result, bail};
 
 use super::common::{self, level_config};
@@ -105,7 +107,7 @@ pub fn effect_state(name: &str) -> Option<&'static str> {
 const EFFECT: Feature = Feature::new(
     "effect",
     "Effect",
-    Kind::Enum { values: EFFECTS },
+    Kind::Enum { values: EnumLabels::Static(EFFECTS) },
     Place::Config,
     Source::Command(Command::HueEffect),
 )
@@ -185,12 +187,12 @@ static LTA009_FEATURES: [Feature; 11] = white_ambiance(153.0, 454.0, &LTA009_PRE
 
 pub static LTA009: Definition = Definition {
     fingerprint: &[Fingerprint::Model("LTA009")],
-    vendor: "Philips",
-    description: "Hue white ambiance E27 1100lm with Bluetooth",
+    vendor: Shared::Static("Philips"),
+    description: Shared::Static("Hue white ambiance E27 1100lm with Bluetooth"),
     name: None,
     card: Card::Light,
-    features: &LTA009_FEATURES,
-    binds: &[],
+    features: Shared::Static(&LTA009_FEATURES),
+    binds: Shared::Static(&[]),
     time_base: TimeBase::Zigbee2000,
     tuya_time_since_2000: false,
 };
@@ -201,12 +203,12 @@ static LTA005_FEATURES: [Feature; 11] = white_ambiance(222.0, 454.0, &LTA005_PRE
 
 pub static LTA005: Definition = Definition {
     fingerprint: &[Fingerprint::Model("LTA005")],
-    vendor: "Philips",
-    description: "Hue White Ambiance E27 filament screw globe",
+    vendor: Shared::Static("Philips"),
+    description: Shared::Static("Hue White Ambiance E27 filament screw globe"),
     name: None,
     card: Card::Light,
-    features: &LTA005_FEATURES,
-    binds: &[],
+    features: Shared::Static(&LTA005_FEATURES),
+    binds: Shared::Static(&[]),
     time_base: TimeBase::Zigbee2000,
     tuya_time_since_2000: false,
 };
@@ -225,12 +227,12 @@ static WHITE_FEATURES: [Feature; 7] = [
 
 pub static LWA017: Definition = Definition {
     fingerprint: &[Fingerprint::Model("LWA017")],
-    vendor: "Philips",
-    description: "Hue white A60 bulb E27 1050lm with Bluetooth",
+    vendor: Shared::Static("Philips"),
+    description: Shared::Static("Hue white A60 bulb E27 1050lm with Bluetooth"),
     name: None,
     card: Card::Light,
-    features: &WHITE_FEATURES,
-    binds: &[],
+    features: Shared::Static(&WHITE_FEATURES),
+    binds: Shared::Static(&[]),
     time_base: TimeBase::Zigbee2000,
     tuya_time_since_2000: false,
 };
@@ -242,7 +244,7 @@ const DEVICE_MODE: Feature = Feature::new(
     "device_mode",
     "Device mode",
     Kind::Enum {
-        values: &["single_rocker", "single_push_button", "dual_rocker", "dual_push_button"],
+        values: EnumLabels::Static(&["single_rocker", "single_push_button", "dual_rocker", "dual_push_button"]),
     },
     Place::Config,
     Source::Attr {
@@ -269,11 +271,11 @@ pub static RDM001: Definition = Definition {
         Fingerprint::Model("9290030171"),
         Fingerprint::Model("RDM004"),
     ],
-    vendor: "Philips",
-    description: "Hue wall switch module",
+    vendor: Shared::Static("Philips"),
+    description: Shared::Static("Hue wall switch module"),
     name: None,
     card: Card::Sensor,
-    features: &[
+    features: Shared::Static(&[
         common::BATTERY,
         common::action(
             &[
@@ -297,9 +299,9 @@ pub static RDM001: Definition = Definition {
             ],
         ),
         DEVICE_MODE,
-    ],
+    ]),
     // As Zigbee2MQTT: the switch's On/Off commands and Hue notifications come to the hub
-    binds: &[cluster::ON_OFF, HUE_NOTIFICATION_CLUSTER],
+    binds: Shared::Static(&[cluster::ON_OFF, HUE_NOTIFICATION_CLUSTER]),
     time_base: TimeBase::Zigbee2000,
     tuya_time_since_2000: false,
 };
@@ -323,7 +325,7 @@ mod tests {
 
     #[test]
     fn found_by_model() {
-        assert!(std::ptr::eq(definition(&lamp()).unwrap(), &LTA009));
+        assert!(std::ptr::eq(&*definition(&lamp()).unwrap(), &LTA009));
         assert_eq!(features(&lamp()).len(), LTA009.features.len());
     }
 
@@ -387,7 +389,7 @@ mod tests {
     fn filament_globe_has_its_own_range() {
         let mut device = lamp();
         device.model = Some("LTA005".into());
-        assert!(std::ptr::eq(definition(&device).unwrap(), &LTA005));
+        assert!(std::ptr::eq(&*definition(&device).unwrap(), &LTA005));
         let ct = features(&device).into_iter().find(|f| f.key == "color_temp").unwrap();
         assert_eq!(ct.validate(&device, json!("coolest")).unwrap(), json!(222.0));
         assert!(ct.validate(&device, json!(153)).is_err());
@@ -415,7 +417,7 @@ mod tests {
     fn white_bulb_has_no_color_temperature() {
         let mut device = lamp();
         device.model = Some("LWA017".into());
-        assert!(std::ptr::eq(definition(&device).unwrap(), &LWA017));
+        assert!(std::ptr::eq(&*definition(&device).unwrap(), &LWA017));
         let keys: Vec<_> = features(&device).into_iter().map(|f| f.key).collect();
         assert_eq!(keys, ["on", "level", "power_on_behavior", "current_level_startup", "execute_if_off", "effect", "identify"]);
     }

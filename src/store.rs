@@ -439,6 +439,9 @@ pub struct Persisted {
     pub devices: BTreeMap<String, Device>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub groups: Vec<Group>,
+    /// IDs of deleted groups that devices may still have in their tables.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub retired_group_ids: BTreeSet<u16>,
     /// Matter endpoint per device: ieee → endpoint id. Kept for removed devices too, so an
     /// id is never given to another device (controllers remember them)
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -449,6 +452,12 @@ pub struct Persisted {
 }
 
 impl Persisted {
+    pub fn next_group_id(&self) -> Option<u16> {
+        (1..=0xFFF7).find(|id| {
+            !self.retired_group_ids.contains(id) && !self.groups.iter().any(|group| group.id == *id)
+        })
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read(path) {
             Ok(bytes) => {
@@ -465,9 +474,8 @@ impl Persisted {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
+        let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
         let tmp = path.with_extension("json.tmp");
         let bytes = serde_json::to_vec_pretty(self)?;
         {
@@ -482,6 +490,7 @@ impl Persisted {
             file.sync_all()?;
         }
         std::fs::rename(&tmp, path)?;
+        std::fs::File::open(dir)?.sync_all()?;
         Ok(())
     }
 }
@@ -554,6 +563,16 @@ pub fn new_network(ieee: &Eui64, channel: u8, tx_power: i8) -> NetworkData {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retired_group_ids_are_not_reused_after_reload() {
+        let mut old: Persisted = serde_json::from_value(serde_json::json!({"network": null})).unwrap();
+        assert_eq!(old.next_group_id(), Some(1));
+        old.retired_group_ids.insert(1);
+        old.groups.push(Group { id: 2, name: "Lamps".into(), members: Vec::new(), matter: false });
+        let reloaded: Persisted = serde_json::from_slice(&serde_json::to_vec(&old).unwrap()).unwrap();
+        assert_eq!(reloaded.next_group_id(), Some(3));
+    }
 
     #[test]
     fn eui64_round_trips_in_display_order() {

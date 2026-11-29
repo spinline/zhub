@@ -43,21 +43,97 @@ pub enum Place {
     Hidden,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+/// Native definitions borrow static data. Catalog definitions own shared data
+/// so references in device views survive cache eviction and catalog replacement.
+#[derive(Debug)]
+pub enum Shared<T: ?Sized + 'static> {
+    Static(&'static T),
+    Owned(std::sync::Arc<T>),
+}
+
+impl<T: ?Sized> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Static(value) => Self::Static(value),
+            Self::Owned(value) => Self::Owned(value.clone()),
+        }
+    }
+}
+
+impl<T: ?Sized> std::ops::Deref for Shared<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        match self {
+            Self::Static(value) => value,
+            Self::Owned(value) => value,
+        }
+    }
+}
+
+impl<T: Serialize + ?Sized> Serialize for Shared<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (**self).serialize(serializer)
+    }
+}
+
+impl Shared<str> {
+    pub fn as_str(&self) -> &str { self }
+    fn is_empty(&self) -> bool { (**self).is_empty() }
+    fn owned(value: String) -> Self { Self::Owned(value.into()) }
+}
+
+impl PartialEq for Shared<str> {
+    fn eq(&self, other: &Self) -> bool { self.as_str() == other.as_str() }
+}
+
+impl PartialEq<&str> for Shared<str> {
+    fn eq(&self, other: &&str) -> bool { self.as_str() == *other }
+}
+
+impl std::fmt::Display for Shared<str> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum EnumLabels {
+    Static(&'static [&'static str]),
+    Owned(std::sync::Arc<[Shared<str>]>),
+}
+
+impl EnumLabels {
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        let (native, owned): (&[&str], &[Shared<str>]) = match self {
+            Self::Static(values) => (values, &[]),
+            Self::Owned(values) => (&[], values),
+        };
+        native.iter().copied().chain(owned.iter().map(Shared::as_str))
+    }
+    pub fn len(&self) -> usize { self.iter().count() }
+}
+
+impl Serialize for EnumLabels {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Kind {
     Numeric {
-        unit: &'static str,
+        unit: Shared<str>,
         min: Option<f64>,
         max: Option<f64>,
         step: Option<f64>,
         /// Two other features the device reports that narrow the range (min, max)
         #[serde(skip_serializing_if = "Option::is_none")]
-        range_keys: Option<(&'static str, &'static str)>,
+        range_keys: Option<(Shared<str>, Shared<str>)>,
     },
     Binary,
     Enum {
-        values: &'static [&'static str],
+        values: EnumLabels,
     },
     Text,
     /// Weekly schedule: (time, temperature) slots
@@ -77,7 +153,7 @@ pub enum Kind {
 }
 
 /// Conversion between a raw value and the feature value
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 #[cfg_attr(test, derive(PartialEq))]
 pub enum Conv {
     /// raw / divisor; `invalid` is the raw value meaning "no reading"
@@ -88,6 +164,7 @@ pub enum Conv {
     Bit(u32),
     /// Raw value ↔ name; several raw values may map to one name, writes use the first
     Enum(&'static [(i64, &'static str)]),
+    CatalogEnum(std::sync::Arc<[(i64, Shared<str>)]>),
     /// Battery in half-percent units; 0xFF means unknown
     BatteryHalfPercent,
     Text,
@@ -108,6 +185,7 @@ impl Conv {
                 .iter()
                 .find(|(value, _)| *value == raw)
                 .map(|(_, name)| json!(name)),
+            Self::CatalogEnum(ref map) => map.iter().find(|(value, _)| *value == raw).map(|(_, name)| json!(name)),
             Self::BatteryHalfPercent => (raw != 0xFF).then(|| json!((raw / 2).clamp(0, 100))),
             Self::Text => None,
         }
@@ -137,6 +215,10 @@ impl Conv {
                     Some((raw, _)) => Ok(*raw),
                     None => bail!("invalid option: {value}"),
                 }
+            }
+            Self::CatalogEnum(ref map) => {
+                let name = value.as_str().unwrap_or_default();
+                map.iter().find(|(_, label)| label == &name).map(|(raw, _)| *raw).with_context(|| format!("invalid option: {value}"))
             }
             Self::Bit(_) | Self::BatteryHalfPercent | Self::Text => bail!("this feature is read-only"),
         }
@@ -267,7 +349,7 @@ impl Action {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Source {
     Attr {
         cluster: u16,
@@ -297,7 +379,7 @@ impl Source {
     const fn access(&self) -> Access {
         let writable = match self {
             Self::Attr { write, .. } => !matches!(write, Write::No),
-            Self::Tuya { conv, .. } => matches!(conv, Conv::Number { .. } | Conv::Bool { .. } | Conv::Enum(_)),
+            Self::Tuya { conv, .. } => matches!(conv, Conv::Number { .. } | Conv::Bool { .. } | Conv::Enum(_) | Conv::CatalogEnum(_)),
             Self::TuyaSchedule { .. } | Self::ThermostatSchedule => true,
             Self::Command(_) => return Access::Write,
             Self::Actions(_) => false,
@@ -305,20 +387,20 @@ impl Source {
         if writable { Access::ReadWrite } else { Access::Read }
     }
 
-    const fn conv(&self) -> Option<Conv> {
-        match *self {
+    const fn conv(&self) -> Option<&Conv> {
+        match self {
             Self::Attr { conv, .. } | Self::Tuya { conv, .. } => Some(conv),
             Self::TuyaSchedule { .. } | Self::Command(_) | Self::Actions(_) | Self::ThermostatSchedule => None,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Feature {
-    pub key: &'static str,
-    pub label: &'static str,
-    #[serde(skip_serializing_if = "str::is_empty")]
-    pub description: &'static str,
+    pub key: Shared<str>,
+    pub label: Shared<str>,
+    #[serde(skip_serializing_if = "Shared::is_empty")]
+    pub description: Shared<str>,
     pub kind: Kind,
     pub access: Access,
     pub place: Place,
@@ -331,9 +413,9 @@ pub struct Feature {
 impl Feature {
     pub const fn new(key: &'static str, label: &'static str, kind: Kind, place: Place, source: Source) -> Self {
         Self {
-            key,
-            label,
-            description: "",
+            key: Shared::Static(key),
+            label: Shared::Static(label),
+            description: Shared::Static(""),
             kind,
             access: source.access(),
             place,
@@ -349,11 +431,16 @@ impl Feature {
 
     /// The help text shown under the feature (taken from Zigbee2MQTT where it has one)
     pub const fn describe(mut self, description: &'static str) -> Self {
-        self.description = description;
+        let old = std::mem::replace(&mut self.description, Shared::Static(description));
+        // The const builder is only for native definitions. Catalog fields
+        // initialize their owned description directly.
+        assert!(matches!(old, Shared::Static(_)));
+        std::mem::forget(old);
         self
     }
 
     /// Show as read-only even though the source could be written
+    #[cfg(test)]
     pub const fn read_only(mut self) -> Self {
         self.access = Access::Read;
         self
@@ -396,18 +483,18 @@ impl Feature {
     /// The valid range of a numeric value: the definition's limits, narrowed by the
     /// limits the device reports (range_keys)
     pub fn range(&self, device: &Device) -> (Option<f64>, Option<f64>) {
-        let Kind::Numeric { min, max, range_keys, .. } = self.kind else {
+        let Kind::Numeric { min, max, range_keys, .. } = &self.kind else {
             return (None, None);
         };
         let Some((min_key, max_key)) = range_keys else {
-            return (min, max);
+            return (*min, *max);
         };
         let reported = |key| device.state.get(key).and_then(Json::as_f64);
-        let narrowed_min = match (min, reported(min_key)) {
+        let narrowed_min = match (*min, reported(min_key.as_str())) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),
         };
-        let narrowed_max = match (max, reported(max_key)) {
+        let narrowed_max = match (*max, reported(max_key.as_str())) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
@@ -434,7 +521,7 @@ impl Feature {
                     .and_then(|conv| conv.decode_int(preset.raw))
                     .context("the preset has no value")
             }
-            Kind::Numeric { min: step_start, step, unit, .. } => {
+            Kind::Numeric { min: step_start, step, ref unit, .. } => {
                 let Some(mut v) = value.as_f64().filter(|v| v.is_finite()) else {
                     bail!("{}: expected a number", self.label);
                 };
@@ -461,8 +548,8 @@ impl Feature {
             }
             Kind::Binary if value.is_boolean() => Ok(value),
             Kind::Binary => bail!("{}: expected true or false", self.label),
-            Kind::Enum { values } => match value.as_str() {
-                Some(v) if values.contains(&v) => Ok(value),
+            Kind::Enum { ref values } => match value.as_str() {
+                Some(v) if values.iter().any(|value| value == v) => Ok(value),
                 _ => bail!("{}: invalid option", self.label),
             },
             Kind::WeeklySchedule {
@@ -517,24 +604,25 @@ pub enum TimeBase {
 pub struct Definition {
     pub fingerprint: &'static [Fingerprint],
     /// As in Zigbee2MQTT
-    pub vendor: &'static str,
-    pub description: &'static str,
+    pub vendor: Shared<str>,
+    pub description: Shared<str>,
     /// Default device name; the model code when absent
-    pub name: Option<&'static str>,
+    pub name: Option<Shared<str>>,
     pub card: Card,
-    pub features: &'static [Feature],
+    pub features: Shared<[Feature]>,
     /// Extra clusters bound to the hub without reporting (e.g. Poll Control)
-    pub binds: &'static [u16],
+    pub binds: Shared<[u16]>,
     pub time_base: TimeBase,
     /// Whether the Tuya mcuSyncTime response counts from 2000
     pub tuya_time_since_2000: bool,
 }
 
 /// What the UI shows about a matched definition
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct DefinitionInfo {
-    pub vendor: &'static str,
-    pub description: &'static str,
+    pub vendor: Shared<str>,
+    pub description: Shared<str>,
+    pub source: &'static str,
 }
 
 const DEFINITIONS: &[&Definition] = &[
@@ -545,30 +633,41 @@ const DEFINITIONS: &[&Definition] = &[
     &tuya::TS011F,
 ];
 
-pub fn definition(device: &Device) -> Option<&'static Definition> {
-    catalog::definition(device).or_else(|| DEFINITIONS.iter().copied().find(|def| {
+pub fn definition(device: &Device) -> Option<Shared<Definition>> {
+    catalog::definition(device).or_else(|| native_definition(device).map(Shared::Static))
+}
+
+fn native_definition(device: &Device) -> Option<&'static Definition> {
+    DEFINITIONS.iter().copied().find(|def| {
         def.fingerprint.iter().any(|fp| match fp {
             Fingerprint::Model(model) => device.model.as_deref() == Some(model),
             Fingerprint::ModelManufacturer(model, name) => {
                 device.model.as_deref() == Some(model) && device.manufacturer.as_deref() == Some(name)
             }
         })
-    }))
+    })
 }
 
 pub fn definition_info(device: &Device) -> Option<DefinitionInfo> {
-    definition(device).map(|def| DefinitionInfo {
-        vendor: def.vendor,
-        description: def.description,
+    let (def, source) = catalog::definition_with_source(device)
+        .or_else(|| native_definition(device).map(|def| (Shared::Static(def), "native")))?;
+    Some(DefinitionInfo {
+        vendor: def.vendor.clone(),
+        description: def.description.clone(),
+        source,
     })
 }
 
 /// The device's features: from its definition, or from the standard clusters it offers
-pub fn features(device: &Device) -> Vec<&'static Feature> {
+pub fn features(device: &Device) -> Vec<Feature> {
+    feature_snapshot(device).to_vec()
+}
+
+pub fn feature_snapshot(device: &Device) -> Shared<[Feature]> {
     if let Some(def) = definition(device) {
-        return def.features.iter().collect();
+        return def.features.clone();
     }
-    common::from_clusters(device)
+    Shared::Owned(common::from_clusters(device).into())
 }
 
 pub fn card(device: &Device) -> Card {
@@ -596,14 +695,14 @@ pub fn time_base(device: &Device) -> TimeBase {
 
 /// Extra clusters to bind, input or output (reported clusters are derived from the
 /// features)
-pub fn extra_binds(device: &Device) -> &'static [u16] {
-    definition(device).map_or(&[], |def| def.binds)
+pub fn extra_binds(device: &Device) -> Shared<[u16]> {
+    definition(device).map_or(Shared::Static(&[]), |def| def.binds.clone())
 }
 
 /// The name to use when the user has not named the device
 pub fn default_name(device: &Device) -> Option<String> {
     definition(device)
-        .and_then(|def| def.name.map(str::to_owned))
+        .and_then(|def| def.name.as_ref().map(ToString::to_string))
         .or_else(|| device.model.clone())
 }
 
@@ -686,7 +785,7 @@ mod tests {
     #[test]
     fn every_defined_feature_has_a_description() {
         for def in DEFINITIONS {
-            for feature in def.features {
+            for feature in def.features.iter() {
                 assert!(!feature.description.is_empty(), "{}: {}", def.description, feature.key);
             }
         }

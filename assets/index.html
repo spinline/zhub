@@ -325,6 +325,23 @@
 <main id="pageSettings" hidden>
   <div class="settings">
     <div class="card"><h3>Hub</h3><dl class="info" id="setHub"></dl></div>
+    <div class="card">
+      <h3>Device catalog</h3>
+      <dl class="info" id="catalogInfo"></dl>
+      <div class="ctl">
+        <label class="label" for="catalogFile">Catalog package</label>
+        <input id="catalogFile" type="file" accept=".zpc">
+      </div>
+      <div class="ctl">
+        <label class="label" for="catalogChecksum">SHA-256 from the release</label>
+        <input id="catalogChecksum" type="text" autocomplete="off" spellcheck="false" maxlength="64">
+      </div>
+      <p id="catalogStatus" class="desc" role="status"></p>
+      <div class="actions">
+        <button id="catalogInstall" disabled>Install catalog</button>
+        <button id="catalogRollback" disabled>Restore previous catalog</button>
+      </div>
+    </div>
     <div class="card"><h3>Web UI password</h3><div id="setPassword"></div></div>
     <div class="card"><h3>Network</h3><dl class="info" id="setNetwork"></dl><div id="setTxPower"></div></div>
     <div class="card"><h3>Adapter</h3><dl class="info" id="setAdapter"></dl></div>
@@ -1150,6 +1167,7 @@ function aboutTab(d) {
       const interview = d.interviewing ? "In progress" : d.waiting_for_wake ? "On next wake-up" : d.interviewed ? "Completed" : "Failed";
       const rows = [
         ["Description", d.definition?.description],
+        ["Profile source", ({local: "Local catalog", bundled: "Bundled catalog", native: "Native definition", generated: "Generated catalog"})[d.definition?.source] ?? "Generic clusters"],
         ["Vendor", d.definition?.vendor ?? d.manufacturer],
         ["Model", d.model],
         ["Manufacturer", d.manufacturer],
@@ -2302,6 +2320,7 @@ function saveSettings(patch) {
 
 async function loadSettings() {
   const info = await api("/api/hub", null, "GET");
+  await loadCatalog();
   hubSettings = info.settings;
   infoRows($("#setHub"), [
     ["Version", info.version],
@@ -2350,6 +2369,61 @@ async function loadSettings() {
   render();
 }
 
+let catalogBusy = false;
+let catalogCanRollback = false;
+function updateCatalogButtons() {
+  $("#catalogInstall").disabled = catalogBusy || !$("#catalogFile").files.length ||
+    !/^[0-9a-f]{64}$/i.test($("#catalogChecksum").value.trim());
+  $("#catalogRollback").disabled = catalogBusy || !catalogCanRollback;
+}
+
+async function loadCatalog() {
+  const catalog = await api("/api/catalog", null, "GET");
+  infoRows($("#catalogInfo"), [
+    ["Version", catalog.metadata?.version ?? "No generated catalog installed"],
+    ["Source revision", catalog.metadata?.source_commit?.slice(0, 12)],
+    ["Generated profiles", String(catalog.generated_profiles)],
+    ["Local profiles", String(catalog.local_profiles)],
+    ["Profiles in cache", String(catalog.loaded_profiles)],
+    ["Paired devices with a profile", String(catalog.supported_paired_devices)],
+  ]);
+  catalogCanRollback = catalog.can_rollback;
+  updateCatalogButtons();
+}
+
+$("#catalogFile").onchange = updateCatalogButtons;
+$("#catalogChecksum").oninput = updateCatalogButtons;
+$("#catalogInstall").onclick = () => updateCatalog(async () => {
+  const response = await fetch("/api/catalog", {
+    method: "PUT", body: $("#catalogFile").files[0],
+    headers: { "X-Catalog-SHA256": $("#catalogChecksum").value.trim() },
+  });
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error ?? "Catalog upload failed");
+  $("#catalogFile").value = "";
+  $("#catalogChecksum").value = "";
+  return `Installed ${result.profiles} profiles.`;
+});
+$("#catalogRollback").onclick = () => updateCatalog(async () => {
+  await api("/api/catalog/rollback", {});
+  return "Previous catalog restored.";
+});
+
+async function updateCatalog(operation) {
+  catalogBusy = true;
+  updateCatalogButtons();
+  $("#catalogStatus").textContent = "Checking catalog…";
+  try {
+    $("#catalogStatus").textContent = await operation();
+    await loadCatalog();
+  } catch (error) {
+    $("#catalogStatus").textContent = error.message;
+  } finally {
+    catalogBusy = false;
+    updateCatalogButtons();
+  }
+}
+
 // Matter: on/off, pairing code and QR while running, commissioning tools
 function matterForm(status, settings) {
   const enabled = el("input", { type: "checkbox", checked: settings.enabled });
@@ -2366,7 +2440,13 @@ function matterForm(status, settings) {
         : "Pairing is closed. Open it to add the bridge to a controller." }))));
     const open = el("button", { textContent: "Open pairing (15 min)", className: "primary" });
     open.disabled = status.commissioning_open;
-    open.onclick = () => run(api("/api/matter/open").then(() => { toast("Pairing open for 15 minutes"); setTimeout(() => run(loadSettings()), 1500); }));
+    open.onclick = () => {
+      open.disabled = true;
+      run(api("/api/matter/open").then(() => {
+        toast("Pairing open for 15 minutes");
+        return loadSettings();
+      }).finally(() => { open.disabled = false; }));
+    };
     const reset = el("button", { textContent: "Forget all controllers", className: "danger" });
     reset.onclick = () => {
       if (confirm("Remove the bridge from every Matter controller it was added to? They will have to add it again.")) {

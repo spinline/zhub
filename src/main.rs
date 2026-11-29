@@ -30,6 +30,12 @@ use tracing::info;
 #[derive(Debug, Parser)]
 #[command(version, about = "A lightweight Zigbee hub on top of Ziggurat")]
 struct Args {
+    /// Validate a packed device catalog without opening the radio
+    #[arg(long)]
+    catalog_validate: Option<PathBuf>,
+    /// Measure lookup cost on a synthetic packed catalog without opening the radio
+    #[arg(long)]
+    catalog_benchmark: Option<PathBuf>,
     /// Serial port of the RCP
     #[arg(long, default_value = "/dev/ttyUSB0")]
     device: String,
@@ -69,14 +75,27 @@ struct Args {
     /// Log level (RUST_LOG takes precedence; a level saved in the UI overrides both)
     #[arg(long, default_value = "info")]
     log_level: String,
+
+    /// Write to a rotating log file instead of stderr
+    #[arg(long)]
+    log_file: Option<PathBuf>,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(path) = args.catalog_validate.as_deref() {
+        println!("{} profiles validated", devices::catalog::validate_packed(path)?);
+        return Ok(());
+    }
+    if let Some(path) = args.catalog_benchmark.as_deref() {
+        println!("{}", devices::catalog::benchmark(path)?);
+        return Ok(());
+    }
 
     let level = std::env::var("RUST_LOG").unwrap_or_else(|_| args.log_level.clone());
     // The service logs to a file, where color codes are just noise
-    let logging = logging::Logging::init(&level, std::io::stderr().is_terminal())?;
+    let ansi = args.log_file.is_none() && std::io::stderr().is_terminal();
+    let logging = logging::Logging::init(&level, ansi, args.log_file.as_deref())?;
 
     // The router has four cores but the work is mostly I/O; two threads save memory
     let runtime = tokio::runtime::Builder::new_multi_thread()

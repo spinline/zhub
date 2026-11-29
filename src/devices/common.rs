@@ -2,6 +2,8 @@
 //! Devices without a definition get one built from these, based on their clusters.
 //! Descriptions are taken from Zigbee2MQTT's exposes.
 
+use super::{EnumLabels, Shared};
+
 use super::{Action, Command, CommandFrame, Conv, Feature, Kind, Place, Preset, Report, Source, Write};
 use crate::store::Device;
 use crate::zcl::{cluster, types};
@@ -28,7 +30,7 @@ pub const fn number(divisor: f64, invalid: Option<i64>) -> Conv {
 
 pub const fn numeric(unit: &'static str, min: Option<f64>, max: Option<f64>, step: Option<f64>) -> Kind {
     Kind::Numeric {
-        unit,
+        unit: Shared::Static(unit),
         min,
         max,
         step,
@@ -71,11 +73,11 @@ pub const fn color_temp(min: f64, max: f64, presets: &'static [Preset]) -> Featu
         "color_temp",
         "Color temperature",
         Kind::Numeric {
-            unit: "mired",
+            unit: Shared::Static("mired"),
             min: Some(min),
             max: Some(max),
             step: Some(1.0),
-            range_keys: Some(("color_temp_min", "color_temp_max")),
+            range_keys: Some((Shared::Static("color_temp_min"), Shared::Static("color_temp_max"))),
         },
         Place::Card,
         attr(cluster::COLOR, 0x0007, types::UINT16, number(1.0, None), Write::ColorTemp, report(1, 300, 1)),
@@ -119,7 +121,7 @@ pub const POWER_ON_BEHAVIOR: Feature = Feature::new(
     "power_on_behavior",
     "Power-on behavior",
     Kind::Enum {
-        values: &["off", "on", "toggle", "previous"],
+        values: EnumLabels::Static(&["off", "on", "toggle", "previous"]),
     },
     Place::Config,
     attr(
@@ -230,7 +232,7 @@ pub mod level_config {
 pub const IDENTIFY: Feature = Feature::new(
     "identify",
     "Identify",
-    Kind::Enum { values: &["identify"] },
+    Kind::Enum { values: EnumLabels::Static(&["identify"]) },
     Place::Config,
     Source::Command(Command::Identify),
 )
@@ -272,7 +274,7 @@ pub const fn action(values: &'static [&'static str], actions: &'static [Action])
     Feature::new(
         "action",
         "Action",
-        Kind::Enum { values },
+        Kind::Enum { values: EnumLabels::Static(values) },
         Place::Card,
         Source::Actions(actions),
     )
@@ -424,7 +426,7 @@ pub mod thermostat {
         Feature::new(
             "system_mode",
             "System mode",
-            Kind::Enum { values: names },
+            Kind::Enum { values: EnumLabels::Static(names) },
             Place::Card,
             attr(cluster::THERMOSTAT, 0x001C, types::ENUM8, Conv::Enum(map), Write::Attribute, report(0, 3600, 0)),
         )
@@ -454,32 +456,32 @@ pub mod thermostat {
 }
 
 /// A device without a definition: features based on the standard clusters it offers
-pub fn from_clusters(device: &Device) -> Vec<&'static Feature> {
-    let mut features: Vec<&'static Feature> = Vec::new();
+pub fn from_clusters(device: &Device) -> Vec<Feature> {
+    let mut features: Vec<Feature> = Vec::new();
     let has = |c| device.has_cluster(c);
     if has(cluster::ON_OFF) {
-        features.push(&ON_OFF);
+        features.push(ON_OFF);
     }
     if has(cluster::LEVEL) {
-        features.push(&BRIGHTNESS);
+        features.push(BRIGHTNESS);
     }
     if has(cluster::COLOR) {
-        features.extend([&COLOR_TEMP, &COLOR_TEMP_MIN, &COLOR_TEMP_MAX]);
+        features.extend([COLOR_TEMP, COLOR_TEMP_MIN, COLOR_TEMP_MAX]);
     }
     if has(cluster::TEMPERATURE) {
-        features.push(&TEMPERATURE);
+        features.push(TEMPERATURE);
     }
     if has(cluster::HUMIDITY) {
-        features.push(&HUMIDITY);
+        features.push(HUMIDITY);
     }
     if has(cluster::OCCUPANCY) {
-        features.push(&OCCUPANCY);
+        features.push(OCCUPANCY);
     }
     if has(cluster::IAS_ZONE) {
-        features.extend([&ALARM, &BATTERY_LOW, &ZONE_TYPE]);
+        features.extend([ALARM, BATTERY_LOW, ZONE_TYPE]);
     }
     if has(cluster::POWER_CONFIG) && !device.router {
-        features.extend([&BATTERY, &VOLTAGE]);
+        features.extend([BATTERY, VOLTAGE]);
     }
     features
 }
@@ -502,8 +504,8 @@ mod tests {
         device
     }
 
-    fn keys(features: &[&Feature]) -> Vec<&'static str> {
-        features.iter().map(|f| f.key).collect()
+    fn keys<'a>(features: &'a [Feature]) -> Vec<&'a str> {
+        features.iter().map(|f| f.key.as_str()).collect()
     }
 
     #[test]

@@ -69,8 +69,8 @@ pub(super) fn queue_missing_reporting_reads(
         };
         if uses_polling(device, cluster)
             || device.endpoint_with(cluster).is_none()
-            || device.active_reporting.contains_key(feature.key)
-            || device.unavailable_reporting.contains(feature.key)
+            || device.active_reporting.contains_key(feature.key.as_str())
+            || device.unavailable_reporting.contains(feature.key.as_str())
         {
             continue;
         }
@@ -98,7 +98,7 @@ pub(super) fn reporting_fields(
     pending: Option<&BTreeMap<String, Json>>,
 ) -> Vec<Json> {
     features.iter().filter_map(|feature| {
-        let Source::Attr { cluster, ty, conv, report: Some(_), .. } = feature.source else {
+        let Source::Attr { cluster, ty, ref conv, report: Some(_), .. } = feature.source else {
             return None;
         };
         if uses_polling(device, cluster) {
@@ -106,14 +106,14 @@ pub(super) fn reporting_fields(
         }
         let endpoint = device.endpoint_with(cluster)?;
         let scale = zcl::is_analog(ty).then(|| match conv {
-            devices::Conv::Number { divisor, .. } => divisor,
+            devices::Conv::Number { divisor, .. } => *divisor,
             devices::Conv::BatteryHalfPercent => 2.0,
             _ => 1.0,
         });
         Some(json!({
             "key": feature.key, "label": feature.label, "endpoint": endpoint, "scale": scale, "kind": feature.kind,
-            "configuration": device.active_reporting.get(feature.key),
-            "initial": device.initial_reporting.get(feature.key),
+            "configuration": device.active_reporting.get(feature.key.as_str()),
+            "initial": device.initial_reporting.get(feature.key.as_str()),
             "pending": pending.and_then(|entries| entries.get(&format!("{REPORTING_WRITE_PREFIX}{}", feature.key)))
                 .and_then(|value| value.get("configuration")),
         }))
@@ -386,7 +386,7 @@ impl Hub {
         else {
             unreachable!()
         };
-        let initial = device.initial_reporting.get(feature.key).copied();
+        let initial = device.initial_reporting.get(feature.key.as_str()).copied();
         let config = request
             .configuration
             .or(initial)
@@ -422,7 +422,7 @@ impl Hub {
             self.emit_device(ieee);
             self.spawn_eager_writes(ieee.to_owned());
         } else {
-            self.write_reporting(ieee, feature.key, write, None).await?;
+            self.write_reporting(ieee, feature.key.as_str(), write, None).await?;
         }
         Ok(ReportingWriteResult {
             configuration: config,
@@ -500,7 +500,7 @@ impl Hub {
         Ok(())
     }
 
-    fn reporting_feature(&self, ieee: &str, key: &str) -> Result<(Device, u8, &'static Feature)> {
+    fn reporting_feature(&self, ieee: &str, key: &str) -> Result<(Device, u8, Feature)> {
         let device = self.device(ieee).context("device not found")?;
         let feature = devices::features(&device)
             .into_iter()
@@ -556,7 +556,7 @@ impl Hub {
         } else {
             payload["options"]["manufacturerCode"].as_u64()
         };
-        let find = |attribute: &Json| -> Result<&'static Feature> {
+        let find = |attribute: &Json| -> Result<Feature> {
             devices::features(&device)
                 .into_iter()
                 .find(|f| {
@@ -600,7 +600,7 @@ impl Hub {
                     bail!("only reporting from the device can be read");
                 }
                 configs.push(
-                    self.read_reporting_response(&device.ieee, feature.key, None)
+                    self.read_reporting_response(&device.ieee, feature.key.as_str(), None)
                         .await?,
                 );
             }
@@ -613,7 +613,7 @@ impl Hub {
                 .configure_reporting(
                     &device.ieee,
                     ReportingRequest {
-                        key: feature.key.into(),
+                        key: feature.key.to_string(),
                         configuration: Some(configuration),
                     },
                 )
@@ -664,7 +664,7 @@ mod tests {
             reportable_change: 20,
         };
         device.active_reporting.insert("temperature".into(), config);
-        let features: Vec<_> = devices::features(&device).into_iter().copied().collect();
+        let features: Vec<_> = devices::features(&device);
         let fields = reporting_fields(&device, &features, None);
         assert_eq!(fields.len(), 1);
         assert_eq!(fields[0]["key"], "temperature");
