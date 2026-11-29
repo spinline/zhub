@@ -55,6 +55,8 @@ pub fn router(hub: Arc<Hub>) -> Router {
         .route("/api/devices/{ieee}/set", post(set))
         .route("/api/devices/{ieee}/rename", post(rename))
         .route("/api/devices/{ieee}/options", post(device_options))
+        .route("/api/devices/{ieee}/ota", get(ota_status))
+        .route("/api/devices/{ieee}/ota/{operation}", post(ota_operation))
         .route("/api/devices/{ieee}/interview", post(interview))
         .route("/api/devices/{ieee}/bindings", get(bindings))
         .route("/api/devices/{ieee}/reporting", get(reporting_fields).post(configure_reporting))
@@ -307,6 +309,20 @@ async fn state(State(hub): State<Arc<Hub>>) -> ApiResult {
         "settings": hub.public_settings(),
         "groups": hub.groups(),
     })))
+}
+
+async fn ota_status(State(hub): State<Arc<Hub>>, Path(ieee): Path<String>) -> ApiResult {
+    Ok(Json(hub.ota_status(&ieee)?))
+}
+
+async fn ota_operation(State(hub): State<Arc<Hub>>, Path((ieee,operation)): Path<(String,String)>) -> ApiResult {
+    let result=match operation.as_str() {
+        "check"=>hub.ota_check(&ieee).await?,
+        "start"=>hub.ota_start(&ieee).await?,
+        "cancel"=>hub.ota_cancel(&ieee)?,
+        _=>return Err(anyhow::anyhow!("unknown OTA operation").into()),
+    };
+    Ok(Json(result))
 }
 
 async fn catalog_status(State(hub): State<Arc<Hub>>) -> ApiResult {

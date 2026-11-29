@@ -35,6 +35,7 @@ use crate::{tuya, zdo};
 
 pub mod reporting;
 mod scenes;
+mod ota;
 
 /// The coordinator's own endpoint; bindings and reports arrive here
 pub const HUB_ENDPOINT: u8 = 1;
@@ -141,6 +142,7 @@ pub struct DeviceView {
     /// The UI schema: the device's features
     pub features: devices::Shared<[Feature]>,
     pub interviewing: bool,
+    pub ota_supported: bool,
     /// A sleepy device to be interviewed when it wakes up
     pub waiting_for_wake: bool,
     /// Features to write when the device wakes up
@@ -214,6 +216,8 @@ pub struct Hub {
     scanning: tokio::sync::Mutex<()>,
     web_scan: Mutex<Option<WebScan>>,
     scene_lock: tokio::sync::Mutex<()>,
+    ota: Mutex<Option<crate::ota::Active>>,
+    ota_control: tokio::sync::Mutex<()>,
     mqtt_status: Mutex<String>,
 }
 
@@ -395,20 +399,6 @@ fn has_firmware_version(records: &[zcl::AttributeRecord]) -> bool {
     records.iter().any(|record| {
         record.id == 0x4000 && record.value.as_ref().and_then(Value::as_str).is_some_and(|s| !s.is_empty())
     })
-}
-
-fn ota_file_version(payload: &[u8]) -> Option<u32> {
-    // Field control, manufacturer code, image type, file version, optional hardware version.
-    let (&control, _) = payload.split_first()?;
-    let expected_len = match control {
-        0 => 9,
-        1 => 11,
-        _ => return None,
-    };
-    if payload.len() != expected_len {
-        return None;
-    }
-    Some(u32::from_le_bytes(payload[5..9].try_into().ok()?))
 }
 
 /// Applies ZCL attribute records to the device state through its definition's features
@@ -771,6 +761,8 @@ impl Hub {
             matter_commands,
             matter_command_rx: Mutex::new(Some(matter_command_rx)),
             mqtt_status: Mutex::new("disabled".into()),
+            ota: Mutex::new(None),
+            ota_control: tokio::sync::Mutex::new(()),
             offline: Mutex::new(HashSet::new()),
             scanning: tokio::sync::Mutex::new(()),
             web_scan: Mutex::new(None),
@@ -1277,6 +1269,7 @@ impl Hub {
             definition: devices::definition_info(device),
             features,
             interviewing: self.interviews.lock().unwrap().contains(&device.ieee),
+            ota_supported: devices::catalog::allows_ota(device) && device.endpoints.iter().any(|endpoint|endpoint.out_clusters.contains(&cluster::OTA)),
             waiting_for_wake: self.wake_interviews.lock().unwrap().contains(&device.ieee),
             pending,
             pending_reporting_reads,
@@ -1592,24 +1585,10 @@ impl Hub {
         }
 
         if cluster_id == cluster::OTA && !header.server_to_client() && header.manufacturer.is_none()
-            && header.command == 0x01 && dst_ep == HUB_ENDPOINT
+            && dst_ep == HUB_ENDPOINT
         {
-            // Query Next Image carries a device-generated sequence, so match by endpoint.
-            if let (Some(ieee), Some(version)) = (&ieee, ota_file_version(payload)) {
-                self.update_device(ieee, |device| device.ota_file_version = Some(version));
-                self.complete(PendingKey::OtaVersion { nwk: source, ep: src_ep }, Vec::new());
-            }
-            let reply = zcl::frame(
-                zcl::FC_CLUSTER_SPECIFIC | zcl::FC_SERVER_TO_CLIENT | zcl::FC_DISABLE_DEFAULT_RESPONSE,
-                header.seq,
-                0x02, // Query Next Image Response
-                &[0x98], // NO_IMAGE_AVAILABLE
-            );
-            let profile = ieee.as_ref().and_then(|ieee| self.device(ieee)).and_then(|d| {
-                d.endpoints.iter().find(|ep| ep.id == src_ep).map(|ep| ep.profile)
-            }).unwrap_or(HA_PROFILE);
-            if let Err(e) = self.send(source, profile, cluster::OTA, dst_ep, src_ep, reply, false) {
-                debug!("cannot send OTA query response: {e:#}");
+            if let Some(ieee) = &ieee {
+                self.handle_ota(ieee,source,src_ep,&header,payload);
             }
             return;
         }
@@ -2954,6 +2933,8 @@ impl Hub {
     /// sleepy device gets the request repeated for a while, so a button press that wakes
     /// it lets it answer.
     pub async fn remove(self: &Arc<Self>, ieee: &str, force: bool) -> Result<()> {
+        anyhow::ensure!(!self.ota.lock().unwrap().as_ref().is_some_and(|active|active.ieee==ieee),
+            "cancel the device firmware update before removing it");
         let device = self.device(ieee).context("device not found")?;
         if !force {
             let device_ieee = parse_eui64(ieee)?;
@@ -3698,6 +3679,7 @@ mod tests {
                 definition: devices::definition_info(&device),
                 features: devices::feature_snapshot(&device),
                 interviewing: false,
+                ota_supported: false,
                 waiting_for_wake: false,
                 pending: Vec::new(),
                 pending_reporting_reads: Vec::new(),
@@ -3849,13 +3831,13 @@ mod tests {
     #[test]
     fn reads_current_version_from_ota_query() {
         let query = [0, 0x0b, 0x10, 0x14, 0x01, 0x00, 0x2b, 0x00, 0x01];
-        assert_eq!(ota_file_version(&query), Some(0x01002b00));
-        assert_eq!(ota_file_version(&query[..8]), None);
+        assert_eq!(crate::ota::Query::parse(&query).map(|query|query.current.version), Some(0x01002b00));
+        assert_eq!(crate::ota::Query::parse(&query[..8]), None);
         let mut with_hardware = query.to_vec();
         with_hardware[0] = 1;
-        assert_eq!(ota_file_version(&with_hardware), None);
+        assert_eq!(crate::ota::Query::parse(&with_hardware).map(|query|query.current.version), None);
         with_hardware.extend_from_slice(&[1, 0]);
-        assert_eq!(ota_file_version(&with_hardware), Some(0x01002b00));
+        assert_eq!(crate::ota::Query::parse(&with_hardware).map(|query|query.current.version), Some(0x01002b00));
     }
 
     fn device_with(clusters: &[u16]) -> Device {

@@ -66,19 +66,19 @@ support; zhub trades that for a footprint that fits on a router.
 | | zhub | Zigbee2MQTT |
 |---|---|---|
 | Runtime | One static binary (Rust), no runtime to install | Node.js (22 or later) application with npm dependencies |
-| Size | 6.88 MB with the Matter bridge (static MIPS build) | npm package 1.6 MB plus 19 dependencies and Node.js; Docker image about 48 MB compressed |
+| Size | 7.99 MB with the Matter bridge (static MIPS build) | npm package 1.6 MB plus 19 dependencies and Node.js; Docker image about 48 MB compressed |
 | Memory | 6.2 MB resident, 15 devices, with Matter (measured on the router) | about 50–60 MB in [one user's report](https://community.home-assistant.io/t/ha-ram-usage-optimization/535105) (Raspberry Pi 4, 21 devices) |
 | Hardware | Linux hosts, including embedded systems. Tested on Keenetic (MIPS 1004Kc, 256 MB RAM) | Raspberry Pi, PC, NAS, Docker: anywhere Node.js runs |
 | Zigbee stack | [Ziggurat](https://github.com/zigpy/ziggurat) on the host; the dongle is only a radio | [zigbee-herdsman](https://github.com/Koenkk/zigbee-herdsman); the stack runs on the adapter |
 | Adapter firmware | OpenThread RCP (Spinel) on Silicon Labs EFR32, e.g. SONOFF ZBDongle-E | EmberZNet (Silicon Labs), Z-Stack (Texas Instruments), deCONZ (Dresden Elektronik); ZiGate, ZBOSS |
 | Network data | Kept by the host (`state.json`): reflashing or replacing the dongle needs no re-pairing | Kept on the adapter; backup and restore when changing adapters |
-| Supported devices | **796 profiles** in the [installable catalog](#generated-device-catalogs), including 704 automatically converted profiles and 92 maintained Tuya profiles. Zhub also includes built-in definitions and generic support for standard Zigbee clusters. | [Current Zigbee2MQTT device list](https://www.zigbee2mqtt.io/supported-devices/) |
+| Supported devices | **953 profiles** in the [installable catalog](#generated-device-catalogs), including 861 automatically converted profiles and 92 maintained Tuya profiles. Zhub also includes built-in definitions and generic support for standard Zigbee clusters. | [Current Zigbee2MQTT device list](https://www.zigbee2mqtt.io/supported-devices/) |
 | Web UI | Built in | Built in (separate frontend package) |
 | MQTT | Optional; Zigbee2MQTT topics, payloads and Home Assistant discovery | Required; the main interface |
 | Matter | Built-in bridge (optional build feature) | Not built in |
 | Groups, scenes and bindings | Yes | Yes |
 | Reporting configuration | Yes, on supported Zigbee attributes | Yes |
-| OTA firmware updates | No | Yes |
+| OTA firmware updates | Manual from the web UI or MQTT for compatible images in the Zigbee OTA index | Yes |
 | Network map | Yes (web UI and MQTT: raw, Graphviz, PlantUML) | Yes |
 | Touchlink | Hue factory reset by serial number | Scan, identify and factory reset |
 | UI password | Yes (one password) | Yes (auth token) |
@@ -354,9 +354,9 @@ coverage varies by model.
 
 ## Generated device catalogs
 
-The current catalog build contains **796 profiles**, including 704 automatically
+The current catalog build contains **953 profiles**, including 861 automatically
 converted Zigbee2MQTT profiles and 92 maintained Tuya profiles. This package
-requires Zhub **0.1.3** or later. Standard color profiles retain the active color
+requires Zhub **0.1.4** or later. Standard color profiles retain the active color
 mode and merge split X/Y reports. Matching white-label fingerprints can change
 the display model and vendor while keeping the original Zigbee identity.
 
@@ -380,11 +380,29 @@ when it can translate their behavior. The release report lists partial matches
 and custom converters that need a Rust implementation. The development and
 benchmark commands are in the [catalog architecture notes](docs/catalog-architecture.md).
 
+## Zigbee device firmware updates
+
+Open a device's **Details → About** panel and choose **Check for update**.
+If Zhub finds a newer compatible image, choose **Update firmware**. The radio
+must be able to reach the device during the update. For sleepy devices, wake
+the device when checking or starting. Zhub never starts an update automatically
+and handles one device at a time.
+
+Zhub streams the firmware from the
+[zigbee-OTA index](https://github.com/Koenkk/zigbee-OTA), checks its SHA-512
+and Zigbee header, then serves small blocks from a temporary file beside its
+state file. The process needs `curl` with working HTTPS certificates and
+disk space for the image plus 2 MiB. If it cannot confirm the new version
+after a completed transfer, it reports the result as unverified.
+
+For Zigbee2MQTT-style MQTT control, send `{"id":"device name or IEEE address"}`
+to `<base>/bridge/request/device/ota_update/check`, `…/update` or
+`…/update/abort`. Progress is published under `update` on the normal device
+state topic. Custom OTA providers, downgrades and scheduled updates are
+currently outside this implementation.
+
 ## Roadmap
 
-- **OTA firmware updates**: an OTA server (ZCL cluster 0x0019) that serves images from
-  Zigbee2MQTT's [zigbee-OTA](https://github.com/Koenkk/zigbee-OTA) index, with a version
-  check per device, progress in the UI and Zigbee2MQTT's `ota_update` MQTT requests.
 - **More device definitions**: ported from zigbee-herdsman-converters, starting with
   common sensors, plugs, switches and lights. Devices without a definition already work
   through a generic definition built from their clusters.

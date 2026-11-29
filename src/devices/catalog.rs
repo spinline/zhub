@@ -81,7 +81,7 @@ impl Compatibility {
         let minimum = version(&self.minimum_zhub_version).context("invalid minimum Zhub version")?;
         ensure!(minimum <= version(env!("CARGO_PKG_VERSION")).expect("numeric Zhub version"),
             "catalog requires Zhub {}", self.minimum_zhub_version);
-        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1" | "standard_color_v1")),
+        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1" | "standard_color_v1" | "zigbee_ota_v1")),
             "catalog requires an unsupported capability");
         Ok(())
     }
@@ -116,6 +116,7 @@ struct LoadedProfile {
     revision: [u8; 32],
     query_on_announce: bool,
     skip_default_response: bool,
+    ota: Option<bool>,
     ikea_off_transition: bool,
     tuya_endpoint: Option<u8>,
     mqtt_on_off: Vec<Shared<str>>,
@@ -137,6 +138,7 @@ struct Profile {
     query_on_announce: bool,
     #[serde(default)]
     skip_default_response: bool,
+    ota: Option<bool>,
     #[serde(default)]
     ikea_off_transition: bool,
     tuya_endpoint: Option<u8>,
@@ -401,6 +403,7 @@ impl Profile {
             })),
             query_on_announce: self.query_on_announce,
             skip_default_response: self.skip_default_response,
+            ota: self.ota,
             ikea_off_transition: self.ikea_off_transition,
             tuya_endpoint: self.tuya_endpoint,
             mqtt_on_off,
@@ -1071,6 +1074,10 @@ pub(crate) fn display_model(device: &Device) -> Option<Shared<str>> {
 pub(crate) fn suppress_off_transition(device: &Device) -> bool {
     device.firmware.as_deref().is_some_and(|version| super::ikea::suppress_off_transition(Some(version)))
         && profile(device).is_some_and(|profile| profile.ikea_off_transition)
+}
+
+pub(crate) fn allows_ota(device: &Device) -> bool {
+    profile(device).and_then(|profile|profile.ota).unwrap_or(true)
 }
 
 pub(crate) fn skip_default_response(device: &Device) -> bool {

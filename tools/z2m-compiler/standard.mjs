@@ -213,9 +213,11 @@ function electricityExtend(args) {
 
 export function standardProfile(definition, aliases, constants) {
   const extensions = property(definition, "extend");
-  const allowed = new Set(["model", "vendor", "description", "fingerprint", "zigbeeModel", "extend", "whiteLabel"]);
+  const allowed = new Set(["model", "vendor", "description", "fingerprint", "zigbeeModel", "extend", "whiteLabel", "ota"]);
   check(definition.properties.every(p => ts.isPropertyAssignment(p) && allowed.delete(p.name.text)), "custom definition field needs native review");
   const resolver = staticResolver(constants);
+  let ota = resolver.value(property(definition,"ota"));
+  check(ota === undefined || typeof ota === "boolean", "custom OTA source or policy requires review");
   let identify = false, skipDefaultResponse = false, card = "sensor";
   const native = [];
   const parsed = resolver.extensions(extensions).map(({node:extension, scope}) => {
@@ -240,7 +242,14 @@ export function standardProfile(definition, aliases, constants) {
       Number.isInteger(id) && id >= 1 && id <= 240) &&
       new Set(entries.map(([,id])=>id)).size === entries.length, "invalid endpoint map");
   }
-  const features = parsed.flatMap(([extensionName,input]) => {
+  const features = parsed.flatMap(([extensionName,rawOptions]) => {
+    let input = rawOptions;
+    if (["light","onOff"].includes(extensionName) && rawOptions && Object.hasOwn(rawOptions,"ota")) {
+      const {ota: option,...remaining} = rawOptions;
+      check(typeof option === "boolean" && (ota === undefined || ota === option), "custom or conflicting OTA option");
+      ota=option;
+      input=remaining;
+    }
     if (extensionName === "deviceEndpoints") return [];
     if (extensionName === "skipDefaultResponse") {
       check(!skipDefaultResponse && Object.keys(input).length === 0, "invalid skipDefaultResponse extension");
@@ -340,5 +349,5 @@ export function standardProfile(definition, aliases, constants) {
   check(!endpoints || native.every(extension=>["relay_bank","remote_on_off"].includes(extension.type)), "native commands with endpoints need an explicit mapping");
   check((features.length || native.length) && new Set(features.map(feature => feature.key)).size === features.length,
     "missing or duplicate feature names");
-  return {card, features, ...(native.length && {extends:native}), ...(skipDefaultResponse && {skip_default_response:true})};
+  return {card, features, ...(ota !== undefined && {ota}), ...(native.length && {extends:native}), ...(skipDefaultResponse && {skip_default_response:true})};
 }

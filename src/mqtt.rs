@@ -236,6 +236,7 @@ impl Bridge {
             format!("{base}/+/get/+"),
             format!("{base}/bridge/request/+"),
             format!("{base}/bridge/request/device/reporting/+"),
+            format!("{base}/bridge/request/device/ota_update/#"),
             format!("{base}/bridge/request/device/configure_reporting"),
             format!("{base}/bridge/request/device/options"),
             format!("{}/status", self.cfg.discovery_prefix),
@@ -309,7 +310,7 @@ impl Bridge {
                         "description": d.description,
                         "exposes": exposes(v),
                         "options": options(v),
-                        "supports_ota": false,
+                        "supports_ota": v.ota_supported,
                         "source": "native",
                     })),
                 })
@@ -397,6 +398,49 @@ impl Bridge {
                     }
                     if let Err(e) = client.publish(topic, QoS::AtLeastOnce, false, response.to_string()).await {
                         warn!("MQTT networkmap response not sent: {e}");
+                    }
+                });
+            }
+            request if request.starts_with("device/ota_update/") => {
+                let operation=request["device/ota_update/".len()..].to_owned();
+                let topic=format!("{}/bridge/response/{request}",self.base());
+                let (hub,client)=(self.hub.clone(),self.client.clone());
+                tokio::spawn(async move {
+                    let id=body.get("id").and_then(Json::as_str);
+                    let result=async {
+                        let id=id.context("device OTA request needs an id")?;
+                        let ieee=hub.ota_mqtt_id(id)?;
+                        match operation.as_str() {
+                            "check"=>{
+                                let mut data=hub.ota_check(&ieee).await?;
+                                data["id"]=json!(id);
+                                Ok(data)
+                            }
+                            "update/abort"=>{hub.ota_cancel(&ieee)?;Ok(json!({"id":id}))}
+                            "update"=>{
+                                let start=hub.ota_start(&ieee).await?;
+                                loop {
+                                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                                    let status=hub.ota_status(&ieee)?;
+                                    match status["state"].as_str() {
+                                        Some("downloading"|"updating"|"rebooting")=>{}
+                                        Some("idle") if status["latest_version"].is_number()=>break Ok(json!({
+                                            "id":id,"from":{"file_version":start["installed_version"]},
+                                            "to":{"file_version":status["latest_version"]}})),
+                                        _=>anyhow::bail!("{}",status["error"].as_str().unwrap_or("OTA update did not complete")),
+                                    }
+                                }
+                            }
+                            _=>anyhow::bail!("unsupported OTA operation"),
+                        }
+                    }.await;
+                    let mut response=match result {
+                        Ok(data)=>json!({"status":"ok","data":data}),
+                        Err(error)=>json!({"status":"error","data":{"id":id},"error":format!("{error:#}")}),
+                    };
+                    if let Some(transaction)=body.get("transaction") {response["transaction"]=transaction.clone();}
+                    if let Err(error)=client.publish(topic,QoS::AtLeastOnce,false,response.to_string()).await {
+                        warn!("MQTT OTA response not sent: {error}");
                     }
                 });
             }
@@ -640,6 +684,9 @@ fn common_fields(config: &mut Map<String, Json>, cfg: &MqttSettings, state_topic
 /// action goes to its own topic, not into the retained state.
 pub fn device_payload(view: &DeviceView) -> Json {
     let mut out: Map<String, Json> = view.device.state.iter().filter(|(k, _)| *k != "action").map(|(k, v)| (k.clone(), v.clone())).collect();
+    if view.ota_supported && !out.contains_key("update") {
+        out.insert("update".into(),json!({"state":"idle","installed_version":view.device.ota_file_version}));
+    }
     if let Some(on) = view.device.state.get("on").and_then(Json::as_bool) {
         out.insert("state".into(), json!(if on { "ON" } else { "OFF" }));
     }
@@ -1637,6 +1684,7 @@ mod tests {
             definition: devices::definition_info(&device),
             features: devices::feature_snapshot(&device),
             interviewing: false,
+            ota_supported: false,
             waiting_for_wake: false,
             pending: Vec::new(),
             pending_reporting_reads: Vec::new(),

@@ -114,7 +114,7 @@ fn release_from_metadata(bytes: &[u8]) -> Result<Option<CatalogRelease>> {
     }))
 }
 
-fn curl<T>(
+pub(crate) fn curl<T>(
     url: &str,
     timeout: &str,
     max_size: u64,

@@ -155,3 +155,18 @@ test("white labels change display metadata only for matching hardware identities
   ]);
   assert.match(result.definitions[2].reason,/split a model-only fingerprint/);
 });
+
+test("compiles standard OTA policy and withholds custom providers", () => {
+  const source = definitions(`
+    import * as m from "./modernExtend";
+    const definitions = [
+      {zigbeeModel:["OTA-TOP"],model:"Top",vendor:"Test",description:"OTA",ota:true,extend:[m.onOff()]},
+      {zigbeeModel:["OTA-INLINE"],model:"Inline",vendor:"Test",description:"OTA",extend:[m.light({ota:true})]},
+      {zigbeeModel:["OTA-FALSE"],model:"Disabled",vendor:"Test",description:"OTA",extend:[m.onOff({ota:false})]},
+      {zigbeeModel:["OTA-CUSTOM"],model:"Custom",vendor:"Test",description:"OTA",ota:{foo:42},extend:[m.onOff()]},
+    ];
+  `);
+  const result = compile(source, []);
+  assert.deepEqual(result.profiles.map(p=>[p.model,p.ota]), [["OTA-TOP",true],["OTA-INLINE",true],["OTA-FALSE",false]]);
+  assert.match(result.definitions[3].reason,/custom OTA/);
+});

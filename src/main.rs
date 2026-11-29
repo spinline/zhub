@@ -8,6 +8,7 @@ mod logging;
 #[cfg(feature = "matter")]
 mod matter;
 mod mqtt;
+mod ota;
 mod networkmap;
 mod radio;
 mod scenes;

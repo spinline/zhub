@@ -1150,6 +1150,51 @@ function openRemove(ieee) {
 
 $("#removeCancel").onclick = () => $("#removeDlg").close();
 
+function otaControls(d) {
+  const node = el("div", {});
+  if (!d.ota_supported) return { node, update() {} };
+  const root = `/api/devices/${encodeURIComponent(d.ieee)}/ota`;
+  const status = el("p", { className: "desc", textContent: "Firmware update" });
+  const bar = el("progress", { max: 100, value: 0, hidden: true });
+  const check = el("button", { textContent: "Check for update" });
+  const start = el("button", { textContent: "Update firmware", hidden: true });
+  const cancel = el("button", { textContent: "Cancel update", hidden: true });
+  let pending = false;
+  let current = {};
+  function render() {
+    const state = current.state ?? "idle";
+    const active = ["downloading", "updating", "rebooting", "cancelling"].includes(state);
+    check.disabled = pending || active;
+    start.hidden = state !== "available";
+    start.disabled = pending;
+    cancel.hidden = !active || state === "rebooting";
+    cancel.disabled = pending || state === "cancelling";
+    bar.hidden = state !== "updating";
+    bar.value = current.progress ?? 0;
+    status.textContent = current.error ?? ({
+      available: `Firmware available: ${hex(current.latest_version, 8)}`,
+      downloading: "Downloading and verifying firmware…",
+      updating: `${Math.round(bar.value)}% · ${Math.round(current.bytes_per_second ?? 0)} B/s${current.remaining == null ? "" : ` · ${Math.ceil(current.remaining / 60)} min remaining`}`,
+      rebooting: "Transfer complete. Checking the device after restart…",
+      cancelling: "Cancelling firmware update…",
+      cancelled: "Firmware update cancelled.",
+    })[state] ?? (current.update_available === false ? "No compatible update found." : "Firmware update");
+  }
+  async function action(operation) {
+    pending = true;
+    render();
+    try { current = await api(`${root}/${operation}`, {}); }
+    finally { pending = false; render(); }
+  }
+  check.onclick = () => run(action("check"));
+  start.onclick = () => {
+    if (confirm("Install the firmware update now? Keep the device powered during transfer.")) run(action("start"));
+  };
+  cancel.onclick = () => run(action("cancel"));
+  node.append(status, bar, el("div", { className: "actions" }, check, start, cancel));
+  return { node, update(device) { if (device.state?.update) { current = device.state.update; render(); } } };
+}
+
 function aboutTab(d) {
   const ieee = d.ieee;
   const info = el("dl", { className: "info" });
@@ -1165,9 +1210,11 @@ function aboutTab(d) {
     : "Interviewing the device.")));
   const remove = el("button", { textContent: "Remove", className: "danger" });
   remove.onclick = () => openRemove(ieee);
+  const ota = otaControls(d);
   return {
-    node: el("div", {}, info, el("div", { className: "actions" }, rename, interview, remove)),
+    node: el("div", {}, info, el("div", { className: "actions" }, rename, interview, remove), ota.node),
     update(d) {
+      ota.update(d);
       const type = d.router ? "Router (mains powered)" : d.rx_on_when_idle ? "End device" : "End device (sleepy, battery)";
       const interview = d.interviewing ? "In progress" : d.waiting_for_wake ? "On next wake-up" : d.interviewed ? "Completed" : "Failed";
       const rows = [
