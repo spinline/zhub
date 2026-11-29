@@ -83,3 +83,25 @@ test("combines literal light option spreads without guessing RGB behavior", () =
   assert.equal(result.profiles[0].extends[0].color_temp.startup, true);
   assert.match(result.definitions[1].reason, /unsupported light option/);
 });
+
+test("resolves nested static helpers and constants while rejecting dynamic mutation", () => {
+  const source = `
+    import * as m from "./modernExtend";
+    const MIN = 150 + 3;
+    const option = min => ({colorTemp: {range: [min, 500]}});
+    const make = n => [...[m.light({...option(n), powerOnBehavior:false})]];
+    const definitions = [
+      {model:"test",vendor:"Test",description:"test",zigbeeModel:["STATIC"],extend:make(MIN)},
+    ];
+  `;
+  const result = compile(definitions(source), []);
+  assert.equal(result.profiles.length, 1);
+  assert.deepEqual(result.profiles[0].extends[0].color_temp, {min:153,max:500,startup:true,report:undefined});
+  const dynamic = source.replace("extend:make(MIN)", "extend:make(process.env.LIMIT)");
+  assert.equal(compile(definitions(dynamic), []).profiles.length, 0);
+  const mutated = source.replace("const MIN = 150 + 3;", "const OPT = {brightness:true}; OPT.brightness = false; const MIN = 153;")
+    .replace("...option(n),", "...option(n), ...OPT,");
+  assert.equal(compile(definitions(mutated), []).profiles.length, 0);
+  const cyclic = source.replace("150 + 3", "MIN");
+  assert.equal(compile(definitions(cyclic), []).profiles.length, 0);
+});

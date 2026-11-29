@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { convertTuyaDefinition, importProfiles, ts } from "../tuya-catalog/import.mjs";
 import { literal, property, standardProfile } from "./standard.mjs";
+import { sourceConstants } from "./static.mjs";
 import { pack } from "./pack.mjs";
 
 const key = ({model, manufacturer}) => JSON.stringify([model, manufacturer ?? null]);
@@ -57,6 +58,7 @@ export function compile(sources, manual) {
       }
       return [];
     }));
+    const moduleScope = sourceConstants(parsed);
     function visit(node) {
       if (ts.isObjectLiteralExpression(node) && property(node, "model") && property(node, "vendor")
         && (property(node, "extend") || property(node, "exposes") || property(node, "zigbeeModel") || property(node, "fingerprint"))) {
@@ -86,7 +88,9 @@ export function compile(sources, manual) {
             continue;
           }
           const group = candidates.get(id) ?? [];
-          group.push({row, node, modernAliases});
+          let parent = node.parent;
+          while (parent && !ts.isFunctionLike(parent) && !ts.isBlock(parent)) parent = parent.parent;
+          group.push({row, node, modernAliases, constants: parent ? undefined : moduleScope});
           candidates.set(id, group);
         }
         return;
@@ -101,7 +105,7 @@ export function compile(sources, manual) {
       for (const {row} of group) Object.assign(row, {status: "Unsupported", reason: "Duplicate fingerprint in upstream definitions"});
       continue;
     }
-    const [{row, node, modernAliases}] = group;
+    const [{row, node, modernAliases, constants}] = group;
     try {
       const f = property(node, "fingerprint");
       const tuya = f && ts.isCallExpression(f) && f.expression.getText() === "tuya.fingerprint";
@@ -111,7 +115,7 @@ export function compile(sources, manual) {
             model: row.model, manufacturer: row.manufacturer,
             vendor: literal(property(node, "vendor")), name: literal(property(node, "model")),
             description: literal(property(node, "description")),
-            ...standardProfile(node, modernAliases),
+            ...standardProfile(node, modernAliases, constants),
           };
       if (![profile.vendor ?? "Tuya", profile.name, profile.description].every(scalar)) throw new Error("invalid profile metadata");
       profiles.push(profile);
@@ -179,8 +183,8 @@ export function catalogChanges(profiles, previous) {
 function catalogVersion(revision) {
   if (!/^[a-f0-9]{40}$/.test(revision)) throw new Error("invalid upstream revision");
   const hash = createHash("sha256");
-  for (const file of ["tools/z2m-compiler/compiler.mjs", "tools/z2m-compiler/standard.mjs",
-    "tools/z2m-compiler/pack.mjs", "tools/tuya-catalog/import.mjs", "src/devices/native_extend.rs", "src/devices/common.rs",
+  for (const file of ["tools/z2m-compiler/compiler.mjs", "tools/z2m-compiler/standard.mjs", "tools/z2m-compiler/static.mjs",
+    "tools/z2m-compiler/pack.mjs", "tools/tuya-catalog/import.mjs", "src/devices/native_extend.rs", "src/devices/transform.rs", "src/devices/common.rs",
     "profiles/catalog.json", "profiles/default.json", "profiles/sonoff.json"]) {
     const body = readFileSync(new URL(`../../${file}`, import.meta.url));
     hash.update(`${file}:${body.length}:`).update(body);

@@ -169,3 +169,36 @@ temperature. RGB/XY/HS, vendor effects, multi-endpoint behavior and meter
 scaling that depends on device attributes require separate mappings. Arbitrary
 JavaScript and unknown spreads are rejected. Counts describe the features
 mapped by the compiler, with physical device testing tracked separately.
+
+## Compare raw Zigbee frames with Zigbee2MQTT
+
+The release CI runs a differential suite with the npm-locked
+zigbee-herdsman-converters reference. Both sides receive the same frame bytes
+and use their normal ZCL or Tuya decoders and model matching. Zhub produces the
+actual MQTT state payload. The comparator removes only the duplicate native
+`on` and `level` keys when their MQTT aliases are present. It fails on any other
+difference and writes both payloads to `differential.json`. The current fixtures
+cover standard attributes, private EFEKTA attributes, lights, battery sentinel
+values and Tuya datapoints. The signed Tuya fixture pairs a declarative Zhub
+profile with the upstream converter's real signed scaling helper. These are
+offline tests of incoming frames.
+
+```sh
+npm ci --prefix tools/z2m-compiler/reference --ignore-scripts
+node tools/z2m-compiler/differential.mjs catalog-artifacts/device-catalog.zpc differential.json
+```
+
+The AST resolver accepts module-local constants, static spreads, numeric
+arithmetic and nested calls to local expression-bodied helpers. It resolves
+known ZCL datatype symbols from the Zigbee Herdsman import. It rejects cycles,
+computed property reads and unknown calls. It does not evaluate upstream
+TypeScript. Direct raw ZCL numeric writes require an explicit allowed range.
+The shared Tuya importer recognizes selected scaling and signed-value helpers.
+
+A read-only numeric field can use `kind.type = "transform"` with up to eight
+`operations`. `scale` computes multiply/divide plus offset, `bits` extracts a
+bounded field, `signed` interprets a bounded two's-complement value, and
+`if_equal` replaces or drops a matching value. Use `then: null` to drop a
+sentinel report. Tuya transforms accept VALUE or an explicitly declared
+`bitmap: true` wire type. Writes and reporting configuration still require
+reversible, typed mappings.

@@ -28,6 +28,8 @@ const exposes = {
 const converters = {
   raw: (expose) => numericExpose(expose, 1),
   divideBy2: (expose) => numericExpose(expose, 2),
+  divideBy10FromOnly: expose => readOnlyScale(expose, 1, 10),
+  multiplyBy10: expose => readOnlyScale(expose, 10, 1),
   divideBy1000: (expose) => numericExpose(expose, 1000),
   divideBy10: (expose) => numericExpose(expose, 10),
   divideBy100: (expose) => numericExpose(expose, 100),
@@ -35,6 +37,8 @@ const converters = {
   trueFalseInvert: (expose) => binaryExpose(expose, 0, 1),
   trueFalse0: (expose) => readOnlyBinary(expose, 0),
   trueFalse1: (expose) => readOnlyBinary(expose, 1),
+  twosComplement8Bit: expose => readOnlySigned(expose, 8, 1),
+  twosComplement8BitScaled10x: expose => readOnlySigned(expose, 8, 10),
   trueFalseEnum0: (expose) => readOnlyBinary(expose, 0, "enum"),
   trueFalseEnum1: (expose) => readOnlyBinary(expose, 1, "enum"),
   onOffEnumOn0: (expose) => binaryExpose(expose, 0, 1, "enum"),
@@ -59,6 +63,41 @@ function numericExpose(expose, divisor) {
   requireThat(expose.unit !== undefined, `numeric converter on ${expose.key}`);
   return { ...number(expose.unit, divisor), ...expose.limits };
 }
+
+function readOnlyScale(expose, multiply, divide) {
+  requireThat(expose.unit !== undefined && !expose.writable,
+    `read-only transform requires a read-only numeric expose: ${expose.key}`);
+  return {type:"transform", unit:expose.unit, ...expose.limits, operations:[{op:"scale",multiply,divide,offset:0}]};
+}
+
+function readOnlySigned(expose, width, divide) {
+  requireThat(Number.isInteger(width) && width >= 1 && width <= 32, "invalid Tuya signed width");
+  const kind = readOnlyScale(expose, 1, divide);
+  kind.operations.unshift({op:"signed",width});
+  return kind;
+}
+
+function parameterizedConverter(expose, converter) {
+  const name = converter.expression.getText();
+  const [argument, scale] = converter.arguments;
+  requireThat(argument && ts.isNumericLiteral(argument) && (scale === undefined || ts.isNumericLiteral(scale)),
+    "dynamic Tuya scaling parameters");
+  const value = Number(argument.text);
+  requireThat(Number.isFinite(value) && value > 0, "invalid Tuya scaling parameter");
+  if (name === "tuya.valueConverterBasic.twosComplementWithBitsizeScaled") {
+    requireThat(converter.arguments.length <= 2 && (!scale || Number(scale.text) > 0), "invalid Tuya signed scale");
+    return readOnlySigned(expose, value, scale ? Number(scale.text) : 1);
+  }
+  requireThat(converter.arguments.length === 1, "unexpected Tuya scale parameters");
+  if (name === "tuya.valueConverterBasic.divideByFromOnly")
+    return readOnlyScale(expose, 1, value);
+  if (name === "tuya.valueConverterBasic.multiplyBy")
+    return readOnlyScale(expose, value, 1);
+  return readOnlyScale(expose, 1, value);
+}
+
+const scalingCalls = new Set(["tuya.valueConverterBasic.divideBy", "tuya.valueConverterBasic.divideByFromOnly",
+  "tuya.valueConverterBasic.multiplyBy", "tuya.valueConverterBasic.twosComplementWithBitsizeScaled"]);
 
 function binaryExpose(expose, on, off, wire = "bool") {
   requireThat(expose.binary, `binary converter on ${expose.key}`);
@@ -381,7 +420,8 @@ function convert(definition, manufacturer, zigbeeModel) {
     const expression = dp.converter.getText();
     const converter = expression.slice(prefix.length);
     const lookup = call(dp.converter, "tuya.valueConverterBasic.lookup");
-    requireThat(lookup || (expression.startsWith(prefix) && Object.hasOwn(converters, converter)), `unsupported conversion ${expression}`);
+    const scaling = ts.isCallExpression(dp.converter) && scalingCalls.has(dp.converter.expression.getText());
+    requireThat(lookup || scaling || (expression.startsWith(prefix) && Object.hasOwn(converters, converter)), `unsupported conversion ${expression}`);
     return {
       key: expose.localKey ?? expose.key,
       label: expose.label,
@@ -390,7 +430,8 @@ function convert(definition, manufacturer, zigbeeModel) {
       ...(expose.writable ? { writable: true } : {}),
       ...(expose.description !== undefined ? { description: expose.description } : {}),
       ...(expose.mqttOnOff ? { mqtt_on_off: true } : {}),
-      kind: lookup ? literalLookup(expose, dp.converter) : converters[converter](expose),
+      kind: lookup ? literalLookup(expose, dp.converter)
+        : scaling ? parameterizedConverter(expose, dp.converter) : converters[converter](expose),
     };
   });
   requireThat(datapoints.size === 0, `unhandled datapoints: ${[...datapoints.keys()].join(", ")}`);

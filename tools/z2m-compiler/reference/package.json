@@ -1,0 +1,9 @@
+{
+  "name": "zhub-z2m-reference",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "zigbee-herdsman-converters": "26.139.0",
+    "zigbee-herdsman": "11.3.0"
+  }
+}

@@ -74,6 +74,8 @@ jobs:
           cargo +nightly-2026-10-16 test --locked --features matter
           (cd catalog-artifacts && sha256sum -c device-catalog.zpc.sha256)
           cargo +nightly-2026-10-16 run --locked -- --catalog-validate catalog-artifacts/device-catalog.zpc
+          npm ci --prefix tools/z2m-compiler/reference --ignore-scripts
+          node tools/z2m-compiler/differential.mjs catalog-artifacts/device-catalog.zpc catalog-artifacts/differential.json
       - if: always() && steps.upstream.outputs.build == 'true'
         uses: actions/upload-artifact@v4
         with:

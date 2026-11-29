@@ -479,6 +479,7 @@ fn apply_tuya_datapoints<'a>(device: &mut Device, datapoints: &'a [tuya::Datapoi
         }
         for feature in matching {
             let value = match feature.source {
+                Source::Tuya { dp_type, conv: devices::Conv::Transform(_), .. } if dp_type != dp.ty => None,
                 Source::Tuya { ref conv, .. } => match dp.as_int() {
                     Some(raw) => feature.decode_int(raw),
                     None => conv.decode_text(&String::from_utf8_lossy(&dp.data)),
@@ -3506,6 +3507,52 @@ fn restore_tables(stack: &ZigbeeStack<RcpPhy, TokioRuntime>, data: &Persisted) {
 mod tests {
     use super::*;
     use crate::store::Endpoint;
+
+    #[test]
+    #[ignore = "run via the Zigbee2MQTT differential test harness"]
+    fn catalog_differential_fixtures() -> Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            name: String,
+            model: String,
+            manufacturer: Option<String>,
+            cluster: u16,
+            data: Vec<u8>,
+        }
+        let directory = std::path::PathBuf::from(std::env::var("ZHUB_DIFFERENTIAL_DIR")?);
+        devices::catalog::load_local(&directory)?;
+        let fixtures: Vec<Fixture> = serde_json::from_reader(std::fs::File::open(directory.join("fixtures.json"))?)?;
+        let mut results = Vec::with_capacity(fixtures.len());
+        for fixture in fixtures {
+            let mut device = Device::new("00:12:4b:00:00:00:00:01".into(), 1);
+            device.model = Some(fixture.model);
+            device.manufacturer = fixture.manufacturer;
+            anyhow::ensure!(devices::definition(&device).is_some(), "missing profile for {}", fixture.name);
+            let (header, body) = zcl::Header::parse(&fixture.data).context("invalid test ZCL frame")?;
+            if fixture.cluster == tuya::CLUSTER && header.command == 1 {
+                apply_tuya_datapoints(&mut device, &tuya::parse_datapoints(body));
+            } else if header.command == zcl::cmd::REPORT_ATTRIBUTES {
+                apply_zcl_records(&mut device, fixture.cluster, header.manufacturer, &zcl::parse_report(body));
+            } else {
+                bail!("unsupported fixture: {}", fixture.name);
+            }
+            results.push(crate::mqtt::device_payload(&DeviceView {
+                card: devices::card(&device),
+                definition: devices::definition_info(&device),
+                features: devices::feature_snapshot(&device),
+                interviewing: false,
+                waiting_for_wake: false,
+                pending: Vec::new(),
+                pending_reporting_reads: Vec::new(),
+                reporting_fields: Vec::new(),
+                measurement_poll_interval: None,
+                offline: false,
+                device,
+            }));
+        }
+        serde_json::to_writer(std::fs::File::create(directory.join("results.json"))?, &results)?;
+        Ok(())
+    }
 
     #[test]
     fn reads_current_version_from_ota_query() {

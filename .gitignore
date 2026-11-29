@@ -1,3 +1,5 @@
 /target
 /.tools
 /tools/tuya-catalog/node_modules/
+
+/tools/z2m-compiler/reference/node_modules

@@ -165,6 +165,15 @@ enum FieldKind {
         options: Vec<EnumOption>,
     },
     Bitmap,
+    Transform {
+        unit: String,
+        operations: Vec<super::transform::Operation>,
+        min: Option<f64>,
+        max: Option<f64>,
+        step: Option<f64>,
+        #[serde(default)]
+        bitmap: bool,
+    },
     Illuminance,
     Text,
     BatteryHalfPercent,
@@ -361,6 +370,7 @@ impl Field {
                         | FieldKind::Binary { .. }
                         | FieldKind::Bit { .. }
                         | FieldKind::Illuminance
+                        | FieldKind::Transform { .. }
                 ) && matches!(
                     zcl.data_type,
                     types::UINT8
@@ -433,6 +443,15 @@ impl Field {
                         "duplicate or invalid enum option"
                     );
                 }
+            }
+            FieldKind::Transform { operations, bitmap, min, max, step, .. } => {
+                ensure!(!self.writable, "declarative transforms are read-only");
+                ensure!(!bitmap || self.dp.is_some(), "bitmap flag applies only to Tuya datapoints");
+                ensure!(self.zcl.as_ref().is_none_or(|attr| attr.report.is_none()),
+                    "reporting configuration requires a reversible attribute transform");
+                ensure!(!min.zip(*max).is_some_and(|(low, high)| low > high) &&
+                    step.is_none_or(|step| step > 0.0), "invalid transform display limits");
+                super::transform::validate(operations)?;
             }
             FieldKind::Illuminance => {
                 ensure!(!self.writable && self.zcl.as_ref().is_some_and(|zcl|
@@ -558,6 +577,11 @@ impl Field {
                 (Kind::Enum { values: EnumLabels::Owned(labels) },
                     source(wire.map_or(dp_type::VALUE, DiscreteWire::ty), Conv::CatalogEnum(raw)))
             }
+            FieldKind::Transform { unit, operations, bitmap, min, max, step } => (
+                Kind::Numeric { unit: Shared::owned(unit.clone()), min: *min, max: *max, step: *step, range_keys: None },
+                source(if *bitmap { dp_type::BITMAP } else { dp_type::VALUE },
+                    Conv::Transform(operations.clone().into())),
+            ),
             FieldKind::Illuminance => (
                 super::common::numeric("lx", None, None, None),
                 source(dp_type::VALUE, Conv::Illuminance),

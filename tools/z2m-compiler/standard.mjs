@@ -1,46 +1,21 @@
 import { ts } from "../tuya-catalog/import.mjs";
+import { staticResolver } from "./static.mjs";
 
 export function property(node, key) {
   if (!node || !ts.isObjectLiteralExpression(node)) return undefined;
   return node.properties.find(p => ts.isPropertyAssignment(p) && (p.name.text ?? p.name.getText()) === key)?.initializer;
 }
 
-export function literal(node) {
-  if (node && ts.isStringLiteral(node)) return node.text;
-  if (node && ts.isNumericLiteral(node)) return Number(node.text);
-  if (node?.kind === ts.SyntaxKind.TrueKeyword) return true;
-  if (node?.kind === ts.SyntaxKind.FalseKeyword) return false;
-  if (node && ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(node.operand))
-    return -Number(node.operand.text);
-  if (node && ts.isParenthesizedExpression(node)) return literal(node.expression);
-  if (node && ts.isAsExpression(node) && node.type.getText() === "const") return literal(node.expression);
-  if (node && ts.isArrayLiteralExpression(node)) return node.elements.flatMap(item => {
-    if (!ts.isSpreadElement(item)) return [literal(item)];
-    const values = literal(item.expression);
-    check(Array.isArray(values), "non-array literal spread");
-    return values;
-  });
-  if (node && ts.isObjectLiteralExpression(node)) {
-    const pairs = node.properties.flatMap(p => {
-      if (ts.isSpreadAssignment(p)) {
-        const attributes = literal(p.expression);
-        check(attributes && typeof attributes === "object" && !Array.isArray(attributes), "non-object literal spread");
-        return Object.entries(attributes);
-      }
-      check(ts.isPropertyAssignment(p) && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)), "dynamic option");
-      return [[p.name.text, literal(p.initializer)]];
-    });
-    check(new Set(pairs.map(([key]) => key)).size === pairs.length, "duplicate option");
-    return Object.fromEntries(pairs);
-  }
-  throw new Error(`unsupported expression ${node?.getText().slice(0, 80)}`);
-}
+export const literal = node => staticResolver().value(node);
 
 function check(ok, reason) {
   if (!ok) throw new Error(reason);
 }
 
 const clusters = {
+  msCO2: [0x040d, {}],
+  genAnalogInput: [0x000c, {}],
+  msIlluminanceMeasurement: [0x0400, { measuredValue: [0, 0x21] }],
   msTemperatureMeasurement: [0x0402, { measuredValue: [0, 0x29] }],
   msRelativeHumidity: [0x0405, { measuredValue: [0, 0x21] }],
   msPressureMeasurement: [0x0403, { measuredValue: [0, 0x29] }],
@@ -142,30 +117,22 @@ function lightExtend(args) {
   return result;
 }
 
-function extensionItems(node, active = new Set()) {
-  check(node && ts.isArrayLiteralExpression(node), "unsupported Modern Extend list");
-  check(!active.has(node), "cyclic Modern Extend list");
-  active.add(node);
-  const items = node.elements.flatMap(item => ts.isSpreadElement(item)
-    ? extensionItems(item.expression, active) : [item]);
-  active.delete(node);
-  return items;
-}
-
-export function standardProfile(definition, aliases) {
+export function standardProfile(definition, aliases, constants) {
   const extensions = property(definition, "extend");
   const allowed = new Set(["model", "vendor", "description", "fingerprint", "zigbeeModel", "extend"]);
   check(definition.properties.every(p => ts.isPropertyAssignment(p) && allowed.delete(p.name.text)), "custom definition field needs native review");
-  check(extensions && ts.isArrayLiteralExpression(extensions) && extensions.elements.length, "missing literal Modern Extend list");
+  const resolver = staticResolver(constants);
   let identify = false, card = "sensor";
   const native = [];
-  const features = extensionItems(extensions).flatMap(extension => {
+  const features = resolver.extensions(extensions).flatMap(({node:extension, scope}) => {
     check(ts.isCallExpression(extension) && extension.arguments.length <= 1, "unsupported Modern Extend expression");
     const {expression} = extension;
+    const binding = ts.isPropertyAccessExpression(expression) ? expression.expression : expression;
+    check(!ts.isIdentifier(binding) || !scope.has(binding.text), "shadowed Modern Extend import");
     const extensionName = ts.isPropertyAccessExpression(expression) && aliases.get(expression.expression.getText()) === "*"
       ? expression.name.text : ts.isIdentifier(expression) ? aliases.get(expression.text) : undefined;
     check(extensionName && extensionName !== "*", "unsupported Modern Extend expression");
-    const input = extension.arguments.length ? literal(extension.arguments[0]) : {};
+    const input = extension.arguments.length ? resolver.value(extension.arguments[0], scope) : {};
     if (extensionName === "battery") return batteryFeatures(input);
     if (extensionName === "onOff") {
       card = "outlet";
@@ -191,31 +158,46 @@ export function standardProfile(definition, aliases) {
     const preset = Object.hasOwn(presets, extensionName) ? presets[extensionName] : null;
     check(preset || ["numeric", "binary", "enumLookup"].includes(extensionName), `unsupported Modern Extend ${extensionName}`);
     const args = { ...(preset && { access: "STATE_GET", ...preset }), ...input };
-    const allowed = new Set(["name", "label", "description", "cluster", "attribute", "unit", "scale", "access", "reporting", "valueMin", "valueMax", "valueStep", "entityCategory", "valueOn", "valueOff", "lookup"]);
+    const allowed = new Set(["name", "label", "description", "cluster", "attribute", "unit", "scale", "access", "reporting", "valueMin", "valueMax", "valueStep", "entityCategory", "valueOn", "valueOff", "lookup", "zigbeeCommandOptions"]);
     check(args && Object.keys(input).every(key => allowed.has(key)), "unsupported attribute option");
-    const cluster = clusters[args.cluster];
-    const attribute = cluster?.[1][args.attribute];
+    const cluster = Object.hasOwn(clusters,args.cluster) ? clusters[args.cluster] : undefined;
+    const command = args.zigbeeCommandOptions;
+    const manufacturer = command?.manufacturerCode;
+    check(command === undefined || (command && Object.keys(command).length === 1 &&
+      Number.isInteger(manufacturer) && manufacturer > 0 && manufacturer <= 65535), "unsupported Zigbee command options");
+    const raw = args.attribute && typeof args.attribute === "object";
+    if (raw) {
+      check(Object.keys(args.attribute).length === 2 &&
+        Number.isInteger(args.attribute.ID) && args.attribute.ID >= (manufacturer ? 0 : 256) && args.attribute.ID <= 65535 &&
+        [0x10,0x18,0x19,0x20,0x21,0x23,0x28,0x29,0x30].includes(args.attribute.type), "unsupported raw ZCL attribute");
+    }
+    const attribute = raw ? [args.attribute.ID,args.attribute.type] : cluster?.[1][args.attribute];
     check(cluster && attribute && typeof args.name === "string" && typeof args.description === "string", "unknown standard ZCL attribute");
     const access = args.access ?? "ALL";
     check(["STATE", "STATE_GET", "STATE_SET", "ALL"].includes(access), "unsupported access flags");
     const writable = ["STATE_SET", "ALL"].includes(access);
-    const zcl = { cluster: cluster[0], attribute: attribute[0], data_type: attribute[1], report: reporting(args.reporting) };
+    const zcl = { cluster: cluster[0], attribute: attribute[0], data_type: attribute[1], manufacturer, report: reporting(args.reporting) };
     const place = args.entityCategory ?? (writable ? "config" : "card");
     check(["card", "config", "diagnostic"].includes(place), "unsupported entity category");
-    let kind;
+    let kind, mqtt_on_off;
     if (extensionName === "enumLookup") {
       check(args.lookup && Object.values(args.lookup).every(value => Number.isInteger(value) && value >= 0 && value <= 255), "unsupported enum lookup");
       kind = { type: "enum", options: Object.entries(args.lookup).map(([value, raw]) => ({ raw, value })) };
     } else if (extensionName === "binary") {
-      check(args.valueOn?.[0] === true && args.valueOff?.[0] === false &&
+      const token = args.valueOn?.[0] === "ON" && args.valueOff?.[0] === "OFF";
+      check((token || (args.valueOn?.[0] === true && args.valueOff?.[0] === false)) &&
         args.valueOn?.[1] === 1 && args.valueOff?.[1] === 0, "unsupported binary MQTT values");
+      mqtt_on_off = token || undefined;
       kind = { type: "binary", on: 1, off: 0 };
     } else {
       check(Number.isFinite(args.scale ?? 1) && (args.scale ?? 1) > 0, "unsupported scale");
+      if (raw && writable)
+        check(Number.isFinite(args.valueMin) && Number.isFinite(args.valueMax) &&
+          args.valueMin <= args.valueMax, "raw writable attribute requires explicit bounds");
       kind = { type: "number", unit: args.unit ?? "", divisor: args.scale ?? 1,
         min: args.valueMin, max: args.valueMax, step: args.valueStep };
     }
-    return { key: args.name, label: args.label ?? args.name, description: args.description, place, writable, kind, zcl };
+    return { key: args.name, label: args.label ?? args.name, description: args.description, place, writable, kind, zcl, mqtt_on_off };
   });
   check((features.length || native.length) && new Set(features.map(feature => feature.key)).size === features.length,
     "missing or duplicate feature names");

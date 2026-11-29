@@ -9,6 +9,7 @@
 pub mod catalog;
 pub mod common;
 mod native_extend;
+mod transform;
 pub mod philips;
 #[cfg(test)]
 mod sonoff;
@@ -169,6 +170,7 @@ pub enum Conv {
     /// Battery in half-percent units; 0xFF means unknown
     BatteryHalfPercent,
     Illuminance,
+    Transform(std::sync::Arc<[transform::Operation]>),
     Text,
 }
 
@@ -194,6 +196,7 @@ impl Conv {
                 1..=0xfffe => Some(round2(10_f64.powf((raw - 1) as f64 / 10_000.0))),
                 _ => None,
             },
+            Self::Transform(ref operations) => transform::decode(operations, raw).map(|value| json!(value)),
             Self::Text => None,
         }
     }
@@ -227,7 +230,7 @@ impl Conv {
                 let name = value.as_str().unwrap_or_default();
                 map.iter().find(|(_, label)| label == &name).map(|(raw, _)| *raw).with_context(|| format!("invalid option: {value}"))
             }
-            Self::Bit(_) | Self::BatteryHalfPercent | Self::Illuminance | Self::Text => bail!("this feature is read-only"),
+            Self::Bit(_) | Self::BatteryHalfPercent | Self::Illuminance | Self::Transform(_) | Self::Text => bail!("this feature is read-only"),
         }
     }
 }
