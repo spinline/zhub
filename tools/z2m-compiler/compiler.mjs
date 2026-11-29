@@ -180,7 +180,7 @@ function catalogVersion(revision) {
   if (!/^[a-f0-9]{40}$/.test(revision)) throw new Error("invalid upstream revision");
   const hash = createHash("sha256");
   for (const file of ["tools/z2m-compiler/compiler.mjs", "tools/z2m-compiler/standard.mjs",
-    "tools/z2m-compiler/pack.mjs", "tools/tuya-catalog/import.mjs",
+    "tools/z2m-compiler/pack.mjs", "tools/tuya-catalog/import.mjs", "src/devices/native_extend.rs", "src/devices/common.rs",
     "profiles/catalog.json", "profiles/default.json", "profiles/sonoff.json"]) {
     const body = readFileSync(new URL(`../../${file}`, import.meta.url));
     hash.update(`${file}:${body.length}:`).update(body);

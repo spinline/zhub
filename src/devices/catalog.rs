@@ -107,6 +107,9 @@ struct Profile {
     time_base: TimeBase,
     #[serde(default)]
     identify: bool,
+    #[serde(default)]
+    extends: Vec<super::native_extend::NativeExtend>,
+    #[serde(default)]
     features: Vec<Field>,
 }
 
@@ -235,7 +238,7 @@ impl Profile {
                         .name
                         .as_ref()
                         .is_none_or(|value| !value.trim().is_empty())
-                    && (profile.identify || !profile.features.is_empty()),
+                    && (profile.identify || !profile.features.is_empty() || !profile.extends.is_empty()),
                 "incomplete device profile"
             );
             ensure!(
@@ -281,6 +284,18 @@ impl Profile {
                     .validate()
                     .with_context(|| format!("{}: {}", profile.model, feature.key))?;
             }
+            let mut native = Vec::new();
+            for extension in &profile.extends {
+                extension.validate()?;
+                extension.append(&mut native);
+            }
+            for feature in &native {
+                ensure!(keys.insert(feature.key.as_str()), "duplicate native feature {}", feature.key);
+                if let Source::Attr { cluster, attr, manufacturer, report, .. } = feature.source {
+                    ensure!(attributes.insert((cluster, attr, manufacturer)), "duplicate native attribute for {}", feature.key);
+                    ensure!(report.is_none_or(|report| report.min <= report.max), "invalid native reporting for {}", feature.key);
+                }
+            }
             for feature in &profile.features {
                 if let FieldKind::Number {
                     range_keys: Some(pair),
@@ -302,6 +317,7 @@ impl Profile {
             .map(|field| Shared::owned(field.key.clone())).collect();
         let mut features: Vec<_> = self.features.into_iter().map(Field::compile).collect();
         if self.identify { features.push(super::common::IDENTIFY.clone()); }
+        for extension in &self.extends { extension.append(&mut features); }
         LoadedProfile {
             model: None,
             manufacturer: None,
@@ -986,6 +1002,14 @@ impl Profile {
         let model = self.model.clone();
         let device = Device::new("00:00:00:00:00:00:00:00".into(), 0);
         for feature in self.compile().definition.features.iter() {
+            if let Source::Command(command) = feature.source
+                && let Kind::Enum { values } = &feature.kind
+            {
+                for value in values.iter() {
+                    ensure!(!command.frames(&serde_json::json!(value))?.is_empty(), "empty native command");
+                }
+                continue;
+            }
             if feature.access != super::Access::ReadWrite { continue; }
             let samples = match &feature.kind {
                 Kind::Binary => vec![serde_json::json!(false), serde_json::json!(true)],
@@ -999,6 +1023,9 @@ impl Profile {
                     .with_context(|| format!("{model}/{} invalid sample", feature.key))?;
                 let raw = feature.encode(&value)?;
                 match feature.source {
+                    Source::Attr { write: Write::Level | Write::ColorTemp, .. } => {
+                        ensure!((1..=u16::MAX as i64).contains(&raw), "invalid light command value");
+                    }
                     Source::Attr { write: Write::OnOff, .. } => {
                         ensure!((0..=1).contains(&raw), "invalid ZCL On/Off command");
                     }
@@ -1158,6 +1185,32 @@ pub fn rollback(directory: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn native_light_and_manual_features_compose_without_conflicts() {
+        let mut input = json!({
+            "model": "test", "vendor": "test", "description": "test", "card": "light",
+            "extends": [
+                {"type": "light", "brightness": true, "effect": true,
+                    "color_temp": {"min": 153, "max": 500, "startup": true}},
+                {"type": "identify"}
+            ],
+            "features": [{"key":"humidity","label":"Humidity","place":"card",
+                "kind":{"type":"number","unit":"%","divisor":100},
+                "zcl":{"cluster":1029,"attribute":0,"data_type":33}}]
+        });
+        let profile: Profile = serde_json::from_value(input.clone()).unwrap();
+        profile.validate().unwrap();
+        let compiled = profile.compile();
+        let effect = compiled.definition.features.iter().find(|feature| feature.key == "effect").unwrap();
+        let Source::Command(command) = effect.source else { panic!("expected a ZCL command"); };
+        assert_eq!(command.frames(&json!("finish_effect")).unwrap()[0], super::super::common::trigger_effect_frame(254));
+        assert!(command.frames(&json!("invalid")).is_err());
+        input["extends"][1] = json!({"type":"humidity"});
+        assert!(serde_json::from_value::<Profile>(input.clone()).unwrap().validate().is_err());
+        input["extends"][0]["color_temp"]["min"] = json!(600);
+        assert!(serde_json::from_value::<Profile>(input).unwrap().validate().is_err());
+    }
 
     #[test]
     fn packed_replacement_and_rollback_leave_open_generations_usable() {

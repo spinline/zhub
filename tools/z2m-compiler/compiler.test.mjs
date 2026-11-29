@@ -9,7 +9,7 @@ const definitions = [
   {zigbeeModel: ["TEMP"], model: "T", vendor: "Vendor", description: "Temperature", extend: [m.temperature()]},
   {fingerprint: [{modelID:"TEMP",manufacturerName:"other"}], model: "Other", vendor: "Vendor", description: "Humidity", extend: [m.humidity({reporting: {min: 5,max: 9,change: 10}})]},
   {zigbeeModel: ["NATIVE"], model: "N", vendor: "Vendor", description: "Special", configure() {}, extend: [m.temperature()]},
-  {zigbeeModel: ["PARTIAL"], model: "P", vendor: "Vendor", description: "Other", extend: [m.temperature(),m.light()]},
+  {zigbeeModel: ["PARTIAL"], model: "P", vendor: "Vendor", description: "Other", extend: [m.temperature(),m.light({color:true})]},
 ];`;
 
 test("keeps exact fingerprints, standard scales and reporting while reporting custom code", () => {
@@ -61,7 +61,25 @@ test("withholds a model fallback when an exact hardware variant requires native 
   assert.equal(result.profiles.length, 1);
   assert.equal(result.profiles[0].manufacturer, "ordinary");
   assert.equal(result.profiles[0].card, "outlet");
-  assert.equal(result.profiles[0].identify, true);
-  assert.equal(result.profiles[0].features[0].zcl.on_off_command, true);
+  assert.equal(result.profiles[0].extends[1].type, "identify");
+  assert.equal(result.profiles[0].extends[0].type, "on_off");
   assert.match(result.definitions[0].reason, /fallback withheld/);
+});
+
+test("combines literal light option spreads without guessing RGB behavior", () => {
+  const inputs = definitions(`
+    import {light as white} from "./modernExtend";
+    const definitions = [
+      {zigbeeModel:["WHITE"], model:"White", vendor:"Test", description:"White light",
+        extend:[...[white({...{brightness:true}, turnsOffAtBrightness1:true, colorTemp:{range:[153,500]}})]]},
+      {zigbeeModel:["RGB"], model:"RGB", vendor:"Test", description:"RGB light",
+        extend:[white({color:{modes:["xy"]}})]},
+    ];
+  `);
+  const result = compile(inputs, []);
+  assert.equal(result.profiles.length, 1);
+  assert.equal(result.profiles[0].extends[0].minimum_brightness, 2);
+  assert.equal(result.profiles[0].extends[0].effect, true);
+  assert.equal(result.profiles[0].extends[0].color_temp.startup, true);
+  assert.match(result.definitions[1].reason, /unsupported light option/);
 });

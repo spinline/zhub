@@ -8,6 +8,7 @@
 
 pub mod catalog;
 pub mod common;
+mod native_extend;
 pub mod philips;
 #[cfg(test)]
 mod sonoff;
@@ -276,6 +277,7 @@ pub enum Command {
     Identify,
     /// The Hue effect list: ZCL Trigger Effect or Signify's effect command
     HueEffect,
+    StandardEffect,
 }
 
 /// One ZCL cluster command to send
@@ -291,6 +293,18 @@ impl Command {
     pub fn frames(&self, value: &Json) -> Result<Vec<CommandFrame>> {
         match self {
             Self::Identify => Ok(vec![common::identify_frame()]),
+            Self::StandardEffect => {
+                let effect = match value.as_str() {
+                    Some("blink") => 0,
+                    Some("breathe") => 1,
+                    Some("okay") => 2,
+                    Some("channel_change") => 11,
+                    Some("finish_effect") => 254,
+                    Some("stop_effect") => 255,
+                    _ => bail!("unknown standard light effect"),
+                };
+                Ok(vec![common::trigger_effect_frame(effect)])
+            }
             Self::HueEffect => philips::effect_frames(value.as_str().unwrap_or_default()),
         }
     }
@@ -298,7 +312,7 @@ impl Command {
     /// The state the command leaves behind, if any
     pub fn state_after(&self, value: &Json) -> Option<Json> {
         match self {
-            Self::Identify => None,
+            Self::Identify | Self::StandardEffect => None,
             Self::HueEffect => philips::effect_state(value.as_str().unwrap_or_default()).map(|s| json!(s)),
         }
     }

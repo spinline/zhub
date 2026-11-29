@@ -12,11 +12,23 @@ export function literal(node) {
   if (node?.kind === ts.SyntaxKind.FalseKeyword) return false;
   if (node && ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(node.operand))
     return -Number(node.operand.text);
-  if (node && ts.isArrayLiteralExpression(node)) return node.elements.map(literal);
+  if (node && ts.isParenthesizedExpression(node)) return literal(node.expression);
+  if (node && ts.isAsExpression(node) && node.type.getText() === "const") return literal(node.expression);
+  if (node && ts.isArrayLiteralExpression(node)) return node.elements.flatMap(item => {
+    if (!ts.isSpreadElement(item)) return [literal(item)];
+    const values = literal(item.expression);
+    check(Array.isArray(values), "non-array literal spread");
+    return values;
+  });
   if (node && ts.isObjectLiteralExpression(node)) {
-    const pairs = node.properties.map(p => {
+    const pairs = node.properties.flatMap(p => {
+      if (ts.isSpreadAssignment(p)) {
+        const attributes = literal(p.expression);
+        check(attributes && typeof attributes === "object" && !Array.isArray(attributes), "non-object literal spread");
+        return Object.entries(attributes);
+      }
       check(ts.isPropertyAssignment(p) && (ts.isIdentifier(p.name) || ts.isStringLiteral(p.name)), "dynamic option");
-      return [p.name.text, literal(p.initializer)];
+      return [[p.name.text, literal(p.initializer)]];
     });
     check(new Set(pairs.map(([key]) => key)).size === pairs.length, "duplicate option");
     return Object.fromEntries(pairs);
@@ -90,37 +102,54 @@ function switchFeatures(args) {
   const {powerOnBehavior = true, configureReporting = true, description = "On/off state of this switch"} = args;
   check(typeof powerOnBehavior === "boolean" && typeof configureReporting === "boolean" && typeof description === "string",
     "invalid onOff option");
-  const features = [{
-    key:"on", label:"State", description, place:"card", writable:true, kind:{type:"binary",on:1,off:0},
-    zcl:{cluster:6, attribute:0, data_type:16, on_off_command:true,
-      report:configureReporting ? {min:0,max:65000,change:1} : undefined},
-  }];
-  if (powerOnBehavior) features.push({
-    key:"power_on_behavior", label:"Power-on behavior", description:"Controls the state after power is restored",
-    place:"config", writable:true,
-    kind:{type:"enum",options:[[0,"off"],[1,"on"],[2,"toggle"],[255,"previous"]].map(([raw,value]) => ({raw,value}))},
-    zcl:{cluster:6, attribute:0x4003, data_type:48},
-  });
-  return features;
+  return {type:"on_off", power_on_behavior:powerOnBehavior, description,
+    report:configureReporting ? {min:0,max:65000,change:1} : undefined};
 }
 
 function occupancyFeatures(args) {
   check(args && Object.keys(args).every(key => ["reporting", "reportingConfig"].includes(key)), "unsupported occupancy option");
   const {reporting: enabled = true, reportingConfig = {min:"MIN",max:"1_HOUR",change:0}} = args;
   check(typeof enabled === "boolean", "invalid occupancy reporting flag");
-  return [{
-    key:"occupancy", label:"Occupancy", description:"Indicates whether the device detected occupancy", place:"card",
-    kind:{type:"bit",bit:0}, zcl:{cluster:0x0406,attribute:0,data_type:0x18,report:enabled ? reporting(reportingConfig) : undefined},
-  }];
+  return {type:"occupancy", report:enabled ? reporting(reportingConfig) : undefined};
 }
 
 function illuminanceFeatures(args) {
   check(args && Object.keys(args).every(key => ["reporting"].includes(key)), "unsupported illuminance option");
   const {reporting: report = {min:"10_SECONDS",max:"1_HOUR",change:5}} = args;
-  return [{
-    key:"illuminance", label:"Illuminance", description:"Measured illuminance. 0 = too low to be measured", place:"card",
-    kind:{type:"illuminance"}, zcl:{cluster:0x0400,attribute:0,data_type:0x21,report:reporting(report)},
-  }];
+  return {type:"illuminance", report:reporting(report)};
+}
+
+function lightExtend(args) {
+  const keys = ["effect", "brightness", "powerOnBehavior", "colorTemp", "configureReporting", "levelReportingConfig", "turnsOffAtBrightness1"];
+  check(args && Object.keys(args).every(key => keys.includes(key)), "unsupported light option");
+  const {effect = true, brightness = true, powerOnBehavior = true, configureReporting = false,
+    colorTemp, levelReportingConfig, turnsOffAtBrightness1 = false} = args;
+  check([effect, brightness, powerOnBehavior, configureReporting, turnsOffAtBrightness1].every(value => typeof value === "boolean"), "invalid light flags");
+  const result = {type:"light", brightness, effect, power_on_behavior:powerOnBehavior, ...(turnsOffAtBrightness1 && {minimum_brightness:2})};
+  if (configureReporting) {
+    result.on_off_report = {min:0,max:65000,change:1};
+    if (brightness) result.brightness_report = reporting({min:5,max:65000,change:1,...levelReportingConfig});
+  }
+  if (colorTemp !== undefined) {
+    check(colorTemp && Object.keys(colorTemp).every(key => ["range","startup"].includes(key))
+      && (colorTemp.startup === undefined || typeof colorTemp.startup === "boolean") && Array.isArray(colorTemp.range) && colorTemp.range.length === 2,
+      "light color temperature needs a literal bounded range");
+    const [min,max] = colorTemp.range;
+    check(Number.isInteger(min) && Number.isInteger(max) && min > 0 && min <= max && max <= 0xfeff,
+      "invalid color temperature range");
+    result.color_temp = {min,max,startup:colorTemp.startup ?? true,report:configureReporting ? {min:10,max:65000,change:1} : undefined};
+  }
+  return result;
+}
+
+function extensionItems(node, active = new Set()) {
+  check(node && ts.isArrayLiteralExpression(node), "unsupported Modern Extend list");
+  check(!active.has(node), "cyclic Modern Extend list");
+  active.add(node);
+  const items = node.elements.flatMap(item => ts.isSpreadElement(item)
+    ? extensionItems(item.expression, active) : [item]);
+  active.delete(node);
+  return items;
 }
 
 export function standardProfile(definition, aliases) {
@@ -129,7 +158,8 @@ export function standardProfile(definition, aliases) {
   check(definition.properties.every(p => ts.isPropertyAssignment(p) && allowed.delete(p.name.text)), "custom definition field needs native review");
   check(extensions && ts.isArrayLiteralExpression(extensions) && extensions.elements.length, "missing literal Modern Extend list");
   let identify = false, card = "sensor";
-  const features = extensions.elements.flatMap(extension => {
+  const native = [];
+  const features = extensionItems(extensions).flatMap(extension => {
     check(ts.isCallExpression(extension) && extension.arguments.length <= 1, "unsupported Modern Extend expression");
     const {expression} = extension;
     const extensionName = ts.isPropertyAccessExpression(expression) && aliases.get(expression.expression.getText()) === "*"
@@ -139,14 +169,23 @@ export function standardProfile(definition, aliases) {
     if (extensionName === "battery") return batteryFeatures(input);
     if (extensionName === "onOff") {
       card = "outlet";
-      return switchFeatures(input);
+      native.push(switchFeatures(input));
+      return [];
     }
-    if (extensionName === "occupancy") return occupancyFeatures(input);
-    if (extensionName === "illuminance") return illuminanceFeatures(input);
+    if (extensionName === "light") {
+      card = "light";
+      native.push(lightExtend(input));
+      return [];
+    }
+    if (extensionName === "occupancy" || extensionName === "illuminance") {
+      native.push(extensionName === "occupancy" ? occupancyFeatures(input) : illuminanceFeatures(input));
+      return [];
+    }
     if (extensionName === "identify") {
       check(!identify && Object.keys(input).every(key => key === "isSleepy") &&
         (input.isSleepy === undefined || input.isSleepy === false), "unsupported identify option");
       identify = true;
+      native.push({type:"identify"});
       return [];
     }
     const preset = Object.hasOwn(presets, extensionName) ? presets[extensionName] : null;
@@ -178,7 +217,7 @@ export function standardProfile(definition, aliases) {
     }
     return { key: args.name, label: args.label ?? args.name, description: args.description, place, writable, kind, zcl };
   });
-  check((features.length || identify) && new Set(features.map(feature => feature.key)).size === features.length,
+  check((features.length || native.length) && new Set(features.map(feature => feature.key)).size === features.length,
     "missing or duplicate feature names");
-  return {card, features, ...(identify && {identify})};
+  return {card, features, ...(native.length && {extends:native})};
 }

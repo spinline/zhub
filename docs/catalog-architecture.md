@@ -126,3 +126,46 @@ GitHub's SHA-256 digest and the catalog version before applying the same atomic
 installation and rollback mechanism as local uploads. On Entware, the web
 service's PATH must include the directory containing `curl`. Manual local
 packages still work offline.
+
+## Native Extend
+
+Profiles may combine `extends` and explicit `features`. A module expands to
+the same Rust `Feature`, `Source` and command types as built-in profiles. The
+catalog loader keeps the existing fingerprint priority and caches the
+compiled definition. The ZPC index and lookup are unchanged. Older catalogs
+remain readable by the new loader.
+
+```json
+{
+  "model": "Example-Dimmer",
+  "vendor": "Example",
+  "description": "Dimmable white light",
+  "card": "light",
+  "extends": [
+    {
+      "type": "light",
+      "brightness": true,
+      "effect": true,
+      "power_on_behavior": true,
+      "color_temp": {"min": 153, "max": 500, "startup": true}
+    }
+  ]
+}
+```
+
+Available modules are `light`, `on_off`, `temperature`, `humidity`, `battery`,
+`occupancy`, `illuminance` and `identify`. Optional reporting parameters use
+the existing `min`, `max` and `change` format. A light accepts separate
+`on_off_report` and `brightness_report` parameters and an optional `report`
+inside `color_temp`. Omit reporting to leave it unconfigured. Native features
+share the existing web, MQTT, binding, reporting and Matter paths. Validation
+rejects overlapping feature keys or attributes, unsupported parameters and
+out-of-range light values. A package using `extends` requires this version of
+the loader.
+
+The compiler translates a bounded subset of upstream white-light definitions
+including standard Identify-cluster trigger effects, brightness and color
+temperature. RGB/XY/HS, vendor effects, multi-endpoint behavior and meter
+scaling that depends on device attributes require separate mappings. Arbitrary
+JavaScript and unknown spreads are rejected. Counts describe the features
+mapped by the compiler, with physical device testing tracked separately.
