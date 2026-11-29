@@ -18,7 +18,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio::io::AsyncWriteExt;
 use sha2::{Digest, Sha256};
 
-use crate::{catalog_release, firmware, hub::Hub, store::UiAuth};
+use crate::{catalog_update, catalog_release, firmware, hub::Hub, store::UiAuth};
 use crate::devices::catalog;
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
@@ -331,20 +331,6 @@ async fn catalog_status(State(hub): State<Arc<Hub>>) -> ApiResult {
     Ok(Json(status))
 }
 
-struct CatalogUpload(std::path::PathBuf);
-
-impl CatalogUpload {
-    fn path(&self) -> &std::path::Path { &self.0 }
-}
-
-impl Drop for CatalogUpload {
-    fn drop(&mut self) {
-        for path in [&self.0, &self.0.with_extension("backup")] {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
 async fn upload_catalog(State(hub): State<Arc<Hub>>, request: Request) -> ApiResult {
     let checksum = request.headers().get("x-catalog-sha256")
         .and_then(|header| header.to_str().ok())
@@ -355,7 +341,7 @@ async fn upload_catalog(State(hub): State<Arc<Hub>>, request: Request) -> ApiRes
         .map_err(|_| anyhow::anyhow!("A catalog operation is already running"))?;
     let directory = hub.data_directory().to_path_buf();
     let suffix = u64::from_le_bytes(crate::store::random_bytes::<8>());
-    let staged = CatalogUpload(directory.join(format!(".catalog-{suffix:016x}.next")));
+    let staged = catalog_update::StagedCatalog(directory.join(format!(".catalog-{suffix:016x}.next")));
     let mut file = tokio::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&staged.0).await?;
     let mut body = request.into_body().into_data_stream();
     let mut len = 0u64;
@@ -377,7 +363,7 @@ async fn upload_catalog(State(hub): State<Arc<Hub>>, request: Request) -> ApiRes
     // The staging file stays owned by the blocking task if the HTTP client disconnects.
     let count = tokio::task::spawn_blocking(move || {
         let _update = _update;
-        update_catalog_profiles(&hub, || catalog::activate(&directory, staged.path(), None))
+        catalog_update::update_profiles(&hub, || catalog::activate(&directory, staged.path(), None))
     }).await??;
     Ok(Json(json!({"profiles": count})))
 }
@@ -406,21 +392,13 @@ async fn install_catalog_release(
     let update = catalog::UPDATE_LOCK.try_lock()
         .map_err(|_| anyhow::anyhow!("A catalog operation is already running"))?;
     let result = tokio::task::spawn_blocking(move || {
-        use std::os::unix::fs::OpenOptionsExt;
         let _update = update;
-        let release = catalog_release::latest()?.ok_or_else(|| anyhow::anyhow!("No catalog release is published yet"))?;
+        let release = catalog_release::latest()?.ok_or_else(|| anyhow::anyhow!("No compatible catalog release is published yet"))?;
         let version = &release.changes.version;
         anyhow::ensure!(selection.version == *version && selection.checksum == release.checksum,
             "The GitHub release changed. Check for updates again.");
-        anyhow::ensure!(catalog::active_version().as_deref() != Some(version), "This catalog is already installed");
-        let directory = hub.data_directory();
-        let suffix = u64::from_le_bytes(crate::store::random_bytes::<8>());
-        let path = directory.join(format!(".catalog-{suffix:016x}.next"));
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?;
-        let staged = CatalogUpload(path);
-        release.download(&mut file)?;
-        drop(file);
-        let count = update_catalog_profiles(&hub, || catalog::activate(directory, staged.path(), Some(version)))?;
+        let count = catalog_update::install_release(&hub, &release)?
+            .ok_or_else(|| anyhow::anyhow!("This catalog is already installed"))?;
         Ok::<_, anyhow::Error>(json!({"profiles": count, "version": version}))
     }).await??;
     Ok(Json(result))
@@ -432,23 +410,9 @@ async fn rollback_catalog(State(hub): State<Arc<Hub>>) -> ApiResult {
     let directory = hub.data_directory().to_path_buf();
     tokio::task::spawn_blocking(move || {
         let _update = update;
-        update_catalog_profiles(&hub, || catalog::rollback(&directory))
+        catalog_update::update_profiles(&hub, || catalog::rollback(&directory))
     }).await??;
     Ok(Json(json!({"ok": true})))
-}
-
-/// Compare selected profiles outside the async worker. Republishing uses the
-/// existing MQTT discovery diff, including deletion of obsolete retained topics.
-fn update_catalog_profiles<T>(hub: &Hub, update: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
-    let devices = hub.catalog_devices();
-    let previous: Vec<_> = devices.iter().map(catalog::revision).collect();
-    let result = update()?;
-    for (device, revision) in devices.iter().zip(previous) {
-        if catalog::revision(device) != revision {
-            hub.republish(&device.ieee);
-        }
-    }
-    Ok(result)
 }
 
 #[derive(Deserialize)]

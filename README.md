@@ -366,6 +366,15 @@ These tests cover selected behavior using simulated Zigbee frames. Automatic
 conversion still withholds Philips and IKEA wrappers that require additional
 behavior, including Hue gradients and the IKEA unfreeze sequence.
 
+Zhub starts with the catalog already on disk. On a fresh installation it
+uses built-in profiles while checking GitHub Releases in the background. When
+online, it installs the latest compatible catalog automatically and checks
+again every 24 hours. With an existing catalog, automatic installation also
+requires a release published after the local catalog file was installed. This
+protects locally installed builds from being replaced with an older release.
+GitHub checks require `curl` and working HTTPS certificates. A failed check or
+download leaves the current profiles available.
+
 In **Settings → Device catalog**, choose the `device-catalog.zpc` package from
 a catalog release, paste the checksum from its matching
 `device-catalog.zpc.sha256` file and install it. Zhub checks file integrity,

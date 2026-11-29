@@ -20,6 +20,7 @@ struct GitHubRelease {
     tag_name: String,
     draft: bool,
     prerelease: bool,
+    published_at: Option<String>,
     body: Option<String>,
     assets: Vec<GitHubAsset>,
 }
@@ -49,6 +50,8 @@ pub(crate) struct CatalogRelease {
     pub checksum: String,
     size: u64,
     #[serde(skip)]
+    pub published_at: Option<jiff::Timestamp>,
+    #[serde(skip)]
     url: String,
 }
 
@@ -64,17 +67,51 @@ fn catalog_version(tag: &str) -> Option<&str> {
     (valid_hash(source) && valid_hash(compiler)).then_some(version)
 }
 
-fn release_from_metadata(bytes: &[u8]) -> Result<Option<CatalogRelease>> {
+fn release_from_metadata(bytes: &[u8]) -> Result<(Option<CatalogRelease>, usize)> {
     let releases: Vec<GitHubRelease> =
         serde_json::from_slice(bytes).context("Invalid GitHub release response")?;
-    let Some((release, version)) = releases.iter().find_map(|release| {
-        (!release.draft && !release.prerelease)
-            .then(|| catalog_version(&release.tag_name))
-            .flatten()
-            .map(|version| (release, version))
-    }) else {
+    let mut newest = None;
+    for release in &releases {
+        if release.draft || release.prerelease {
+            continue;
+        }
+        let Some(version) = catalog_version(&release.tag_name) else {
+            continue;
+        };
+        if let Some(candidate) = parse_release(release, version)? {
+            keep_newest(&mut newest, candidate);
+        }
+    }
+    Ok((newest, releases.len()))
+}
+
+fn keep_newest(newest: &mut Option<CatalogRelease>, candidate: CatalogRelease) {
+    if newest
+        .as_ref()
+        .is_none_or(|current| candidate.published_at > current.published_at)
+    {
+        *newest = Some(candidate);
+    }
+}
+
+fn parse_release(release: &GitHubRelease, version: &str) -> Result<Option<CatalogRelease>> {
+    let changes: ReleaseChanges = serde_json::from_str(
+        release
+            .body
+            .as_deref()
+            .context("GitHub release has no catalog notes")?,
+    )
+    .context("Invalid catalog release notes")?;
+    ensure!(
+        changes.version == version,
+        "Catalog release version does not match its tag"
+    );
+    if let Some(compatibility) = &changes.compatibility
+        && compatibility.check().is_err()
+    {
+        tracing::debug!(version, "Skipping incompatible GitHub catalog");
         return Ok(None);
-    };
+    }
     let url = format!(
         "https://github.com/{REPO}/releases/download/{}/device-catalog.zpc",
         release.tag_name
@@ -95,24 +132,16 @@ fn release_from_metadata(bytes: &[u8]) -> Result<Option<CatalogRelease>> {
         .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()))
         .context("GitHub release has no valid SHA-256 digest")?
         .to_ascii_lowercase();
-    let changes: ReleaseChanges = serde_json::from_str(
-        release
-            .body
-            .as_deref()
-            .context("GitHub release has no catalog notes")?,
-    )
-    .context("Invalid catalog release notes")?;
-    ensure!(
-        changes.version == version,
-        "Catalog release version does not match its tag"
-    );
-    if let Some(compatibility) = &changes.compatibility {
-        compatibility.check()?;
-    }
     Ok(Some(CatalogRelease {
         changes,
         checksum,
         size: asset.size,
+        published_at: release
+            .published_at
+            .as_deref()
+            .map(str::parse)
+            .transpose()
+            .context("Invalid GitHub catalog publication date")?,
         url,
     }))
 }
@@ -241,19 +270,32 @@ fn read_child<T>(
 }
 
 pub(crate) fn latest() -> Result<Option<CatalogRelease>> {
-    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=25");
-    let metadata = curl(&url, "20", MAX_METADATA_BYTES, false, |reader| {
-        let mut bytes = Vec::new();
-        reader
-            .take(MAX_METADATA_BYTES + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() as u64 <= MAX_METADATA_BYTES,
-            "GitHub release metadata is too large"
+    const PAGE_SIZE: usize = 25;
+    let mut newest = None;
+    for page in 1..=20 {
+        let url = format!(
+            "https://api.github.com/repos/{REPO}/releases?per_page={PAGE_SIZE}&page={page}"
         );
-        Ok(bytes)
-    })?;
-    release_from_metadata(&metadata)
+        let metadata = curl(&url, "20", MAX_METADATA_BYTES, false, |reader| {
+            let mut bytes = Vec::new();
+            reader
+                .take(MAX_METADATA_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            ensure!(
+                bytes.len() as u64 <= MAX_METADATA_BYTES,
+                "GitHub release metadata is too large"
+            );
+            Ok(bytes)
+        })?;
+        let (release, count) = release_from_metadata(&metadata)?;
+        if let Some(candidate) = release {
+            keep_newest(&mut newest, candidate);
+        }
+        if count < PAGE_SIZE {
+            return Ok(newest);
+        }
+    }
+    anyhow::bail!("No compatible catalog found within the GitHub release search limit");
 }
 
 fn digest_hex(bytes: &[u8]) -> String {
@@ -319,7 +361,7 @@ mod tests {
     }
 
     fn parse(releases: Value) -> Result<Option<CatalogRelease>> {
-        release_from_metadata(releases.to_string().as_bytes())
+        release_from_metadata(releases.to_string().as_bytes()).map(|(release, _)| release)
     }
 
     #[test]
@@ -365,6 +407,36 @@ mod tests {
         let mut missing_digest = fixture(b"catalog");
         missing_digest["assets"][0]["digest"] = Value::Null;
         assert!(parse(json!([missing_digest])).is_err());
+    }
+
+    #[test]
+    fn skips_incompatible_catalogs_to_find_the_latest_compatible_release() {
+        let mut incompatible = fixture(b"newer");
+        let version = "1-0123456789ab-111111111111";
+        incompatible["tag_name"] = json!(format!("catalog-{version}"));
+        incompatible["body"] = json!(json!({
+            "version": version, "added": 1, "changed": 0, "removed": 0,
+            "compatibility": {"schema_version": 2, "minimum_zhub_version": "999.0.0", "required_capabilities": []}
+        }).to_string());
+        assert!(parse(json!([incompatible.clone()])).unwrap().is_none());
+        let mut compatible = fixture(b"compatible");
+        compatible["published_at"] = json!("2026-11-29T09:00:00Z");
+        let selected = parse(json!([incompatible, compatible])).unwrap().unwrap();
+        assert_eq!(selected.changes.version, VERSION);
+        assert_eq!(
+            selected.published_at.unwrap().to_string(),
+            "2026-11-29T09:00:00Z"
+        );
+    }
+
+    #[test]
+    fn uses_publication_time_instead_of_the_api_listing_order() {
+        let mut older = fixture(b"older");
+        older["published_at"] = json!("2026-11-29T01:00:00Z");
+        let mut newer = fixture(b"newer");
+        newer["published_at"] = json!("2026-11-29T14:00:00Z");
+        let result = parse(json!([older, newer])).unwrap().unwrap();
+        assert_eq!(result.checksum, digest_hex(&Sha256::digest(b"newer")));
     }
 
     #[test]

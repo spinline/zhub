@@ -1369,10 +1369,13 @@ version = "0.2.38"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b2b005715dcbeb0089a3c0dab99f2ff1cc3b2525323552703d648585d342a383"
 dependencies = [
+ "defmt",
  "jiff-core",
  "jiff-static",
+ "log",
  "portable-atomic",
  "portable-atomic-util",
+ "serde_core",
 ]
 
 [[package]]
@@ -3638,6 +3641,7 @@ dependencies = [
  "futures-lite",
  "futures-util",
  "getrandom 0.3.4",
+ "jiff",
  "rand",
  "rs-matter",
  "rumqttc",

@@ -1,6 +1,7 @@
 mod backup;
 mod devices;
 mod catalog_release;
+mod catalog_update;
 mod firmware;
 mod hub;
 mod hue_reset;
@@ -193,6 +194,7 @@ async fn run(args: Args, logging: std::sync::Arc<logging::Logging>) -> Result<()
     info!("Web UI: http://{}", args.listen);
 
     let server = axum::serve(listener, web::router(hub.clone()));
+    tokio::spawn(catalog_update::run(hub.clone()));
 
     tokio::select! {
         result = server => result?,
