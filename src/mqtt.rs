@@ -1453,6 +1453,21 @@ pub async fn apply_to(hub: &Arc<Hub>, destination: ControlTarget<'_>, mut comman
             }
         }
     }
+    let philips_effect = if let Some(view) = target
+        && crate::devices::philips::can_use_native_light(&view.device)
+        && let Some(value) = command.get("effect")
+        && let Some(feature) = view.features.iter().find(|feature| feature.key == "effect")
+    {
+        feature.validate(&view.device, value.clone())?;
+        crate::devices::philips::effect_message(&command)?.map(|(frame, name)| (view, frame, name))
+    } else { None };
+    if let Some(view) = target && crate::devices::philips::has_light_profile(&view.device)
+        && crate::devices::philips::POWER_ON_KEYS.iter().any(|key| command.contains_key(*key))
+    {
+        let power: Map<String, Json> = crate::devices::philips::POWER_ON_KEYS.iter().filter_map(|key|
+            command.remove(*key).map(|value| ((*key).to_owned(),value))).collect();
+        hub.philips_power_on(&view.device.ieee, &power).await?;
+    }
     if let Some(view) = target
         && view.device.options.get("hue_native_control").and_then(Json::as_bool) == Some(true)
         && crate::devices::philips::can_use_native_light(&view.device)
@@ -1476,15 +1491,16 @@ pub async fn apply_to(hub: &Arc<Hub>, destination: ControlTarget<'_>, mut comman
             hub.republish(&view.device.ieee);
             command.retain(|key, _| !crate::devices::philips::ATOMIC_KEYS.contains(&key.as_str()));
             if native.refresh {
-                let hub = hub.clone();
-                let ieee = view.device.ieee.clone();
-                tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    let _ = hub.read_philips_state(&ieee).await;
-                });
+                refresh_philips_state(hub, &view.device.ieee);
             }
         }
     }
+    if philips_effect.is_some() {
+        command.remove("effect");
+    }
+    let philips_extras = target.filter(|view| crate::devices::philips::can_use_native_light(&view.device))
+        .map(|view| (view, crate::devices::philips::PHILIPS2_KEYS.iter().filter_map(|key|
+            command.remove(*key).map(|value| ((*key).to_owned(), value))).collect::<Map<String,Json>>()));
     let light = light_target(&members).filter(|target| command.keys().any(|k| z2m_light::KEYS.contains(&k.as_str()))
         || (target.color.enabled() && target.color.effects && command.contains_key("effect")));
     let _ikea_guard = if light.as_ref().is_some_and(|target| target.ikea_unfreeze) {
@@ -1579,6 +1595,30 @@ pub async fn apply_to(hub: &Arc<Hub>, destination: ControlTarget<'_>, mut comman
             Err(e) => last_error = Some(e),
         }
     }
+    if let Some((view, extras)) = philips_extras && !extras.is_empty() {
+        let result = async {
+            let native = crate::devices::philips::atomic_light(&extras, &view.device, (None, None))?;
+            for frame in native.frames {
+                hub.send_philips_command(&view.device.ieee, frame).await?;
+            }
+            hub.set_state_quiet(&view.device.ieee, native.state);
+            if native.refresh {
+                refresh_philips_state(hub, &view.device.ieee);
+            }
+            Ok::<(),anyhow::Error>(())
+        }.await;
+        match result { Ok(()) => done_any = true, Err(error) => last_error = Some(error) }
+    }
+    if let Some((view, frame, effect)) = philips_effect {
+        match hub.send_philips_command(&view.device.ieee, frame).await {
+            Ok(()) => {
+                done_any = true;
+                hub.set_state_quiet(&view.device.ieee, vec![("effect", json!(effect))]);
+                refresh_philips_state(hub, &view.device.ieee);
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
     // Zigbee2MQTT publishes the state after a command, changed or not: a client that lost
     // track (it thought a light off that was on) is corrected by its next command
     if done_any {
@@ -1590,8 +1630,83 @@ pub async fn apply_to(hub: &Arc<Hub>, destination: ControlTarget<'_>, mut comman
     }
 }
 
+fn refresh_philips_state(hub: &Arc<Hub>, ieee: &str) {
+    let hub = hub.clone();
+    let ieee = ieee.to_owned();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let _ = hub.read_philips_state(&ieee).await;
+    });
+}
+
+fn member_color_temperature_command(step: &z2m_light::Step, via_color: bool) -> anyhow::Result<Option<(u8, Vec<u8>)>> {
+    let z2m_light::Step::Command { cluster: crate::zcl::cluster::COLOR, command: 0x0a, payload } = step else {
+        return Ok(None);
+    };
+    if !via_color { return Ok(Some((0x0a, payload.clone()))); }
+    crate::devices::ikea::convert_temperature_command(payload).map(|payload| Some((0x07,payload)))
+}
+
+async fn run_mixed_color_temperature(
+    hub: &Arc<Hub>, group: &Group, members: &[&DeviceView], part: &z2m_light::Part,
+    step: &z2m_light::Step, confirmed: Option<&(dyn Fn() + Sync)>,
+) -> anyhow::Result<()> {
+    let mut failure = None;
+    let mut attempted = false;
+    let mut confirmed_ikea = false;
+    for member in &group.members {
+        let Some(view) = members.iter().find(|view| view.device.ieee == member.ieee
+            && view.features.iter().any(|feature| feature.key == "color_temp"
+                && feature.endpoint.is_none_or(|endpoint| endpoint == member.ep))) else { continue };
+        if !view.device.endpoints.iter().any(|endpoint| endpoint.id == member.ep
+            && endpoint.in_clusters.contains(&crate::zcl::cluster::COLOR)) { continue; }
+        attempted = true;
+        let result = async {
+            let via_color = crate::devices::catalog::ikea_via_color(&view.device);
+            let (command, payload) = member_color_temperature_command(step, via_color)?
+                .context("invalid mixed group command")?;
+            hub.send_group_member_color(member, command, payload).await
+        }.await;
+        match result {
+            Ok(()) => {
+                if crate::devices::catalog::ikea_unfreeze(&view.device) { confirmed_ikea = true; }
+                hub.set_state_quiet(&member.ieee, part.state.clone());
+                hub.republish(&member.ieee);
+            }
+            Err(error) => failure = Some(error.context(format!("{} endpoint {}", view.device.name, member.ep))),
+        }
+    }
+    anyhow::ensure!(attempted, "group has no eligible color-temperature endpoints");
+    if confirmed_ikea && let Some(confirmed) = confirmed { confirmed(); }
+    failure.map_or(Ok(()), Err)
+}
+
+#[cfg(feature = "matter")]
+pub(crate) async fn send_matter_group_temperature(
+    hub: &Arc<Hub>, id: u16, payload: Vec<u8>, state: Vec<(&'static str, Json)>,
+) -> anyhow::Result<()> {
+    let group = hub.groups().into_iter().find(|group| group.id == id).context("group not found")?;
+    let devices = hub.devices();
+    let members: Vec<_> = devices.iter().filter(|view| group.members.iter().any(|member| member.ieee == view.device.ieee)).collect();
+    if !members.iter().any(|view| crate::devices::catalog::ikea_via_color(&view.device)) {
+        return hub.send_group_zcl(id, crate::zcl::cluster::COLOR, 0x0a, &payload, state);
+    }
+    let part = z2m_light::Part {
+        steps: vec![z2m_light::Step::Command { cluster:crate::zcl::cluster::COLOR, command:0x0a, payload }],
+        state,
+    };
+    run_mixed_color_temperature(hub, &group, &members, &part, &part.steps[0], None).await
+}
+
 /// Sends one light converter's commands and takes its state
 async fn run_light(hub: &Arc<Hub>, target: &Option<&DeviceView>, group: &Option<Group>, members: &[&DeviceView], part: z2m_light::Part, confirmed: Option<&(dyn Fn() + Sync)>) -> anyhow::Result<()> {
+    if target.is_none() && let Some(group) = group
+        && let [step @ z2m_light::Step::Command { cluster: crate::zcl::cluster::COLOR, command: 0x0a, .. }] = part.steps.as_slice()
+        && members.iter().any(|view| crate::devices::catalog::ikea_via_color(&view.device))
+        && members.iter().any(|view| !crate::devices::catalog::ikea_via_color(&view.device))
+    {
+        return run_mixed_color_temperature(hub, group, members, &part, step, confirmed).await;
+    }
     let last_command = part.steps.iter().rposition(|step| matches!(step, z2m_light::Step::Command { .. }));
     for (index, step) in part.steps.iter().enumerate() {
         match step {
@@ -1800,6 +1915,20 @@ async fn get(hub: &Arc<Hub>, name: &str, keys: Vec<String>) -> anyhow::Result<()
 mod tests {
     use super::*;
     use crate::devices;
+
+    #[test]
+    fn mixed_group_routes_temperature_using_each_member_protocol() {
+        use z2m_light::Step;
+        let step = Step::Command { cluster: crate::zcl::cluster::COLOR, command: 0x0a,
+            payload: vec![44, 1, 20, 0, 0, 0] };
+        assert_eq!(member_color_temperature_command(&step, false).unwrap().unwrap(), (0x0a, vec![44,1,20,0,0,0]));
+        let (command, payload) = member_color_temperature_command(&step, true).unwrap().unwrap();
+        assert_eq!(command, 0x07);
+        assert_eq!(payload.len(), 8);
+        assert_eq!(&payload[4..], &[20,0,0,0]);
+        let dim = Step::Command { cluster: crate::zcl::cluster::LEVEL, command: 0x04, payload: vec![50,0,0] };
+        assert!(member_color_temperature_command(&dim,true).unwrap().is_none());
+    }
 
     fn view(model: &str, state: Json) -> DeviceView {
         view_with_manufacturer(model, None, state)

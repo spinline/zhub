@@ -232,7 +232,7 @@ function catalogVersion(revision) {
   if (!/^[a-f0-9]{40}$/.test(revision)) throw new Error("invalid upstream revision");
   const hash = createHash("sha256");
   for (const file of ["tools/z2m-compiler/compiler.mjs", "tools/z2m-compiler/standard.mjs", "tools/z2m-compiler/static.mjs",
-    "tools/z2m-compiler/pack.mjs", "tools/tuya-catalog/import.mjs", "src/devices/native_extend.rs", "src/devices/transform.rs", "src/devices/meter.rs", "src/devices/remote.rs", "src/devices/common.rs", "src/light_color.rs", "src/light_color_xy.bin", "src/z2m_light.rs", "src/devices/ikea.rs", "src/devices/philips.rs",
+    "tools/z2m-compiler/pack.mjs", "tools/tuya-catalog/import.mjs", "src/devices/native_extend.rs", "src/devices/transform.rs", "src/devices/meter.rs", "src/devices/remote.rs", "src/devices/common.rs", "src/light_color.rs", "src/light_color_xy.bin", "src/z2m_light.rs", "src/devices/ikea.rs", "src/devices/philips.rs", "src/devices/hue_gradient_scenes.rs",
     "profiles/catalog.json", "profiles/default.json", "profiles/sonoff.json", "profiles/philips.json"]) {
     const body = readFileSync(new URL(`../../${file}`, import.meta.url));
     hash.update(`${file}:${body.length}:`).update(body);
@@ -250,7 +250,7 @@ function main([action, ...args]) {
   if (license !== "MIT") throw new Error(`upstream license requires review: ${license}`);
   const version = catalogVersion(revision);
   const metadata = {version, source_commit: revision, license, compiler_revision: version.split("-").at(-1),
-    compatibility: {schema_version:2, minimum_zhub_version:"0.1.6", required_capabilities:["declarative_encode_v1","attribute_endpoints_v1","electricity_meter_v1","ias_zone_v1","scaled_meter_reporting_v1","relay_bank_v1","remote_on_off_v1","standard_color_v1","zigbee_ota_v1","ikea_light_v1","ikea_via_color_v1"]}};
+    compatibility: {schema_version:2, minimum_zhub_version:"0.1.7", required_capabilities:["declarative_encode_v1","attribute_endpoints_v1","electricity_meter_v1","ias_zone_v1","scaled_meter_reporting_v1","relay_bank_v1","remote_on_off_v1","standard_color_v1","zigbee_ota_v1","ikea_light_v1","ikea_via_color_v1","philips_light_v1"]}};
   const manual = ["catalog", "default", "sonoff", "philips"].map(name =>
     JSON.parse(readFileSync(new URL(`../../profiles/${name}.json`, import.meta.url), "utf8")).profiles);
   const sources = sourceFiles(join(checkout, "src/devices")).map(path =>

@@ -472,6 +472,22 @@ impl Bridge {
     /// devices report it
     async fn command(&self, endpoint: EndptId, cluster: u16, command: u8, payload: Vec<u8>, state: Vec<(&'static str, Json)>) -> Result<(), Error> {
         match self.target(endpoint)? {
+            Target::Group(id) if cluster == 0x0300 && command == 0x0a => {
+                let hub = self.hub.clone();
+                match self.rt.spawn(async move {
+                    crate::mqtt::send_matter_group_temperature(&hub, id, payload, state).await
+                }).await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => {
+                        warn!("Matter group {id} color temperature: {error:#}");
+                        Err(ErrorCode::Failure.into())
+                    }
+                    Err(error) => {
+                        warn!("Matter group {id} color temperature task: {error}");
+                        Err(ErrorCode::Failure.into())
+                    }
+                }
+            }
             Target::Group(id) => self.hub.send_group_zcl(id, cluster, command, &payload, state).map_err(|e| {
                 warn!("Matter → group {id} cluster 0x{cluster:04x} command 0x{command:02x}: {e:#}");
                 ErrorCode::Failure.into()

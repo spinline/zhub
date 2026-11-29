@@ -83,7 +83,7 @@ impl Compatibility {
         let minimum = version(&self.minimum_zhub_version).context("invalid minimum Zhub version")?;
         ensure!(minimum <= version(env!("CARGO_PKG_VERSION")).expect("numeric Zhub version"),
             "catalog requires Zhub {}", self.minimum_zhub_version);
-        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1" | "standard_color_v1" | "zigbee_ota_v1" | "ikea_light_v1" | "ikea_via_color_v1")),
+        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1" | "standard_color_v1" | "zigbee_ota_v1" | "ikea_light_v1" | "ikea_via_color_v1" | "philips_light_v1")),
             "catalog requires an unsupported capability");
         Ok(())
     }

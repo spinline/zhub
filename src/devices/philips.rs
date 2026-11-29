@@ -156,22 +156,153 @@ pub(crate) const ATOMIC_KEYS: &[&str] = &[
     "gradient_scale",
 ];
 
+pub(crate) const POWER_ON_KEYS: &[&str] = &[
+    "hue_power_on_behavior",
+    "hue_power_on_brightness",
+    "hue_power_on_color_temperature",
+    "hue_power_on_color",
+];
+pub(crate) const PHILIPS2_KEYS: &[&str] = &[
+    "effect_speed",
+    "effect_color",
+    "gradient_scale",
+    "gradient_offset",
+];
+
+pub(crate) struct PowerOn {
+    pub writes: Vec<CommandFrame>,
+    pub state: serde_json::Value,
+}
+
+pub(crate) fn power_on(
+    message: &serde_json::Map<String, serde_json::Value>,
+    supports_color: bool,
+    capabilities: u16,
+) -> Result<PowerOn> {
+    use serde_json::{Value, json};
+    let mode = match message.get("hue_power_on_behavior").and_then(Value::as_str) {
+        Some("default" | "on") => "on",
+        Some("off") => "off",
+        Some("recover") => "recover",
+        _ => bail!("hue_power_on_behavior must be default, on, off or recover"),
+    };
+    let mut state = json!(mode);
+    let mut writes = Vec::with_capacity(5);
+    let mut write = |cluster, attr, ty, value: u16, manufacturer| {
+        let bytes = value.to_le_bytes();
+        writes.push(CommandFrame {
+            cluster,
+            manufacturer,
+            command: crate::zcl::cmd::WRITE_ATTRIBUTES,
+            payload: crate::zcl::write_attribute_payload(
+                attr,
+                ty,
+                if ty == types::UINT16 {
+                    &bytes
+                } else {
+                    &bytes[..1]
+                },
+            ),
+        });
+    };
+    let ct = capabilities & 0x10 != 0;
+    let xy = capabilities & 0x08 != 0;
+    let integer = |key: &str, default, max| -> Result<u16> {
+        match message.get(key).filter(|value| !value.is_null()) {
+            None => Ok(default),
+            Some(value) => value
+                .as_u64()
+                .filter(|n| *n <= max)
+                .map(|n| n as u16)
+                .ok_or_else(|| anyhow::anyhow!("{key} is out of range")),
+        }
+    };
+    write(
+        cluster::ON_OFF,
+        0x4003,
+        types::ENUM8,
+        match mode {
+            "off" => 0,
+            "recover" => 255,
+            _ => 1,
+        },
+        None,
+    );
+    if mode == "off" {
+        return Ok(PowerOn { writes, state });
+    }
+    let level = if mode == "recover" {
+        255
+    } else {
+        integer("hue_power_on_brightness", 254, 255)?.min(254)
+    };
+    write(cluster::LEVEL, 0x4000, types::UINT8, level, None);
+    if supports_color {
+        let temperature = message
+            .get("hue_power_on_color_temperature")
+            .filter(|value| !value.is_null());
+        let color = message
+            .get("hue_power_on_color")
+            .filter(|value| !value.is_null());
+        let mut coordinates = xy.then_some((0xffff, 0xffff));
+        if mode == "recover" {
+            if ct {
+                write(cluster::COLOR, 0x4010, types::UINT16, 0xffff, None);
+            }
+        } else if temperature.is_some() && color.is_some() {
+            // Upstream writes on/off and brightness, then leaves conflicting color fields alone.
+            return Ok(PowerOn { writes, state });
+        } else if temperature.is_some() {
+            write(
+                cluster::COLOR,
+                0x4010,
+                types::UINT16,
+                integer("hue_power_on_color_temperature", 366, 65535)?,
+                None,
+            );
+        } else {
+            if ct {
+                write(cluster::COLOR, 0x4010, types::UINT16, 366, None);
+            }
+            if let Some(color) = color {
+                let rgb = crate::light_color::hex_rgb(
+                    color
+                        .as_str()
+                        .ok_or_else(|| anyhow::anyhow!("expected a Hue RGB hex color"))?,
+                )?;
+                let (x, y) = crate::light_color::rgb_to_xy(rgb, false);
+                let pair = ((x * 65535.0).round() as u16, (y * 65535.0).round() as u16);
+                coordinates = Some(pair);
+                state = json!({"x":pair.0,"y":pair.1});
+            }
+        }
+        if let Some((x, y)) = coordinates {
+            write(cluster::COLOR, 3, types::UINT16, x, Some(SIGNIFY));
+            write(cluster::COLOR, 4, types::UINT16, y, Some(SIGNIFY));
+        }
+    }
+    Ok(PowerOn { writes, state })
+}
+
 pub(crate) struct AtomicLight {
     pub frames: Vec<CommandFrame>,
     pub state: Vec<(&'static str, serde_json::Value)>,
     pub refresh: bool,
 }
 
+pub(crate) fn has_light_profile(device: &crate::store::Device) -> bool {
+    crate::devices::feature_snapshot(device)
+        .iter()
+        .any(|feature| {
+            matches!(
+                feature.source,
+                Source::Command(Command::HueEffect | Command::HueColorEffect)
+            )
+        })
+}
+
 pub(crate) fn can_use_native_light(device: &crate::store::Device) -> bool {
-    device.endpoint_with(HUE_EFFECT_CLUSTER).is_some()
-        && crate::devices::feature_snapshot(device)
-            .iter()
-            .any(|feature| {
-                matches!(
-                    feature.source,
-                    Source::Command(Command::HueEffect | Command::HueColorEffect)
-                )
-            })
+    device.endpoint_with(HUE_EFFECT_CLUSTER).is_some() && has_light_profile(device)
 }
 
 pub(crate) fn atomic_light(
@@ -197,7 +328,10 @@ pub(crate) fn atomic_light(
     let mut flags: u16 = 0;
     let mut fields = Vec::with_capacity(14);
     let mut state = Vec::new();
-    if let Some(text) = message.get("state").and_then(Value::as_str) {
+    if let Some(value) = message.get("state").filter(|value| !value.is_null()) {
+        let text = value
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("state must be ON, OFF or TOGGLE"))?;
         let on = match text.to_ascii_lowercase().as_str() {
             "on" => true,
             "off" => false,
@@ -319,6 +453,76 @@ pub(crate) fn atomic_light(
 
 const GRADIENT_MAX: (f64, f64) = (0.7347, 0.8264);
 const GRADIENT_STYLES: &[&str] = &["linear", "scattered", "mirrored"];
+
+pub(super) fn gradient_scene(value: &serde_json::Value) -> Result<CommandFrame> {
+    let name = value
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("gradient scene must be a name"))?;
+    let id = super::hue_gradient_scenes::NAMES
+        .iter()
+        .position(|candidate| *candidate == name)
+        .ok_or_else(|| anyhow::anyhow!("unknown Hue gradient scene"))?;
+    Ok(hue_frame(super::hue_gradient_scenes::PAYLOADS[id].to_vec()))
+}
+
+pub(super) fn gradient_scene_feature() -> Feature {
+    Feature::new(
+        "gradient_scene",
+        "Gradient scene",
+        Kind::Enum {
+            values: EnumLabels::Static(super::hue_gradient_scenes::NAMES),
+        },
+        Place::Config,
+        Source::Command(Command::HueGradientScene),
+    )
+    .describe("Recall a built-in Hue gradient preset")
+}
+
+pub(crate) fn effect_message(
+    message: &serde_json::Map<String, serde_json::Value>,
+) -> Result<Option<(CommandFrame, String)>> {
+    let Some(name) = message.get("effect").and_then(serde_json::Value::as_str) else {
+        return Ok(None);
+    };
+    let Some(&(name, id)) = HUE_EFFECTS
+        .iter()
+        .find(|(effect, _)| effect.eq_ignore_ascii_case(name))
+    else {
+        return Ok(None);
+    };
+    let color = message
+        .get("color")
+        .filter(|value| !value.is_null())
+        .map(crate::light_color::philips_xy)
+        .transpose()?;
+    let speed = message
+        .get("effect_speed")
+        .filter(|value| !value.is_null())
+        .map(|value| {
+            value
+                .as_f64()
+                .or_else(|| value.as_str()?.parse().ok())
+                .filter(|speed| speed.is_finite())
+                .ok_or_else(|| anyhow::anyhow!("effect_speed must be numeric"))
+        })
+        .transpose()?;
+    if color.is_none() && speed.is_none() {
+        return Ok(None);
+    }
+    let flags: u16 =
+        0x21 | if color.is_some() { 8 } else { 0 } | if speed.is_some() { 128 } else { 0 };
+    let mut payload = flags.to_le_bytes().to_vec();
+    payload.push(1);
+    if let Some((x, y)) = color {
+        payload.extend(((x * 65535.0) as u16).to_le_bytes());
+        payload.extend(((y * 65535.0) as u16).to_le_bytes());
+    }
+    payload.push(id);
+    if let Some(speed) = speed {
+        payload.push((speed.clamp(0.0, 1.0) * 255.0) as u8);
+    }
+    Ok(Some((hue_frame(payload), name.to_owned())))
+}
 
 pub(super) fn gradient_frame(value: &serde_json::Value) -> Result<CommandFrame> {
     let colors = value
@@ -706,6 +910,40 @@ mod tests {
             .into_iter()
             .find(|f| f.key == key)
             .unwrap()
+    }
+
+    #[test]
+    fn atomic_commands_enforce_wire_bounds_without_integer_wraparound() {
+        let device = lamp();
+        let payload = |message: serde_json::Value| {
+            atomic_light(
+                message.as_object().unwrap(),
+                &device,
+                (Some(153.0), Some(500.0)),
+            )
+            .map(|value| value.frames[0].payload.clone())
+        };
+        assert_eq!(
+            payload(json!({"brightness":-1, "transition":-1})).unwrap(),
+            [0x12, 0, 1, 0, 0]
+        );
+        assert_eq!(
+            payload(json!({"brightness":255, "transition":6553.6})).unwrap(),
+            [0x12, 0, 254, 255, 255]
+        );
+        assert_eq!(
+            payload(json!({"color_temp":65535})).unwrap(),
+            [4, 0, 255, 255]
+        );
+        assert!(payload(json!({"color_temp":65536})).is_err());
+        assert!(payload(json!({"color_temp":-1})).is_err());
+        assert!(payload(json!({"effect_speed":"NaN"})).is_err());
+        assert!(payload(json!({"state":true,"brightness":100})).is_err());
+        assert!(payload(json!({"color":{"x":1.001,"y":0.5}})).is_err());
+        assert_eq!(
+            payload(json!({"effect_speed":2,"gradient_scale":32,"gradient_offset":-1})).unwrap(),
+            [0xc0, 0, 255, 255, 0]
+        );
     }
 
     #[test]

@@ -89,6 +89,20 @@ pub(crate) fn color_temperature_payload(mired: f64, transition: u16) -> anyhow::
     Ok(payload)
 }
 
+pub(crate) fn convert_temperature_command(payload: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let [a, b, c, d, ..] = payload else {
+        anyhow::bail!("invalid color temperature command");
+    };
+    let mut xy = color_temperature_payload(
+        f64::from(u16::from_le_bytes([*a,*b])),
+        u16::from_le_bytes([*c,*d]),
+    )?;
+    if let Some(options) = payload.get(4..6) {
+        xy[6..8].copy_from_slice(options);
+    }
+    Ok(xy)
+}
+
 pub(crate) fn restore_settings(
     device: &crate::store::Device,
 ) -> Vec<(&'static str, serde_json::Value)> {

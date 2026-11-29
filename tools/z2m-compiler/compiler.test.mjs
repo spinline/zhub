@@ -177,11 +177,14 @@ test("imports Philips plugs and withholds incomplete vendor-specific light wrapp
     import {ikeaLight as tradfri} from "../lib/ikea";
     const definitions = [
       {zigbeeModel:["PLUG"], model:"Plug", vendor:"Philips", description:"Plug", extend:[p.m.onOff()]},
-      {zigbeeModel:["HUE"], model:"Hue", vendor:"Philips", description:"Hue", extend:[p.m.light({gradient:true})]},
+      {zigbeeModel:["HUE-GRADIENT"], model:"Gradient", vendor:"Philips", description:"Gradient",
+        extend:[p.m.light({gradient:true,color:true})]},
+      {zigbeeModel:["HUE-PLAIN"], model:"White", vendor:"Philips", description:"Hue White", extend:[p.m.light()]},
+      {zigbeeModel:["HUE"], model:"Hue", vendor:"Philips", description:"Hue", extend:[p.m.light({gradient:{extraEffects:["unknown"]}})]},
       {zigbeeModel:["IKEA"], model:"IKEA", vendor:"IKEA", description:"IKEA", extend:[tradfri({colorTemp:{range:[250,454],viaColor:true}})]},
     ];
   `), []);
-  assert.deepEqual(result.profiles.map(profile=>[profile.model,profile.ota]), [["PLUG",true]]);
-  assert.match(result.definitions[1].reason, /Philips light wrapper/);
-  assert.match(result.definitions[2].reason, /invalid IKEA viaColor configuration/);
+  assert.deepEqual(result.profiles.map(profile=>[profile.model,profile.ota]), [["PLUG",true],["HUE-GRADIENT",true],["HUE-PLAIN",true]]);
+  assert.match(result.definitions[3].reason, /Philips gradient wrapper/);
+  assert.match(result.definitions[4].reason, /invalid IKEA viaColor configuration/);
 });

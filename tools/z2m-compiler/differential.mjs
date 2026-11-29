@@ -409,10 +409,33 @@ for (const [name,message,initialEffect,options] of [
   ["keep-active-effect",{color:{x:0.3,y:0.4},brightness:130},"candle",{effect_color_mode:"update"}],
   ["gradient-params",{effect_speed:0.5,gradient_scale:1.5,gradient_offset:2}],
   ["color-temperature",{color_temp:250,transition:1}],
+  ["zero-brightness",{brightness:0,transition:0}],
+  ["maximum-brightness",{brightness:255,transition:6553.5}],
+  ["xy-and-temperature-edges",{color:{x:0,y:1},color_temp:500}],
+  ["upper-parameter-bounds",{effect_speed:1,gradient_scale:31.875,gradient_offset:32}],
+  ["lower-parameter-bounds",{effect_speed:-1,gradient_scale:-1,gradient_offset:0.0625}],
 ]) {
   outbound.push({name:`Philips/atomic/${name}`,model:philipsModel,clusters:[6,8,0x300,0xfc03],endpoint:11,
     message,light:false,generated:true,initial_effect:initialEffect,
     philips_options:{hue_native_control:true,...options}});
+}
+for (const message of [{effect:"candle",color:"#663399",effect_speed:0},{effect:"fireplace",effect_speed:1}]) {
+  outbound.push({name:`Philips/effect-with-parameters/${JSON.stringify(message)}`,model:philipsModel,clusters:[0xfc03],
+    endpoint:11,message,light:false,generated:true,philips_effect_only:true});
+}
+commandCases(philipsModel,[0xfc03],Object.keys(philips.gradientScenes).map(gradient_scene=>({gradient_scene})),{generated:true});
+for (const message of [
+  {hue_power_on_behavior:"recover"},
+  {hue_power_on_behavior:"on",hue_power_on_brightness:255,hue_power_on_color:"#663399"},
+  {hue_power_on_behavior:"on",hue_power_on_color_temperature:300},
+  {hue_power_on_behavior:"off"},
+]) {
+  outbound.push({name:`Philips/startup/${JSON.stringify(message)}`,model:philipsModel,clusters:[6,8,0x300,0xfc03],endpoint:11,
+    message,light:false,generated:true,philips_power_capabilities:0x18});
+}
+const generatedHue = entries.find(profile => profile.vendor === "Philips" && profile.extends?.some(item=>item.type==="philips_effects" && item.gradient));
+if (generatedHue) {
+  commandCases(generatedHue.model,[0xfc03],[{gradient_scene:"blossom"},{gradient:["#ff0000","#0000ff"],transition:1.2}],{generated:true});
 }
 for (const fixture of outbound) {
   const profile = catalogColors.find(profile=>profile.model===fixture.model && profile.manufacturer===fixture.manufacturer);
@@ -444,7 +467,7 @@ async function outboundReference(fixture) {
     saveClusterAttributeKeyValue() {}, save() {},
     getClusterAttributeValue(cluster,key) {
       if (fixture.reporting) return fixture.reporting[attrId(cluster,key)];
-      return ({colorTempPhysicalMin:fixture.color_range?.[0]??153,colorTempPhysicalMax:fixture.color_range?.[1]??500,currentLevel:100,onLevel:255,onOff:1})[key];
+      return ({colorCapabilities:fixture.philips_power_capabilities,colorTempPhysicalMin:fixture.color_range?.[0]??153,colorTempPhysicalMax:fixture.color_range?.[1]??500,currentLevel:100,onLevel:255,onOff:1})[key];
     },
     async command(cluster,name,payload,options) {
       if (cluster === "manuSpecificPhilips2" && name === "multiColor") {
@@ -517,6 +540,11 @@ async function outboundReference(fixture) {
       const setup = mapped.toZigbee.find(item=>item.convertSet && item.key?.includes(key));
       await setup.convertSet(endpoint,key,value,{...meta,message:fixture.prior_message});
       frames.length = 0;
+    }
+    if (fixture.philips_effect_only) {
+      const converter = mapped.toZigbee.find(item=>item.convertSet && item.key?.includes("effect"));
+      await converter.convertSet(endpoint,"effect",fixture.message.effect,meta);
+      return {frames};
     }
     for (const [property,value] of Object.entries(fixture.message)) {
       const key = alias(property);

@@ -332,6 +332,7 @@ impl NativeExtend {
             Self::PhilipsEffects { color, gradient } => {
                 features.push(super::philips::effect_feature(*color));
                 if *gradient {
+                    features.push(super::philips::gradient_scene_feature());
                     features.push(Feature::new("gradient", "Gradient", Kind::Text, Place::Hidden, Source::Command(Command::HueGradient)));
                 }
                 features.push(Feature::new("philips_raw", "Philips effect report", Kind::Text, Place::Hidden,

@@ -878,6 +878,11 @@ impl Hub {
     /// Color Control and Identify commands are the ZCL ones, ids included.
     pub async fn send_zcl_command(&self, ieee: &str, cluster_id: u16, command: u8, payload: Vec<u8>) -> Result<()> {
         let device = self.device(ieee).context("device not found")?;
+        let (command, payload) = if cluster_id == cluster::COLOR && command == 0x0a
+            && devices::catalog::ikea_via_color(&device)
+        {
+            (0x07, devices::ikea::convert_temperature_command(&payload)?)
+        } else { (command, payload) };
         self.cluster_command(
             &device,
             CommandFrame {
@@ -888,6 +893,18 @@ impl Hub {
             },
         )
         .await
+    }
+
+    pub(crate) async fn send_group_member_color(
+        &self, member: &store::GroupMember, command: u8, payload: Vec<u8>,
+    ) -> Result<()> {
+        let device = self.device(&member.ieee).context("group member not found")?;
+        anyhow::ensure!(device.endpoints.iter().any(|endpoint| {
+            endpoint.id == member.ep && endpoint.in_clusters.contains(&cluster::COLOR)
+        }), "group member endpoint does not support color control");
+        self.cluster_command_at(&device, member.ep, CommandFrame {
+            cluster: cluster::COLOR, manufacturer: None, command, payload,
+        }).await
     }
 
     pub(crate) async fn send_ikea_group_command(&self, id: u16, cluster: u16, command: u8, payload: &[u8]) -> Result<()> {
@@ -2681,6 +2698,27 @@ impl Hub {
         Ok(())
     }
 
+    pub(crate) async fn philips_power_on(&self, ieee: &str, message: &serde_json::Map<String, Json>) -> Result<()> {
+        let device = self.device(ieee).context("device not found")?;
+        let color = device.endpoint_with(cluster::COLOR);
+        let capabilities = if let Some(endpoint) = color {
+            self.read_attributes(device.nwk, endpoint, cluster::COLOR, None, &[0x400a]).await?
+                .into_iter().find(|record| record.id == 0x400a).and_then(|record| record.value)
+                .and_then(|value| value.as_i64()).unwrap_or_default() as u16
+        } else { 0 };
+        let plan = devices::philips::power_on(message, color.is_some(), capabilities)?;
+        for write in plan.writes {
+            let ep = device.endpoint_with(write.cluster).context("device has no Philips startup cluster")?;
+            let (header, body) = self.zcl_request_with(device.nwk, ep, write.cluster, 0, write.manufacturer,
+                write.command, &write.payload).await?;
+            if header.command != zcl::cmd::WRITE_ATTRIBUTES_RSP || !zcl::all_success(&body) {
+                bail!("Philips startup setting rejected");
+            }
+        }
+        self.set_state_values(ieee, vec![("hue_power_on_behavior", plan.state)]);
+        Ok(())
+    }
+
     pub(crate) async fn send_philips_command(&self, ieee: &str, frame: CommandFrame) -> Result<()> {
         let device = self.device(ieee).context("device not found")?;
         self.cluster_command(&device, frame).await
@@ -3806,6 +3844,8 @@ mod tests {
             initial_off: Option<bool>,
             prior_message: Option<serde_json::Map<String, Json>>,
             philips_options: Option<BTreeMap<String, Json>>,
+            philips_power_capabilities: Option<u16>,
+            philips_effect_only: Option<bool>,
             initial_effect: Option<String>,
             color_range: Option<[u16;2]>,
         }
@@ -3831,7 +3871,19 @@ mod tests {
             let features = devices::features(&device);
             let mut frames = Vec::new();
             let result: Result<()> = (|| {
-                if let Some(options) = fixture.philips_options {
+                if fixture.philips_effect_only == Some(true) {
+                    let (frame, _) = devices::philips::effect_message(&fixture.message)?.context("expected combined Hue effect")?;
+                    frames.push(json!({"endpoint":fixture.endpoint,"frame_type":1,"cluster":frame.cluster,
+                        "command":frame.command,"manufacturer":frame.manufacturer,"payload":frame.payload}));
+                } else                 if let Some(capabilities) = fixture.philips_power_capabilities {
+                    frames.push(json!({"endpoint":fixture.endpoint,"frame_type":0,"cluster":cluster::COLOR,
+                        "command":zcl::cmd::READ_ATTRIBUTES,"manufacturer":null,"payload":[10,64]}));
+                    let plan = devices::philips::power_on(&fixture.message, true, capabilities)?;
+                    for frame in plan.writes {
+                        frames.push(json!({"endpoint":fixture.endpoint,"frame_type":0,"cluster":frame.cluster,
+                            "command":frame.command,"manufacturer":frame.manufacturer,"payload":frame.payload}));
+                    }
+                } else                 if let Some(options) = fixture.philips_options {
                     device.options.extend(options);
                     if let Some(effect) = fixture.initial_effect {
                         device.state.insert("effect".into(), json!(effect));

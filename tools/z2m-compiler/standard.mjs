@@ -232,7 +232,6 @@ export function standardProfile(definition, aliases, constants) {
       : ts.isPropertyAccessExpression(expression) && aliases.get(binding.getText()) === "*"
       ? expression.name.text : ts.isIdentifier(expression) ? aliases.get(expression.text) : undefined;
     check(extensionName && extensionName !== "*", "unsupported Modern Extend expression");
-    check(extensionName !== "philips:light", "Philips light wrapper requires native control, power-on behavior and gradient/effect parity");
     let input = extension.arguments.length ? resolver.value(extension.arguments[0], scope) : {};
     if (extensionName === "philips:onOff") {
       // The upstream wrapper registers a custom cluster in the JS stack and defaults OTA to true.
@@ -260,6 +259,20 @@ export function standardProfile(definition, aliases, constants) {
       check(typeof option === "boolean" && (ota === undefined || ota === option), "custom or conflicting OTA option");
       ota=option;
       input=remaining;
+    }
+    if (extensionName === "philips:light") {
+      const {hueEffect = true, gradient, ota: wrapperOta = true, color, ...rest} = input;
+      check(gradient === undefined || typeof gradient === "boolean", "Philips gradient wrapper has unsupported extra effects");
+      check(hueEffect === true, "Philips light wrapper without Hue effects requires separate behavior");
+      check(typeof wrapperOta === "boolean" && (ota === undefined || ota === wrapperOta), "conflicting Philips OTA policy");
+      ota = wrapperOta;
+      card = "light";
+      const colorOptions = color === true ? {} : color;
+      check(color === undefined || color === false || (colorOptions && typeof colorOptions === "object" && !Array.isArray(colorOptions)), "invalid Philips color options");
+      const light = lightExtend({turnsOffAtBrightness1:true, ...rest, effect:false,
+        ...(color && {color:{modes:["xy","hs"],enhancedHue:true,...colorOptions}})});
+      native.push(light, {type:"philips_effects",color:Boolean(light.color), ...(gradient && {gradient:true})});
+      return [];
     }
     if (extensionName === "ikea:emptyCluster") {
       check(Object.keys(input).length === 0, "unexpected IKEA cluster options");

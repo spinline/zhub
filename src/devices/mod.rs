@@ -9,6 +9,7 @@
 pub mod catalog;
 pub mod common;
 mod native_extend;
+mod hue_gradient_scenes;
 pub(crate) mod ikea;
 mod transform;
 pub(crate) mod meter;
@@ -293,6 +294,7 @@ pub enum Command {
     HueEffect,
     HueColorEffect,
     HueGradient,
+    HueGradientScene,
     StandardEffect,
     StandardColorEffect,
 }
@@ -329,6 +331,7 @@ impl Command {
                     crate::z2m_light::Step::Read { .. } => None,
                 }).collect())
             }
+            Self::HueGradientScene => philips::gradient_scene(value).map(|frame| vec![frame]),
             Self::HueGradient => philips::gradient_frame(value).map(|frame| vec![frame]),
             Self::HueEffect => philips::effect_frames(value.as_str().unwrap_or_default()),
             Self::HueColorEffect => philips::effect_frames_for_color(value.as_str().unwrap_or_default(),true),
@@ -338,7 +341,7 @@ impl Command {
     /// The state the command leaves behind, if any
     pub fn state_after(&self, value: &Json) -> Option<Json> {
         match self {
-            Self::Identify | Self::StandardEffect | Self::StandardColorEffect | Self::HueGradient => None,
+            Self::Identify | Self::StandardEffect | Self::StandardColorEffect | Self::HueGradient | Self::HueGradientScene => None,
             Self::HueEffect | Self::HueColorEffect => philips::effect_state(value.as_str().unwrap_or_default()).map(|s| json!(s)),
         }
     }
