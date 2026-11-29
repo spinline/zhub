@@ -41,6 +41,10 @@ impl Scale {
         cluster: u16,
         raw: i64,
     ) -> Option<f64> {
+        Some(raw as f64 * self.factor(device, endpoint, cluster)?)
+    }
+
+    pub(crate) fn factor(self, device: &Device, endpoint: u8, cluster: u16) -> Option<f64> {
         let (multiplier, divisor) = match self {
             Self::Fixed {
                 multiplier,
@@ -61,7 +65,7 @@ impl Scale {
         if multiplier == 0 || divisor == 0 {
             return None;
         }
-        Some(raw as f64 * (f64::from(multiplier) / f64::from(divisor)))
+        Some(f64::from(multiplier) / f64::from(divisor))
     }
 }
 
@@ -87,6 +91,8 @@ pub(super) struct Measurement {
     pub endpoint: Option<u8>,
     pub fixed: Option<Ratio>,
     pub report: Option<Report>,
+    /// Threshold before applying the device's wire-to-display ratio.
+    pub scaled_report_change: Option<f64>,
 }
 
 impl Measurement {
@@ -171,7 +177,7 @@ impl Measurement {
                 cluster,
                 attr,
                 ty,
-                Conv::Meter(scale),
+                Conv::Meter { scale, report_change: self.scaled_report_change },
                 Write::No,
                 self.report,
             ),
@@ -181,9 +187,39 @@ impl Measurement {
     }
 }
 
+/// Returns the Zigbee analog reporting change in wire units. Use truncation,
+/// matching ZCL integer serialization, and skip requests that do not fit.
+pub(crate) fn report_change(
+    device: &Device, endpoint: u8, cluster: u16, ty: u8, conv: &Conv, raw_default: u64,
+) -> Option<u64> {
+    let Conv::Meter { scale, report_change: Some(change) } = conv else { return Some(raw_default); };
+    let wire = (*change / scale.factor(device, endpoint, cluster)?).trunc();
+    if !wire.is_finite() || !(0.0..i64::MAX as f64).contains(&wire) {
+        return None;
+    }
+    let wire = wire as i64;
+    crate::zcl::encode_int(ty, wire).map(|_| wire as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scales_report_changes_and_rejects_unknown_or_unrepresentable_thresholds() {
+        let cluster = cluster::ELECTRICAL_MEASUREMENT;
+        let mut device = Device::new("00:00:00:00:00:00:00:00".into(), 1);
+        let conv = Conv::Meter {
+            scale: Scale::Attributes { multiplier: 0x604, divisor: 0x605 },
+            report_change: Some(5.0),
+        };
+        let change = |device: &Device, ty| report_change(device, 1, cluster, ty, &conv, 0);
+        assert_eq!(change(&device, types::INT16), None);
+        device.metering_factors.insert(factor_key(1, cluster, 0x604), 2);
+        device.metering_factors.insert(factor_key(1, cluster, 0x605), 100);
+        assert_eq!(change(&device, types::INT16), Some(250));
+        assert_eq!(change(&device, types::INT8), None);
+    }
 
     #[test]
     fn scales_are_endpoint_local_and_zero_never_yields_measurements() {

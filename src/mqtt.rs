@@ -458,7 +458,7 @@ impl Bridge {
                 }
                 self.publish_bridge_lists(&devices).await;
             }
-            Event::Action { ieee, name, action, .. } => {
+            Event::Action { ieee, name, action, action_group, .. } => {
                 self.publish(&format!("{}/{}/action", self.base(), topic_name(&name)), action.clone(), false).await;
                 // Zigbee2MQTT also puts the action into a state message; not retained, so the
                 // press is not replayed
@@ -467,6 +467,7 @@ impl Bridge {
                 {
                     let mut payload = device_payload(&view);
                     payload["action"] = json!(action);
+                    if let Some(group) = action_group { payload["action_group"] = json!(group); }
                     self.publish(topic, payload.to_string(), false).await;
                 }
             }
@@ -866,7 +867,7 @@ fn device_discovery(view: &DeviceView, cfg: &MqttSettings, state_topic: &str) ->
             Place::Card | Place::Hidden => {}
         }
         match (&f.kind, f.access, &f.source) {
-            (_, _, Source::Actions(_)) => {
+            (_, _, Source::Actions(_) | Source::RemoteOnOff(_)) => {
                 let Kind::Enum { values } = &f.kind else { continue };
                 for action in values.iter() {
                     let mut trigger = Map::new();
@@ -1064,10 +1065,15 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
         let mut expose = match &f.kind {
             Kind::Numeric { .. } => numeric(f, f.key.as_str()),
             Kind::Binary => {
-                if let Some(endpoint) = relay_channel(f.key.as_str()) && f.access == Access::ReadWrite {
+                let endpoint = if f.endpoint.is_some() && matches!(f.source, Source::Attr { write: crate::devices::Write::OnOff, .. }) {
+                    f.key.strip_prefix("state_")
+                } else {
+                    relay_channel(f.key.as_str())
+                };
+                if let Some(endpoint) = endpoint && f.access == Access::ReadWrite {
                     out.push(json!({"type": "switch", "endpoint": endpoint, "features": [{
                         "type": "binary", "name": "state", "property": f.key, "label": f.label,
-                        "access": 3, "value_on": "ON", "value_off": "OFF",
+                        "access": if matches!(&f.source, Source::Attr { .. }) { 7 } else { 3 }, "value_on": "ON", "value_off": "OFF",
                     }]}));
                     continue;
                 }
@@ -1098,6 +1104,12 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
         };
         if !f.description.is_empty() {
             expose["description"] = json!(f.description);
+        }
+        if matches!(f.source, Source::Attr { .. }) && f.endpoint.is_some() && f.access == Access::ReadWrite
+            && let Some(endpoint) = f.key.strip_prefix("power_on_behavior_")
+        {
+            expose["name"] = json!("power_on_behavior");
+            expose["endpoint"] = json!(endpoint);
         }
         if matches!(f.source, Source::Tuya { .. }) && f.access == Access::ReadWrite {
             if let Some((name, endpoint)) = relay_option(f.key.as_str()) {
@@ -1475,7 +1487,26 @@ async fn run_light(hub: &Arc<Hub>, target: &Option<&DeviceView>, group: &Option<
 }
 
 /// Zigbee2MQTT's names and words for the hub's other features
-pub(crate) fn translate_rest(command: Map<String, Json>, device: Option<&Device>) -> Vec<(String, anyhow::Result<Json>)> {
+pub(crate) fn translate_rest(mut command: Map<String, Json>, device: Option<&Device>) -> Vec<(String, anyhow::Result<Json>)> {
+    if let Some(device) = device
+        && command.keys().any(|key| key.starts_with("on_time_") || key.starts_with("off_wait_time_"))
+    {
+        for feature in crate::devices::feature_snapshot(device).iter() {
+            if feature.endpoint.is_none() || !matches!(feature.source, Source::Attr { write: crate::devices::Write::OnOff, .. }) {
+                continue;
+            }
+            let Some(channel) = feature.key.strip_prefix("state_") else { continue; };
+            if !command.contains_key(feature.key.as_str()) { continue; }
+            let options: Vec<_> = ["on_time","off_wait_time"].into_iter()
+                .filter_map(|key| command.remove(&format!("{key}_{channel}")).map(|value| (key.to_owned(), value)))
+                .collect();
+            if !options.is_empty() {
+                let state = command.get_mut(feature.key.as_str()).expect("relay state is present");
+                let value = std::mem::take(state);
+                *state = Json::Object(Map::from_iter(options.into_iter().chain([("state".into(), value)])));
+            }
+        }
+    }
     // Zigbee2MQTT's weekly_schedule_<day> keys become one schedule write, so the days that
     // share a schedule go out in one command (as Zigbee2MQTT batches them). The hub checks
     // the device's own limits; here only the text form is read.

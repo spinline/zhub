@@ -81,7 +81,7 @@ impl Compatibility {
         let minimum = version(&self.minimum_zhub_version).context("invalid minimum Zhub version")?;
         ensure!(minimum <= version(env!("CARGO_PKG_VERSION")).expect("numeric Zhub version"),
             "catalog requires Zhub {}", self.minimum_zhub_version);
-        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1")),
+        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1")),
             "catalog requires an unsupported capability");
         Ok(())
     }
@@ -114,6 +114,7 @@ struct LoadedProfile {
     definition: Shared<Definition>,
     revision: [u8; 32],
     query_on_announce: bool,
+    skip_default_response: bool,
     tuya_endpoint: Option<u8>,
     mqtt_on_off: Vec<Shared<str>>,
 }
@@ -131,6 +132,8 @@ struct Profile {
     tuya_time_since_2000: bool,
     #[serde(default)]
     query_on_announce: bool,
+    #[serde(default)]
+    skip_default_response: bool,
     tuya_endpoint: Option<u8>,
     #[serde(default)]
     binds: Vec<u16>,
@@ -367,11 +370,14 @@ impl Profile {
     }
 
     fn compile(self) -> LoadedProfile {
-        let mqtt_on_off = self.features.iter().filter(|field| field.mqtt_on_off)
+        let mut mqtt_on_off: Vec<_> = self.features.iter().filter(|field| field.mqtt_on_off)
             .map(|field| Shared::owned(field.key.clone())).collect();
         let mut features: Vec<_> = self.features.into_iter().map(Field::compile).collect();
         if self.identify { features.push(super::common::IDENTIFY.clone()); }
         for extension in &self.extends { extension.append(&mut features); }
+        mqtt_on_off.extend(features.iter().filter(|feature| feature.endpoint.is_some()
+            && matches!(feature.source, Source::Attr { write: Write::OnOff, .. }))
+            .map(|feature| feature.key.clone()));
         LoadedProfile {
             model: None,
             manufacturer: None,
@@ -388,6 +394,7 @@ impl Profile {
                 tuya_time_since_2000: self.tuya_time_since_2000,
             })),
             query_on_announce: self.query_on_announce,
+            skip_default_response: self.skip_default_response,
             tuya_endpoint: self.tuya_endpoint,
             mqtt_on_off,
         }
@@ -1048,6 +1055,10 @@ pub(super) fn definition(device: &Device) -> Option<Shared<Definition>> {
 
 pub(crate) fn query_on_announce(device: &Device) -> bool {
     profile(device).is_some_and(|profile| profile.query_on_announce)
+}
+
+pub(crate) fn skip_default_response(device: &Device) -> bool {
+    profile(device).is_some_and(|profile| profile.skip_default_response)
 }
 
 pub(crate) fn tuya_endpoint(device: &Device) -> Option<u8> {

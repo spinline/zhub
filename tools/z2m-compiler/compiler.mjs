@@ -6,24 +6,24 @@ import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { convertTuyaDefinition, importProfiles, ts } from "../tuya-catalog/import.mjs";
-import { literal, property, standardProfile } from "./standard.mjs";
-import { sourceConstants } from "./static.mjs";
+import { property, standardProfile } from "./standard.mjs";
+import { sourceConstants, staticResolver } from "./static.mjs";
 import { pack } from "./pack.mjs";
 
 const key = ({model, manufacturer}) => JSON.stringify([model, manufacturer ?? null]);
 const scalar = value => typeof value === "string" && value.length > 0;
 
-function identities(node) {
+function identities(node, value) {
   const fingerprints = property(node, "fingerprint");
   const models = property(node, "zigbeeModel");
   const results = [];
   if (fingerprints && ts.isCallExpression(fingerprints) && fingerprints.expression.getText() === "tuya.fingerprint") {
-    const [model, manufacturers] = fingerprints.arguments.map(literal);
+    const [model, manufacturers] = fingerprints.arguments.map(item => value(item));
     if (!scalar(model) || !Array.isArray(manufacturers) || !manufacturers.every(scalar) || fingerprints.arguments.length !== 2)
       throw new Error("nonliteral Tuya fingerprint");
     results.push(...manufacturers.map(manufacturer => ({ model, manufacturer })));
   } else if (fingerprints) {
-    const values = literal(fingerprints);
+    const values = value(fingerprints);
     if (!Array.isArray(values)) throw new Error("nonliteral fingerprints");
     for (const value of values) {
       if (!scalar(value?.modelID) || (value.manufacturerName !== undefined && !scalar(value.manufacturerName))
@@ -34,7 +34,7 @@ function identities(node) {
     }
   }
   if (models) {
-    const values = literal(models);
+    const values = value(models);
     if (!Array.isArray(values) || !values.every(scalar)) throw new Error("nonliteral zigbeeModel");
     results.push(...values.map(model => ({ model })));
   }
@@ -64,10 +64,14 @@ export function compile(sources, manual) {
         && (property(node, "extend") || property(node, "exposes") || property(node, "zigbeeModel") || property(node, "fingerprint"))) {
         definitionCount++;
         const label = property(node, "model").getText().slice(0, 100);
+        let parent = node.parent;
+        while (parent && !ts.isFunctionLike(parent) && !ts.isBlock(parent)) parent = parent.parent;
+        const constants = parent ? undefined : moduleScope;
+        const value = staticResolver(constants).value;
         let vendor = "(dynamic)";
-        try { vendor = literal(property(node, "vendor")); } catch { /* counted separately */ }
+        try { vendor = value(property(node, "vendor")); } catch { /* counted separately */ }
         let selected;
-        try { selected = identities(node); }
+        try { selected = identities(node, value); }
         catch (error) {
           const fingerprints = property(node, "fingerprint");
           if (fingerprints && ts.isArrayLiteralExpression(fingerprints)) {
@@ -88,9 +92,7 @@ export function compile(sources, manual) {
             continue;
           }
           const group = candidates.get(id) ?? [];
-          let parent = node.parent;
-          while (parent && !ts.isFunctionLike(parent) && !ts.isBlock(parent)) parent = parent.parent;
-          group.push({row, node, modernAliases, constants: parent ? undefined : moduleScope});
+          group.push({row, node, modernAliases, constants});
           candidates.set(id, group);
         }
         return;
@@ -109,12 +111,13 @@ export function compile(sources, manual) {
     try {
       const f = property(node, "fingerprint");
       const tuya = f && ts.isCallExpression(f) && f.expression.getText() === "tuya.fingerprint";
+      const value = staticResolver(constants).value;
       const profile = tuya
         ? convertTuyaDefinition(node, row.manufacturer, row.model)
         : {
             model: row.model, manufacturer: row.manufacturer,
-            vendor: literal(property(node, "vendor")), name: literal(property(node, "model")),
-            description: literal(property(node, "description")),
+            vendor: value(property(node, "vendor")), name: value(property(node, "model")),
+            description: value(property(node, "description")),
             ...standardProfile(node, modernAliases, constants),
           };
       if (![profile.vendor ?? "Tuya", profile.name, profile.description].every(scalar)) throw new Error("invalid profile metadata");
@@ -184,7 +187,7 @@ function catalogVersion(revision) {
   if (!/^[a-f0-9]{40}$/.test(revision)) throw new Error("invalid upstream revision");
   const hash = createHash("sha256");
   for (const file of ["tools/z2m-compiler/compiler.mjs", "tools/z2m-compiler/standard.mjs", "tools/z2m-compiler/static.mjs",
-    "tools/z2m-compiler/pack.mjs", "tools/tuya-catalog/import.mjs", "src/devices/native_extend.rs", "src/devices/transform.rs", "src/devices/meter.rs", "src/devices/common.rs",
+    "tools/z2m-compiler/pack.mjs", "tools/tuya-catalog/import.mjs", "src/devices/native_extend.rs", "src/devices/transform.rs", "src/devices/meter.rs", "src/devices/remote.rs", "src/devices/common.rs",
     "profiles/catalog.json", "profiles/default.json", "profiles/sonoff.json"]) {
     const body = readFileSync(new URL(`../../${file}`, import.meta.url));
     hash.update(`${file}:${body.length}:`).update(body);
@@ -202,7 +205,7 @@ function main([action, ...args]) {
   if (license !== "MIT") throw new Error(`upstream license requires review: ${license}`);
   const version = catalogVersion(revision);
   const metadata = {version, source_commit: revision, license, compiler_revision: version.split("-").at(-1),
-    compatibility: {schema_version:2, minimum_zhub_version:"0.1.1", required_capabilities:["declarative_encode_v1","attribute_endpoints_v1","electricity_meter_v1","ias_zone_v1"]}};
+    compatibility: {schema_version:2, minimum_zhub_version:"0.1.2", required_capabilities:["declarative_encode_v1","attribute_endpoints_v1","electricity_meter_v1","ias_zone_v1","scaled_meter_reporting_v1","relay_bank_v1","remote_on_off_v1"]}};
   const manual = ["catalog", "default", "sonoff"].map(name =>
     JSON.parse(readFileSync(new URL(`../../profiles/${name}.json`, import.meta.url), "utf8")).profiles);
   const sources = sourceFiles(join(checkout, "src/devices")).map(path =>

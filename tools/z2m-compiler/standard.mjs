@@ -71,14 +71,42 @@ function batteryFeatures(args) {
   return fields;
 }
 
-function switchFeatures(args) {
-  check(args && Object.keys(args).every(key => ["powerOnBehavior", "configureReporting", "description"].includes(key)),
+function switchFeatures(args, endpoints) {
+  check(args && Object.keys(args).every(key => ["powerOnBehavior", "configureReporting", "description", "endpointNames"].includes(key)),
     "unsupported onOff option");
   const {powerOnBehavior = true, configureReporting = true, description = "On/off state of this switch"} = args;
   check(typeof powerOnBehavior === "boolean" && typeof configureReporting === "boolean" && typeof description === "string",
     "invalid onOff option");
-  return {type:"on_off", power_on_behavior:powerOnBehavior, description,
+  const settings = {power_on_behavior:powerOnBehavior, description,
     report:configureReporting ? {min:0,max:65000,change:1} : undefined};
+  if (!endpoints) {
+    check(args.endpointNames === undefined, "relay endpoint names require a map");
+    return {type:"on_off", ...settings};
+  }
+  const names = args.endpointNames;
+  check(Array.isArray(names) && names.length > 0 && new Set(names).size === names.length &&
+    names.every(name => typeof name === "string" && name.length <= 24 && Object.hasOwn(endpoints,name)),
+    "multi-channel relay needs known endpoint names");
+  return {type:"relay_bank", endpoints:Object.fromEntries(names.map(name=>[name,endpoints[name]])), ...settings};
+}
+
+function onOffRemote(args, endpoints) {
+  const {commands=["on","off","toggle"],bind=true,endpointNames} = args;
+  check(Object.keys(args).every(key=>["commands","bind","endpointNames"].includes(key)) &&
+    typeof bind === "boolean" && Array.isArray(commands) && commands.length &&
+    new Set(commands).size === commands.length && commands.every(command=>["on","off","toggle"].includes(command)),
+    "invalid remote commands");
+  let mapping;
+  if (endpoints) {
+    check(Array.isArray(endpointNames) && endpointNames.length && new Set(endpointNames).size === endpointNames.length &&
+      endpointNames.length === Object.keys(endpoints).length &&
+      endpointNames.every(name=>typeof name === "string" && name.length <= 24 && Object.hasOwn(endpoints,name)),
+      "remote needs matching named endpoint map");
+    mapping = Object.fromEntries(endpointNames.map(name=>[name,endpoints[name]]));
+  } else {
+    check(endpointNames === undefined, "remote endpoint names require a map");
+  }
+  return {type:"remote_on_off",commands,bind,endpoints:mapping};
 }
 
 function occupancyFeatures(args) {
@@ -139,20 +167,35 @@ function electricityExtend(args) {
   const keys = ["cluster", "configureReporting", "power", "voltage", "current", "energy", "acFrequency", "powerFactor"];
   check(Object.keys(args).every(key => keys.includes(key)), "unsupported electricityMeter options");
   const {cluster="both",configureReporting=true,power,voltage,current,energy,acFrequency=false,powerFactor=false} = args;
-  check(configureReporting === false, "electricityMeter needs scaled automatic reporting");
+  check(typeof configureReporting === "boolean", "invalid electricityMeter reporting flag");
   check(["both","electrical","metering"].includes(cluster), "unknown electricityMeter cluster");
-  check([power,voltage,current,energy].every(value => value === undefined || value === false) &&
-    [acFrequency,powerFactor].every(value => typeof value === "boolean"),
-    "electricityMeter fixed or custom scaling requires review");
   check(cluster !== "metering" || power === false, "metering demand power requires a dedicated mapping");
   const measurements = [];
-  if (cluster !== "metering") {
-    for (const [quantity,value] of [["power",power],["voltage",voltage],["current",current],
-      ["ac_frequency",acFrequency],["power_factor",powerFactor]]) {
-      if (value !== false) measurements.push({quantity});
-    }
+  function add(quantity, setting, change) {
+    if (setting === false) return;
+    const options = setting === undefined || setting === true ? {} : setting;
+    check(options && typeof options === "object" && !Array.isArray(options) &&
+      Object.keys(options).every(key => ["multiplier","divisor","min","max","change"].includes(key)), "unsupported meter quantity option");
+    const {multiplier, divisor, min="10_SECONDS", max="MAX", change:rawChange} = options;
+    const forced = multiplier !== undefined || divisor !== undefined;
+    check(!forced || configureReporting && quantity !== "power_factor" &&
+      [multiplier ?? 1, divisor ?? 1].every(v=>Number.isInteger(v) && v > 0 && v <= 0xffffff),
+      "invalid fixed electricityMeter scaling");
+    const report = configureReporting ? reporting({min,max,change:rawChange ?? (quantity === "power_factor" ? change : 0)}) : undefined;
+    measurements.push({quantity,
+      ...(forced && {fixed:{multiplier:multiplier ?? 1,divisor:divisor ?? 1}}),
+      ...(report && {report}),
+      ...(report && rawChange === undefined && quantity !== "power_factor" && {scaled_report_change:change}),
+    });
   }
-  if (cluster !== "electrical" && energy !== false) measurements.push({quantity:"energy"});
+  if (cluster !== "metering") {
+    add("power", power, 5);
+    add("current", current, 0.05);
+    add("ac_frequency", acFrequency, 1);
+    add("power_factor", powerFactor, 10);
+    add("voltage", voltage, 5);
+  }
+  if (cluster !== "electrical") add("energy", energy, 0.1);
   check(measurements.length > 0, "empty electricityMeter");
   return {type:"electricity_meter",measurements};
 }
@@ -162,7 +205,7 @@ export function standardProfile(definition, aliases, constants) {
   const allowed = new Set(["model", "vendor", "description", "fingerprint", "zigbeeModel", "extend"]);
   check(definition.properties.every(p => ts.isPropertyAssignment(p) && allowed.delete(p.name.text)), "custom definition field needs native review");
   const resolver = staticResolver(constants);
-  let identify = false, card = "sensor";
+  let identify = false, skipDefaultResponse = false, card = "sensor";
   const native = [];
   const parsed = resolver.extensions(extensions).map(({node:extension, scope}) => {
     check(ts.isCallExpression(extension) && extension.arguments.length <= 1, "unsupported Modern Extend expression");
@@ -188,6 +231,11 @@ export function standardProfile(definition, aliases, constants) {
   }
   const features = parsed.flatMap(([extensionName,input]) => {
     if (extensionName === "deviceEndpoints") return [];
+    if (extensionName === "skipDefaultResponse") {
+      check(!skipDefaultResponse && Object.keys(input).length === 0, "invalid skipDefaultResponse extension");
+      skipDefaultResponse = true;
+      return [];
+    }
     if (extensionName === "iasZoneAlarm") {
       native.push(iasZone(input));
       return [];
@@ -197,9 +245,14 @@ export function standardProfile(definition, aliases, constants) {
       return [];
     }
     if (extensionName === "battery") return batteryFeatures(input);
+    if (extensionName === "commandsOnOff") {
+      check(!native.some(extension=>extension.type === "remote_on_off"), "duplicate remote actions");
+      native.push(onOffRemote(input, endpoints?.endpoints));
+      return [];
+    }
     if (extensionName === "onOff") {
       card = "outlet";
-      native.push(switchFeatures(input));
+      native.push(switchFeatures(input, endpoints?.endpoints));
       return [];
     }
     if (extensionName === "light") {
@@ -273,8 +326,8 @@ export function standardProfile(definition, aliases, constants) {
     return names.map(name=>({...field,key:`${field.key}_${name}`,label:`${field.label} (${name})`,
       zcl:{...zcl,endpoint:endpoints.endpoints[name]}}));
   });
-  check(!endpoints || native.length === 0, "native commands with endpoints need an explicit mapping");
+  check(!endpoints || native.every(extension=>["relay_bank","remote_on_off"].includes(extension.type)), "native commands with endpoints need an explicit mapping");
   check((features.length || native.length) && new Set(features.map(feature => feature.key)).size === features.length,
     "missing or duplicate feature names");
-  return {card, features, ...(native.length && {extends:native})};
+  return {card, features, ...(native.length && {extends:native}), ...(skipDefaultResponse && {skip_default_response:true})};
 }

@@ -114,6 +114,46 @@ for (const profile of entries) {
     [0,-725,2143] : [0,5321,10000], profile.manufacturer, {generated:true,feature:selected.key});
 }
 
+const relayVendors = new Set();
+const relayFixtures = entries.flatMap(profile => {
+  const relay = profile.extends?.find(item=>item.type === "relay_bank");
+  if (!relay || relayVendors.has(profile.vendor)) return [];
+  const channels = Object.entries(relay.endpoints);
+  if (channels.length < 2) return [];
+  relayVendors.add(profile.vendor);
+  const [name, endpoint] = channels.at(-1);
+  return [{model:profile.model,manufacturer:profile.manufacturer,name,endpoint,powerOnBehavior:relay.power_on_behavior}];
+}).slice(0,4);
+for (const {model, manufacturer, name, endpoint} of relayFixtures)
+  attribute(model,0x0006,0,0x10,[0,1],manufacturer,{endpoint,generated:true,feature:`state_${name}`});
+
+for (const profile of entries.filter(p=>p.extends?.some(item=>item.type === "remote_on_off")).slice(0,4)) {
+  const remote = profile.extends.find(item=>item.type === "remote_on_off");
+  const endpoint = Object.values(remote.endpoints ?? {}).at(-1) ?? 1;
+  for (const [command,payload] of [[0,[]],[1,[]],[2,[]],[0x40,[0,0]]]) {
+    fixtures.push({name:`${profile.model}/remote/${command}`, model:profile.model,manufacturer:profile.manufacturer,
+      cluster:6,endpoint,group:command === 2 ? 18 : undefined,data:[0x01,1,command,...payload],generated:true,feature:"action"});
+  }
+}
+
+const meterVendors = new Set();
+const generatedMeters = entries.filter(profile => {
+  if (!profile.extends?.some(item=>item.type === "electricity_meter" &&
+    item.measurements.some(m=>m.quantity === "power" && m.scaled_report_change && !m.fixed)) ||
+    meterVendors.has(profile.vendor)) return false;
+  meterVendors.add(profile.vendor);
+  return true;
+}).slice(0,4);
+const meterFactors = {
+  0x0301:1,0x0302:100,0x0400:1,0x0401:10,0x0600:1,0x0601:10,0x0602:1,0x0603:1000,0x0604:2,0x0605:100,
+};
+for (const {model,manufacturer} of generatedMeters) {
+  const extra = {series:`meter:${model}/${manufacturer ?? ""}`,generated:true,feature:"power"};
+  attribute(model,0x0b04,0x0604,0x21,[2],manufacturer,extra);
+  attribute(model,0x0b04,0x0605,0x21,[100],manufacturer,extra);
+  attribute(model,0x0b04,0x050b,0x29,[-1250,350],manufacturer,extra);
+}
+
 const seriesAttrs = new Map();
 const seriesState = new Map();
 const endpointReference = () => reference.prepareDefinition({model:endpointModel,vendor:"Test",description:"Endpoint fixture",
@@ -145,14 +185,15 @@ async function runReference(fixture) {
   if (!mapped) throw new Error(`No Zigbee2MQTT definition for ${fixture.name}`);
   const wire = Buffer.from(fixture.data);
   const frame = Zcl.Frame.fromBuffer(fixture.cluster, Zcl.Header.fromBuffer(wire), wire, {});
-  const type = frame.command.name === "report" ? "attributeReport" : "commandDataResponse";
+  const type = frame.command.name === "report" ? "attributeReport" : fixture.cluster === 0xef00 ?
+    "commandDataResponse" : `command${frame.command.name[0].toUpperCase()}${frame.command.name.slice(1)}`;
   const data = type === "attributeReport" ? Object.fromEntries(frame.payload.map(item =>
     [Object.values(frame.cluster.attributes).find(attr => attr.ID === item.attrId)?.name ?? item.attrId, item.attrData])) : frame.payload;
   if (fixture.series && type === "attributeReport") {
     Object.assign(attributes, data);
     seriesAttrs.set(fixture.series, attributes);
   }
-  const msg = { device, endpoint, type, data, groupID: 0, cluster: frame.cluster.name,
+  const msg = { device, endpoint, type, data, groupID: fixture.group ?? 0, cluster: frame.cluster.name,
     meta: { zclTransactionSequenceNumber: frame.header.transactionSequenceNumber, rawData: wire } };
   const state = fixture.series ? {...seriesState.get(fixture.series)} : {};
   const converters = mapped.fromZigbee.filter(item => item.cluster === msg.cluster && item.type.includes(type));
@@ -206,6 +247,26 @@ for (const profile of entries) {
 }
 
 
+for (const {model, manufacturer, name, endpoint, powerOnBehavior} of relayFixtures) {
+  for (const [property, values] of [[`state_${name}`,["ON","OFF","TOGGLE"]], ...(powerOnBehavior ? [[`power_on_behavior_${name}`,["previous"]]] : [])]) {
+    for (const value of values) outbound.push({
+      name:`${model}/${property}/${value}`,model,manufacturer,endpoint,channel:name,clusters:[6],
+      message:{[property]:value},light:false,generated:true,
+    });
+  }
+  outbound.push({name:`${model}/timed_${name}`,model,manufacturer,endpoint,channel:name,clusters:[6],
+    message:{[`state_${name}`]:"ON",[`on_time_${name}`]:32.3,[`off_wait_time_${name}`]:0.5},light:false,generated:true});
+}
+
+for (const {model,manufacturer,extends:extensions} of generatedMeters) {
+  const meter = extensions.find(item=>item.type === "electricity_meter");
+  for (const cluster of [0x0b04, ...(meter.measurements.some(m=>m.quantity === "energy" && m.report) ? [0x0702] : [])]) {
+    outbound.push({name:`${model}/reporting_${cluster.toString(16)}`,model,manufacturer,endpoint:11,
+      clusters:[0,6,8,0x0b04,0x0702], message:{},light:false,generated:true,
+      reporting:meterFactors,reporting_cluster:cluster});
+  }
+}
+
 function framesOnly(result) {
   return result.rejected ? {rejected:true,frames:result.frames ?? []} : {frames:result.frames};
 }
@@ -225,7 +286,11 @@ async function outboundReference(fixture) {
   const endpoint = {
     constructor:{name:"Endpoint"}, ID:fixture.endpoint, inputClusters:fixture.clusters, outputClusters:[],
     getDevice:()=>device, supportsInputCluster:key=>fixture.clusters.includes(Zcl.Utils.getCluster(key,undefined,{}).ID),
+    supportsOutputCluster:()=>false,
+    getInputClusters:()=>fixture.clusters.map(cluster=>Zcl.Utils.getCluster(cluster,undefined,{})),
+    saveClusterAttributeKeyValue() {}, save() {},
     getClusterAttributeValue(cluster,key) {
+      if (fixture.reporting) return fixture.reporting[attrId(cluster,key)];
       return ({colorTempPhysicalMin:153,colorTempPhysicalMax:500,currentLevel:100,onLevel:255,onOff:1})[key];
     },
     async command(cluster,name,payload,options) { record(this.ID, Zcl.FrameType.SPECIFIC,cluster,name,payload,options); },
@@ -237,13 +302,21 @@ async function outboundReference(fixture) {
       }));
       record(this.ID, Zcl.FrameType.GLOBAL,cluster,"write",payload,options);
     },
+    async bind() {},
+    async configureReporting(cluster, fields) {
+      const attributes = Zcl.Utils.getCluster(cluster,undefined,{}).attributes;
+      record(this.ID, Zcl.FrameType.GLOBAL,cluster,"configReport",fields.map(field=>({
+        direction:0,attrId:attrId(cluster,field.attribute),dataType:attributes[field.attribute].type,
+        minRepIntval:field.minimumReportInterval,maxRepIntval:field.maximumReportInterval,repChange:field.reportableChange,
+      })));
+    },
     async read(cluster,attributes,options) {
-      record(this.ID, Zcl.FrameType.GLOBAL,cluster,"read",attributes.map(key=>({attrId:attrId(cluster,key)})),options);
+      if (!fixture.reporting) record(this.ID, Zcl.FrameType.GLOBAL,cluster,"read",attributes.map(key=>({attrId:attrId(cluster,key)})),options);
       return Object.fromEntries(attributes.map(key=>[key,this.getClusterAttributeValue(cluster,key)]));
     },
   };
   const device = { ieeeAddr:"0x00124b0000000001",modelID:fixture.model,manufacturerName:fixture.manufacturer,
-    type:"Router",endpoints:[endpoint],getEndpoint:()=>endpoint };
+    manufacturerID:0, powerSource:"Mains (single phase)", type:"Router",endpoints:[endpoint],getEndpoint:()=>endpoint, save() {} };
   let mapped;
   if (fixture.model === transformModel) {
     mapped = reference.prepareDefinition({model:transformModel,vendor:"Test",description:"Signed fixture",
@@ -260,11 +333,20 @@ async function outboundReference(fixture) {
     mapped = await reference.findByDevice(device);
   }
   if (!mapped) throw new Error(`Missing outbound Zigbee2MQTT definition: ${fixture.model}`);
-  const meta = {mapped,device,message:fixture.message,state:{state:"ON",brightness:100},options:{}};
+  if (fixture.reporting) {
+    if (!mapped.configure) throw new Error("Missing Zigbee2MQTT reporting setup");
+    await mapped.configure(device,{ID:1},mapped);
+    return {frames:frames.filter(frame=>frame.cluster === fixture.reporting_cluster)};
+  }
+  const alias = key => fixture.model === endpointModel ? key.replace(/_remote$/, "") :
+    fixture.channel && key.endsWith(`_${fixture.channel}`) ? key.slice(0,-fixture.channel.length-1) : key;
+  const meta = {mapped,device,
+    message:Object.fromEntries(Object.entries(fixture.message).map(([key,value])=>[alias(key),value])),
+    state:{state:"ON",brightness:100},options:{},endpoint_name:fixture.channel};
   const converters = new Set();
   try {
     for (const [property,value] of Object.entries(fixture.message)) {
-      const key = fixture.model === endpointModel ? property.replace(/_remote$/, "") : property;
+      const key = alias(property);
       if (key === "transition") continue;
       const converter = mapped.toZigbee.find(item=>item.convertSet && item.key?.includes(key)) ??
         (fixture.clusters.includes(0xef00) && mapped.toZigbee.find(item=>item.convertSet && !item.key));
@@ -328,7 +410,7 @@ try {
       reason = error.message;
     }
     outgoing.push({...fixture,expected:expected ?? null,actual,matched,reason});
-    if (!matched) console.error(fixture.name,{zigbee2mqtt:expected,zhub:actual});
+    if (!matched) console.error(fixture.name,{reason,zigbee2mqtt:expected,zhub:actual});
   }
   const fingerprint = fixture => JSON.stringify([fixture.model,fixture.manufacturer ?? null]);
   const tested = [...new Map([...comparisons,...outgoing].map(fixture=>[fingerprint(fixture),fixture])).values()];
@@ -339,7 +421,7 @@ try {
     return {model:fixture.model,manufacturer:fixture.manufacturer,
       inbound:incoming.length,outbound:sent.length,
       inbound_features:[...new Set(incoming.flatMap(row=>Object.keys(row.expected ?? {})))],
-      outbound_properties:[...new Set(sent.flatMap(row=>Object.keys(row.message)))],
+      outbound_properties:[...new Set(sent.flatMap(row=>row.reporting ? [`reporting_${row.reporting_cluster.toString(16)}`] : Object.keys(row.message)))],
     };
   });
   const testedKeys = new Set(tested.map(fingerprint));

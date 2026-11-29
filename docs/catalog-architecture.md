@@ -219,8 +219,25 @@ The `electricity_meter` module accepts power, voltage, current, energy,
 frequency and power factor measurements. Each can use a configured fixed
 ratio or the standard Zigbee scale attributes. Zhub reads scale attributes
 before reading measurements and retains valid factors by endpoint and cluster.
-Missing or zero factors never produce measurements. Automatic mapping of
-reporting thresholds that must be scaled at interview remains under review.
+Missing or zero factors never produce measurements. The meter module also
+reads factors before configuration when the reporting threshold is given in
+physical units. It converts the threshold to wire units and skips values
+without a valid scale or outside the ZCL data type. Explicit raw thresholds
+and fixed ratios are supported. The compiler handles single-phase AC and
+delivered energy. Metering instantaneous demand, DC and three-phase variants
+are still excluded from automatic conversion.
+
+The `relay_bank` module binds each state and power-on behavior property to an
+explicit endpoint. MQTT uses Zigbee2MQTT's `state_<channel>` property and
+suffixed timing keys for On with Timed Off. Named channels retain their MQTT
+names and route their reports and commands independently. The supported
+default-response quirk is carried as device metadata.
+
+The `remote_on_off` module binds the On/Off client cluster on the declared
+endpoints. It publishes standard On, Off, Toggle and Off with Effect as
+button actions with the source endpoint suffix and APS action group, when
+present. Level and color remotes with additional converter rules remain
+outside automatic conversion. Catalogs using these options require Zhub 0.1.2.
 
 The `ias_zone` module maps basic alarm, tamper and battery bitmap flags to
 Zigbee2MQTT property names, including inverted contact alarms. Timer-based

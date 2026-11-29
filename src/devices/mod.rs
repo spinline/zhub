@@ -11,6 +11,7 @@ pub mod common;
 mod native_extend;
 mod transform;
 pub(crate) mod meter;
+mod remote;
 pub mod philips;
 #[cfg(test)]
 mod sonoff;
@@ -172,7 +173,7 @@ pub enum Conv {
     /// Battery in half-percent units; 0xFF means unknown
     BatteryHalfPercent,
     Illuminance,
-    Meter(meter::Scale),
+    Meter { scale: meter::Scale, report_change: Option<f64> },
     Transform {
         decode: std::sync::Arc<[transform::Operation]>,
         encode: Option<std::sync::Arc<[transform::EncodeOperation]>>,
@@ -204,7 +205,7 @@ impl Conv {
                 _ => None,
             },
             Self::Transform { ref decode, .. } => transform::decode(decode, raw).map(|value| json!(value)),
-            Self::Meter(_) | Self::Text => None,
+            Self::Meter { .. } | Self::Text => None,
         }
     }
 
@@ -239,7 +240,7 @@ impl Conv {
             }
             Self::Transform { encode: Some(ref operations), .. } =>
                 transform::encode(operations, value.as_f64().context("expected a number")?),
-            Self::Meter(_) | Self::Bit(_) | Self::InvertedBit(_) | Self::BatteryHalfPercent | Self::Illuminance | Self::Transform { encode: None, .. } | Self::Text => bail!("this feature is read-only"),
+            Self::Meter { .. } | Self::Bit(_) | Self::InvertedBit(_) | Self::BatteryHalfPercent | Self::Illuminance | Self::Transform { encode: None, .. } | Self::Text => bail!("this feature is read-only"),
         }
     }
 }
@@ -403,6 +404,7 @@ pub enum Source {
     Command(Command),
     /// Commands the device sends; the last one is kept as the feature's value
     Actions(&'static [Action]),
+    RemoteOnOff(std::sync::Arc<remote::OnOffRemote>),
     /// ZCL Thermostat Set/Get Weekly Schedule
     ThermostatSchedule,
 }
@@ -414,7 +416,7 @@ impl Source {
             Self::Tuya { conv, .. } => matches!(conv, Conv::Number { .. } | Conv::Bool { .. } | Conv::Enum(_) | Conv::CatalogEnum(_) | Conv::Transform { encode: Some(_), .. }),
             Self::TuyaSchedule { .. } | Self::ThermostatSchedule => true,
             Self::Command(_) => return Access::Write,
-            Self::Actions(_) => false,
+            Self::Actions(_) | Self::RemoteOnOff(_) => false,
         };
         if writable { Access::ReadWrite } else { Access::Read }
     }
@@ -422,7 +424,7 @@ impl Source {
     const fn conv(&self) -> Option<&Conv> {
         match self {
             Self::Attr { conv, .. } | Self::Tuya { conv, .. } => Some(conv),
-            Self::TuyaSchedule { .. } | Self::Command(_) | Self::Actions(_) | Self::ThermostatSchedule => None,
+            Self::TuyaSchedule { .. } | Self::Command(_) | Self::Actions(_) | Self::RemoteOnOff(_) | Self::ThermostatSchedule => None,
         }
     }
 }

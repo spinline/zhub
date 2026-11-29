@@ -105,3 +105,35 @@ test("resolves nested static helpers and constants while rejecting dynamic mutat
   const cyclic = source.replace("150 + 3", "MIN");
   assert.equal(compile(definitions(cyclic), []).profiles.length, 0);
 });
+
+test("preserves bounded meter reporting, endpoint names and default-response quirks", () => {
+  const result = compile(definitions(`
+    import * as m from "./modernExtend";
+    const channels = {top:16,bottom:17};
+    const defaults = {configureReporting:false};
+    const ids = {relay:["R"]};
+    function build(options = defaults) {
+      return [m.deviceEndpoints({endpoints:channels}),
+        m.onOff({...options, endpointNames:["top","bottom"]}), m.skipDefaultResponse()];
+    }
+    const definitions = [
+      {zigbeeModel:ids.relay, model:"Relay", vendor:"Test", description:"Two channels", extend:build()},
+      {zigbeeModel:["M"], model:"Meter", vendor:"Test", description:"Meter",
+        extend:[m.electricityMeter({cluster:"electrical",voltage:false,power:{divisor:10}})]},
+      {zigbeeModel:["C"], model:"Control", vendor:"Test", description:"Remote",
+        extend:[m.deviceEndpoints({endpoints:channels}),m.commandsOnOff({endpointNames:["top","bottom"],commands:["off"]})]},
+      {zigbeeModel:["UNKNOWN"], model:"Unknown", vendor:"Test", description:"Unknown relay",
+        extend:[m.deviceEndpoints({endpoints:channels}),m.onOff({endpointNames:["invalid"]})]},
+    ];
+  `), []);
+  assert.equal(result.profiles.length, 3);
+  assert.equal(result.profiles[0].skip_default_response, true);
+  assert.deepEqual(result.profiles[0].extends[0].endpoints, {top:16,bottom:17});
+  assert.equal(result.profiles[0].extends[0].report, undefined);
+  const [power,current] = result.profiles[1].extends[0].measurements;
+  assert.deepEqual(power.fixed, {multiplier:1,divisor:10});
+  assert.equal(power.scaled_report_change, 5);
+  assert.equal(current.scaled_report_change, 0.05);
+  assert.deepEqual(result.profiles[2].extends[0], {type:"remote_on_off",commands:["off"],bind:true,endpoints:{top:16,bottom:17}});
+  assert.match(result.definitions[3].reason, /known endpoint names/);
+});

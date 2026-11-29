@@ -195,7 +195,7 @@ pub fn plan(message: &Map<String, Json>, target: &Target, memory: &Memory) -> Pl
 }
 
 /// `on_off`: plain On, Off, Toggle, or On with Timed Off
-fn on_off(message: &Map<String, Json>, target: &Target) -> Result<Part> {
+pub(crate) fn on_off(message: &Map<String, Json>, target: &Target) -> Result<Part> {
     let state = message.get("state").and_then(Json::as_str).map(str::to_ascii_lowercase);
     let Some(state) = state.filter(|s| ["on", "off", "toggle"].contains(&s.as_str())) else {
         bail!("state: expected ON, OFF or TOGGLE, got {}", message.get("state").unwrap_or(&Json::Null));

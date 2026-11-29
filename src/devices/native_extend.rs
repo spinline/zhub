@@ -16,6 +16,13 @@ pub(super) enum NativeExtend {
         description: Option<String>,
         report: Option<Report>,
     },
+    RelayBank {
+        endpoints: std::collections::BTreeMap<String, u8>,
+        #[serde(default)]
+        power_on_behavior: bool,
+        description: Option<String>,
+        report: Option<Report>,
+    },
     Light {
         #[serde(default)]
         brightness: bool,
@@ -54,6 +61,7 @@ pub(super) enum NativeExtend {
     ElectricityMeter {
         measurements: Vec<super::meter::Measurement>,
     },
+    RemoteOnOff(super::remote::OnOffRemote),
     Identify,
 }
 
@@ -133,6 +141,18 @@ impl NativeExtend {
                 *report,
                 description.as_deref(),
             ),
+            Self::RelayBank { endpoints, power_on_behavior, description, report } => {
+                for (name, &endpoint) in endpoints {
+                    let start = features.len();
+                    append_switch(features, *power_on_behavior, *report, description.as_deref());
+                    for feature in &mut features[start..] {
+                        let key = if feature.key == "on" { "state" } else { feature.key.as_str() };
+                        feature.key = Shared::owned(format!("{key}_{name}"));
+                        feature.label = Shared::owned(format!("{} ({name})", feature.label));
+                        feature.endpoint = Some(endpoint);
+                    }
+                }
+            }
             Self::Light {
                 brightness,
                 effect,
@@ -272,11 +292,13 @@ impl NativeExtend {
             Self::ElectricityMeter { measurements } => {
                 features.extend(measurements.iter().map(super::meter::Measurement::feature))
             }
+            Self::RemoteOnOff(remote) => features.push(remote.feature()),
             Self::Identify => features.push(common::IDENTIFY),
         }
     }
 
     pub(super) fn validate(&self) -> Result<()> {
+        if let Self::RemoteOnOff(remote) = self { remote.validate()?; }
         if let Self::IasZone {
             zone_type,
             flags,
@@ -313,12 +335,28 @@ impl NativeExtend {
                 "invalid IAS endpoint"
             );
         }
+        if let Self::RelayBank { endpoints, description, .. } = self {
+            let mut ids = std::collections::BTreeSet::new();
+            ensure!(
+                (1..=12).contains(&endpoints.len()) && endpoints.iter().all(|(name, &id)| {
+                    (1..=24).contains(&name.len()) && name.as_bytes()[0].is_ascii_alphanumeric()
+                        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                        && (1..=240).contains(&id) && ids.insert(id)
+                }),
+                "invalid relay endpoint mapping"
+            );
+            ensure!(description.as_ref().is_none_or(|text| !text.trim().is_empty()), "invalid relay description");
+        }
         if let Self::ElectricityMeter { measurements } = self {
             ensure!(
                 (1..=6).contains(&measurements.len()),
                 "electricity meter requires one to six measurements"
             );
             for measurement in measurements {
+                ensure!(
+                    measurement.scaled_report_change.is_none_or(|change| change.is_finite() && change >= 0.0 && measurement.report.is_some()),
+                    "invalid scaled meter reporting"
+                );
                 ensure!(
                     measurement
                         .endpoint

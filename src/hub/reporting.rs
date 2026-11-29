@@ -106,10 +106,11 @@ pub(super) fn reporting_fields(
         }
         let endpoint = feature.attribute_endpoint(device, cluster)?;
         let scale = zcl::is_analog(ty).then(|| match conv {
-            devices::Conv::Number { divisor, .. } => *divisor,
-            devices::Conv::BatteryHalfPercent => 2.0,
-            _ => 1.0,
-        });
+            devices::Conv::Number { divisor, .. } => Some(*divisor),
+            devices::Conv::BatteryHalfPercent => Some(2.0),
+            devices::Conv::Meter { scale, .. } => scale.factor(device, endpoint, cluster).map(f64::recip),
+            _ => Some(1.0),
+        }).flatten();
         Some(json!({
             "key": feature.key, "label": feature.label, "endpoint": endpoint, "scale": scale, "kind": feature.kind,
             "configuration": device.active_reporting.get(feature.key.as_str()),
@@ -377,9 +378,11 @@ impl Hub {
         ieee: &str,
         request: ReportingRequest,
     ) -> Result<ReportingWriteResult> {
-        let (device, _, feature) = self.reporting_feature(ieee, &request.key)?;
+        let (device, endpoint, feature) = self.reporting_feature(ieee, &request.key)?;
         let Source::Attr {
+            cluster,
             ty,
+            ref conv,
             report: Some(defaults),
             ..
         } = feature.source
@@ -387,14 +390,15 @@ impl Hub {
             unreachable!()
         };
         let initial = device.initial_reporting.get(feature.key.as_str()).copied();
-        let config = request
-            .configuration
-            .or(initial)
-            .unwrap_or(ReportingIntervals {
+        let config = match request.configuration.or(initial) {
+            Some(configuration) => configuration,
+            None => ReportingIntervals {
                 minimum_report_interval: defaults.min,
                 maximum_report_interval: defaults.max,
-                reportable_change: defaults.change,
-            });
+                reportable_change: devices::meter::report_change(&device, endpoint, cluster, ty, conv, defaults.change)
+                    .context("meter scale is unavailable or the reporting threshold is out of range")?,
+            },
+        };
         if config.maximum_report_interval != 0
             && config.maximum_report_interval < config.minimum_report_interval
         {

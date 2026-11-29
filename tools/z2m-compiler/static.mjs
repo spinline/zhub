@@ -9,6 +9,10 @@ function expect(ok, reason) {
 export function sourceConstants(source) {
   const scope = new Map();
   for (const statement of source.statements) {
+    if (ts.isFunctionDeclaration(statement) && statement.name && statement.body &&
+        !statement.modifiers?.some(modifier => ![ts.SyntaxKind.ExportKeyword].includes(modifier.kind))) {
+      scope.set(statement.name.text, {node:statement, scope});
+    }
     if (ts.isImportDeclaration(statement) && statement.moduleSpecifier.text === "zigbee-herdsman") {
       const bindings = statement.importClause?.namedBindings;
       if (bindings && ts.isNamedImports(bindings)) for (const entry of bindings.elements) {
@@ -73,15 +77,22 @@ export function staticResolver(root = new Map()) {
       const ref = scope.get(node.expression.text);
       const callable = expand(ref.node, ref.scope, depth+1);
       const fn = callable.node;
-      expect(fn && ts.isArrowFunction(fn) && !ts.isBlock(fn.body) && !fn.modifiers?.length &&
-        fn.parameters.length === node.arguments.length, "unsupported static helper");
+      const body = fn && (ts.isArrowFunction(fn) || ts.isFunctionDeclaration(fn)) && fn.body;
+      const expression = body && (ts.isBlock(body)
+        ? body.statements.length === 1 && ts.isReturnStatement(body.statements[0]) && body.statements[0].expression
+        : body);
+      expect(expression && !fn.asteriskToken && !fn.modifiers?.some(m => m.kind !== ts.SyntaxKind.ExportKeyword) &&
+        fn.parameters.length >= node.arguments.length, "unsupported static helper");
       const bindings = new Map(callable.scope);
       for (const [index, parameter] of fn.parameters.entries()) {
-        expect(ts.isIdentifier(parameter.name) && !parameter.initializer && !parameter.dotDotDotToken &&
-          !ts.isSpreadElement(node.arguments[index]), "unsupported static helper parameter");
-        bindings.set(parameter.name.text, {node:node.arguments[index], scope});
+        const argument = node.arguments[index];
+        expect(ts.isIdentifier(parameter.name) && !parameter.dotDotDotToken &&
+          (!argument || !ts.isSpreadElement(argument)), "unsupported static helper parameter");
+        const supplied = argument && !(ts.isIdentifier(argument) && argument.text === "undefined" && !scope.has("undefined"));
+        bindings.set(parameter.name.text, supplied ? {node:argument, scope}
+          : {node:parameter.initializer, scope:new Map(bindings)});
       }
-      return expand(fn.body, bindings, depth+1);
+      return expand(expression, bindings, depth+1);
     }
     return {node, scope};
   }
@@ -92,6 +103,8 @@ export function staticResolver(root = new Map()) {
     if (node && ts.isNumericLiteral(node)) return Number(node.text);
     if (node?.kind === ts.SyntaxKind.TrueKeyword) return true;
     if (node?.kind === ts.SyntaxKind.FalseKeyword) return false;
+    if (node?.kind === ts.SyntaxKind.NullKeyword) return null;
+    if (!node || ts.isIdentifier(node) && node.text === "undefined" && !scope.has("undefined")) return undefined;
     if (node && ts.isPrefixUnaryExpression(node) && node.operator === ts.SyntaxKind.MinusToken) {
       const operand = next(node.operand);
       expect(typeof operand === "number" && Number.isFinite(operand), "invalid numeric operand");
@@ -126,10 +139,17 @@ export function staticResolver(root = new Map()) {
         expect(ts.isPropertyAssignment(entry) && (ts.isIdentifier(entry.name) || ts.isStringLiteral(entry.name)), "dynamic option");
         return [[entry.name.text,next(entry.initializer)]];
       });
-      expect(new Set(entries.map(([name])=>name)).size === entries.length, "duplicate option");
+      expect(entries.every(([name]) => name !== "__proto__"), "unsupported prototype property");
       return Object.fromEntries(entries);
     }
-    throw new Error(`unsupported expression ${node?.getText().slice(0,80)}`);
+    if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+      const receiver = next(node.expression);
+      const key = ts.isPropertyAccessExpression(node) ? node.name.text : next(node.argumentExpression);
+      expect(receiver && typeof receiver === "object" && ["number","string"].includes(typeof key) &&
+        Object.hasOwn(receiver,key), "unresolved static property");
+      return receiver[key];
+    }
+    throw new Error(`unsupported expression ${node.getText().slice(0,80)}`);
   }
   function extensions(node, scope = root, depth = 0) {
     ({node,scope}=expand(node,scope,depth));
