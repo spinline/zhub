@@ -218,17 +218,28 @@ export function standardProfile(definition, aliases, constants) {
   const resolver = staticResolver(constants);
   let ota = resolver.value(property(definition,"ota"));
   check(ota === undefined || typeof ota === "boolean", "custom OTA source or policy requires review");
-  let identify = false, skipDefaultResponse = false, card = "sensor";
+  let identify = false, skipDefaultResponse = false, card = "sensor", ikeaRestore = false, ikeaUnfreeze = false;
   const native = [];
   const parsed = resolver.extensions(extensions).map(({node:extension, scope}) => {
     check(ts.isCallExpression(extension) && extension.arguments.length <= 1, "unsupported Modern Extend expression");
     const {expression} = extension;
     const binding = ts.isPropertyAccessExpression(expression) ? expression.expression : expression;
-    check(!ts.isIdentifier(binding) || !scope.has(binding.text), "shadowed Modern Extend import");
-    const extensionName = ts.isPropertyAccessExpression(expression) && aliases.get(expression.expression.getText()) === "*"
+    const root = ts.isPropertyAccessExpression(binding) ? binding.expression : binding;
+    check(!ts.isIdentifier(root) || !scope.has(root.text), "shadowed Modern Extend import");
+    const philips = ts.isPropertyAccessExpression(binding) && binding.name.text === "m" &&
+      aliases.get(binding.expression.getText()) === "philips:namespace";
+    let extensionName = philips && ts.isPropertyAccessExpression(expression) ? `philips:${expression.name.text}`
+      : ts.isPropertyAccessExpression(expression) && aliases.get(binding.getText()) === "*"
       ? expression.name.text : ts.isIdentifier(expression) ? aliases.get(expression.text) : undefined;
     check(extensionName && extensionName !== "*", "unsupported Modern Extend expression");
-    const input = extension.arguments.length ? resolver.value(extension.arguments[0], scope) : {};
+    check(extensionName !== "philips:light", "Philips light wrapper requires native control, power-on behavior and gradient/effect parity");
+    let input = extension.arguments.length ? resolver.value(extension.arguments[0], scope) : {};
+    if (extensionName === "philips:onOff") {
+      // The upstream wrapper registers a custom cluster in the JS stack and defaults OTA to true.
+      // The wire behavior is the standard On/Off extension; Zhub needs no cluster registration.
+      extensionName = "onOff";
+      input = {ota:true, ...input};
+    }
     return [extensionName,input];
   });
   const endpointSettings = parsed.filter(([name])=>name === "deviceEndpoints");
@@ -249,6 +260,28 @@ export function standardProfile(definition, aliases, constants) {
       check(typeof option === "boolean" && (ota === undefined || ota === option), "custom or conflicting OTA option");
       ota=option;
       input=remaining;
+    }
+    if (extensionName === "ikea:emptyCluster") {
+      check(Object.keys(input).length === 0, "unexpected IKEA cluster options");
+      return [];
+    }
+    if (extensionName === "ikea:light") {
+      const {colorTemp, levelConfig, ota: _wrapperOverridesOta, ...rest} = input;
+      check(levelConfig === undefined ||
+        (Object.keys(levelConfig).length === 1 && Array.isArray(levelConfig.features) &&
+          levelConfig.features.length === 2 && levelConfig.features.includes("execute_if_off") &&
+          levelConfig.features.includes("current_level_startup")),
+        "IKEA light wrapper requires custom level configuration");
+      check(!colorTemp?.viaColor, "IKEA light wrapper requires viaColor temperature conversion");
+      check(ota === undefined || ota === true, "conflicting IKEA OTA policy");
+      check(!ikeaRestore, "duplicate IKEA light wrapper");
+      ota = true;
+      card = "light";
+      const light = lightExtend({...rest, ...(colorTemp && {colorTemp:colorTemp === true ? {range:[250,454]} : colorTemp})});
+      ikeaRestore = true;
+      ikeaUnfreeze = Boolean(light.color || light.color_temp);
+      native.push(light, {type:"ikea_light_config", color_options:Boolean(light.color_temp && !light.color)});
+      return [];
     }
     if (extensionName === "deviceEndpoints") return [];
     if (extensionName === "skipDefaultResponse") {
@@ -349,5 +382,5 @@ export function standardProfile(definition, aliases, constants) {
   check(!endpoints || native.every(extension=>["relay_bank","remote_on_off"].includes(extension.type)), "native commands with endpoints need an explicit mapping");
   check((features.length || native.length) && new Set(features.map(feature => feature.key)).size === features.length,
     "missing or duplicate feature names");
-  return {card, features, ...(ota !== undefined && {ota}), ...(native.length && {extends:native}), ...(skipDefaultResponse && {skip_default_response:true})};
+  return {card, features, ...(ota !== undefined && {ota}), ...(native.length && {extends:native}), ...(skipDefaultResponse && {skip_default_response:true}), ...(ikeaRestore && {ikea_restore_on_announce:true,ikea_off_transition:true}), ...(ikeaUnfreeze && {ikea_unfreeze:true})};
 }

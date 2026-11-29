@@ -699,6 +699,13 @@ pub fn device_payload(view: &DeviceView) -> Json {
     if let Some(flags) = out.get("color_options").and_then(Json::as_f64) {
         out.insert("color_options".into(),json!({"execute_if_off":(flags as u8 & 1)!=0}));
     }
+    if crate::devices::catalog::ikea_restore_on_announce(&view.device) {
+        let level_config: Map<String, Json> = ["execute_if_off", "current_level_startup", "on_level"].into_iter()
+            .filter_map(|key| out.get(key).cloned().map(|value| (key.to_owned(), value))).collect();
+        if !level_config.is_empty() {
+            out.insert("level_config".into(), Json::Object(level_config));
+        }
+    }
     for (key, value) in &mut out {
         if let Some((on, off)) = binary_words(key, Some(&view.device))
             && let Some(b) = value.as_bool()
@@ -1345,6 +1352,7 @@ fn light_target(views: &[&DeviceView]) -> Option<z2m_light::Target> {
         .unwrap_or_default();
     Some(z2m_light::Target {
         on,
+        ikea_unfreeze: views.iter().any(|view| crate::devices::catalog::ikea_unfreeze(&view.device)),
         suppress_off_transition: views.iter().any(|view| crate::devices::catalog::suppress_off_transition(&view.device)),
         color,
         brightness,
@@ -1449,7 +1457,13 @@ pub async fn apply_to(hub: &Arc<Hub>, destination: ControlTarget<'_>, mut comman
             let memory = LIGHT_MEMORY.lock().unwrap().get(&key).cloned().unwrap_or_default();
             let plan = z2m_light::plan(&command, t, &memory);
             LIGHT_MEMORY.lock().unwrap().insert(key.clone(), plan.memory);
-            (plan.parts, plan.rest, plan.rest_first)
+            let mut rest = plan.rest;
+            if (rest.contains_key("gradient") || rest.contains_key("gradient_style"))
+                && let Some(transition) = command.get("transition")
+            {
+                rest.insert("transition".into(), transition.clone());
+            }
+            (plan.parts, rest, plan.rest_first)
         }
         None => (Vec::new(), command, false),
     };
@@ -1553,6 +1567,42 @@ async fn run_light(hub: &Arc<Hub>, target: &Option<&DeviceView>, group: &Option<
 
 /// Zigbee2MQTT's names and words for the hub's other features
 pub(crate) fn translate_rest(mut command: Map<String, Json>, device: Option<&Device>) -> Vec<(String, anyhow::Result<Json>)> {
+    let mut level_config = Vec::new();
+    if device.is_some_and(crate::devices::catalog::ikea_restore_on_announce)
+        && let Some(fields) = command.remove("level_config")
+    {
+        let fields = match fields {
+            Json::String(json) => serde_json::from_str(&json).ok(),
+            value => Some(value),
+        };
+        if let Some(fields) = fields.and_then(|value| value.as_object().cloned()) {
+            for key in ["current_level_startup", "on_level", "execute_if_off"] {
+                if let Some(value) = fields.get(key).filter(|value| !value.is_null()) {
+                    level_config.push((key.to_owned(), Ok(value.clone())));
+                }
+            }
+        } else {
+            level_config.push(("level_config".into(), Err(anyhow::anyhow!("level_config must be an object"))));
+        }
+    }
+    if let Some(device) = device
+        && (command.contains_key("gradient") || command.contains_key("gradient_style"))
+        && crate::devices::feature_snapshot(device).iter().any(|feature| feature.key == "gradient")
+    {
+        let style = command.remove("gradient_style").filter(|value| !value.is_null());
+        let colors = command.remove("gradient").filter(|value| !value.is_null())
+            .or_else(|| device.state.get("gradient").cloned());
+        if let Some(colors) = colors {
+            let mut gradient = Map::from_iter([("colors".into(), colors)]);
+            if let Some(style) = style { gradient.insert("style".into(), style); }
+            if let Some(duration) = command.remove("transition").or_else(|| device.options.get("transition").cloned())
+                && !duration.is_null() && duration.as_str() != Some("")
+            {
+                gradient.insert("transition".into(), duration);
+            }
+            command.insert("gradient".into(), Json::Object(gradient));
+        }
+    }
     if let Some(device) = device
         && command.keys().any(|key| key.starts_with("on_time_") || key.starts_with("off_wait_time_"))
     {
@@ -1594,7 +1644,7 @@ pub(crate) fn translate_rest(mut command: Map<String, Json>, device: Option<&Dev
         .into_iter()
         .map(|(key, mut value)| {
             if key == "color_options" && device.is_some_and(|device|
-                crate::light_color::Capabilities::from_features(&crate::devices::feature_snapshot(device)).enabled())
+                crate::devices::feature_snapshot(device).iter().any(|feature| feature.key == "color_options"))
             {
                 let setting = value.as_object().context("color_options must be an object").and_then(|fields| {
                     match fields.get("execute_if_off") {
@@ -1621,6 +1671,7 @@ pub(crate) fn translate_rest(mut command: Map<String, Json>, device: Option<&Dev
             (key, Ok(value))
         })
         .chain(schedule)
+        .chain(level_config)
         .collect()
 }
 
@@ -1635,6 +1686,20 @@ async fn get(hub: &Arc<Hub>, name: &str, keys: Vec<String>) -> anyhow::Result<()
     };
     let mut last_error = None;
     for key in keys {
+        if matches!(key.as_str(), "gradient" | "gradient_style")
+            && target.is_some_and(|view| view.features.iter().any(|feature| feature.key == "gradient"))
+        {
+            if let Err(error) = hub.read_feature(&reader, "philips_raw").await {
+                last_error = Some(error);
+            }
+            continue;
+        }
+        if key == "level_config" && target.is_some_and(|view| crate::devices::catalog::ikea_restore_on_announce(&view.device)) {
+            if let Err(error) = hub.read_attrs(&reader, crate::zcl::cluster::LEVEL, &[0x4000, 0x000f]).await {
+                last_error = Some(error);
+            }
+            continue;
+        }
         let catalog_field = target.is_some_and(|view| crate::devices::catalog::mqtt_on_off(&view.device, &key));
         if (key == "color" || key == "color_mode") && let Some(view) = target {
             let cap = crate::light_color::Capabilities::from_features(&view.features);

@@ -182,6 +182,7 @@ pub struct Hub {
     permit_until: Mutex<Option<Instant>>,
     interviews: Mutex<HashSet<String>>,
     tuya_announce_queries: Mutex<HashMap<String, (u16, Instant)>>,
+    ikea_announces: Mutex<HashMap<String, (u16, Instant)>>,
     /// Values to write to sleepy devices when they wake: ieee → (feature → value)
     pending_writes: Mutex<HashMap<String, BTreeMap<String, Json>>>,
     /// Sleepy devices to re-interview when they wake
@@ -747,6 +748,7 @@ impl Hub {
             permit_until: Mutex::new(None),
             interviews: Mutex::new(HashSet::new()),
             tuya_announce_queries: Mutex::new(HashMap::new()),
+            ikea_announces: Mutex::new(HashMap::new()),
             pending_writes: Mutex::new(pending_writes),
             wake_interviews: Mutex::new(HashSet::new()),
             writing: Mutex::new(HashSet::new()),
@@ -963,6 +965,11 @@ impl Hub {
                         .as_f64()
                         .filter(|t| t.is_finite() && (0.0..=6553.4).contains(t))
                         .context("transition: seconds, 0 to 6553.4")?;
+                }
+                "unfreeze_support" if devices::catalog::supports_ikea_unfreeze(&device) => {
+                    if !value.is_null() && !value.is_boolean() {
+                        bail!("unfreeze_support: expected a boolean");
+                    }
                 }
                 "temperature_precision" | "humidity_precision"
                     if matches!(device.model.as_deref(), Some("SNZB-02P" | "SNZB-02D")) => {
@@ -1510,6 +1517,7 @@ impl Hub {
                         capability & 0x02 != 0,
                     );
                     self.query_tuya_on_announce(&ieee);
+                    self.restore_ikea_on_announce(&ieee);
                 }
                 None
             }
@@ -1742,6 +1750,29 @@ impl Hub {
         if let Err(e) = self.send(nwk, HA_PROFILE, cluster::TIME, src, src_ep, frame, false) {
             debug!("cannot send time response: {e:#}");
         }
+    }
+
+    fn restore_ikea_on_announce(self: &Arc<Self>, ieee: &str) {
+        let Some(device) = self.device(ieee) else { return };
+        if !device.interviewed || !devices::catalog::ikea_restore_on_announce(&device) {
+            return;
+        }
+        let mut announces = self.ikea_announces.lock().unwrap();
+        let now = Instant::now();
+        if announces.get(ieee).is_some_and(|&(nwk, last)| nwk == device.nwk && now.duration_since(last) < Duration::from_secs(3)) {
+            return;
+        }
+        announces.insert(ieee.to_owned(), (device.nwk, now));
+        drop(announces);
+        let hub = self.clone();
+        tokio::spawn(async move {
+            hub.restore_ikea_reporting(&device).await;
+            for (key, value) in devices::ikea::restore_settings(&device) {
+                if let Err(error) = hub.set(&device.ieee, key, value).await {
+                    debug!("{} could not restore IKEA setting {key}: {error:#}", device.ieee);
+                }
+            }
+        });
     }
 
     fn query_tuya_on_announce(&self, ieee: &str) {
@@ -3501,6 +3532,7 @@ impl Hub {
         }
         self.pending_writes.lock().unwrap().remove(ieee);
         self.tuya_announce_queries.lock().unwrap().remove(ieee);
+        self.ikea_announces.lock().unwrap().remove(ieee);
         let _ = self.events.send(Event::Removed {
             ieee: ieee.to_owned(),
         });
@@ -3741,6 +3773,7 @@ mod tests {
             reporting_cluster: Option<u16>,
             firmware: Option<String>,
             initial_off: Option<bool>,
+            prior_message: Option<serde_json::Map<String, Json>>,
             color_range: Option<[u16;2]>,
         }
         let directory = std::path::PathBuf::from(std::env::var("ZHUB_DIFFERENTIAL_DIR")?);
@@ -3789,6 +3822,7 @@ mod tests {
                     let target = crate::z2m_light::Target {
                         on: Some(!fixture.initial_off.unwrap_or(false)), brightness: Some(100.0),
                         suppress_off_transition: devices::catalog::suppress_off_transition(&device),
+                        ikea_unfreeze: devices::catalog::ikea_unfreeze(&device),
                         has_level: range("level").is_some(),
                         has_color_temp: range("color_temp").is_some(),
                         color: crate::light_color::Capabilities::from_features(&features),
@@ -3796,7 +3830,10 @@ mod tests {
                         turns_off_at_brightness1: range("level").is_some_and(|r| r.0 == Some(2.0)),
                         transition: None,
                     };
-                    let plan = crate::z2m_light::plan(&fixture.message, &target, &Default::default());
+                    let initial = fixture.prior_message.as_ref().map(|message| {
+                        crate::z2m_light::plan(message, &target, &Default::default()).memory
+                    }).unwrap_or_default();
+                    let plan = crate::z2m_light::plan(&fixture.message, &target, &initial);
                     anyhow::ensure!(plan.rest.is_empty(), "unexpected non-light fixture properties");
                     for part in plan.parts {
                         for step in part?.steps {

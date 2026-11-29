@@ -63,7 +63,7 @@ fn rounded(value: f64, digits: f64) -> f64 {
     (value * digits + 0.5).floor() / digits
 }
 
-fn rgb_to_xy([r, g, b]: [f64; 3], gamma: bool) -> (f64, f64) {
+pub(crate) fn rgb_to_xy([r, g, b]: [f64; 3], gamma: bool) -> (f64, f64) {
     let adjust = |v: f64| {
         if !gamma {
             return v;
@@ -118,7 +118,7 @@ enum Input {
     },
 }
 
-fn hex_rgb(hex: &str) -> Result<[f64; 3]> {
+pub(crate) fn hex_rgb(hex: &str) -> Result<[f64; 3]> {
     let octets = hex.strip_prefix('#').unwrap_or(hex).as_bytes();
     ensure!(
         octets.len() == 6 && octets.iter().all(u8::is_ascii_hexdigit),

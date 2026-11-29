@@ -18,10 +18,12 @@ use crate::tuya::dp_type;
 use crate::zcl::types;
 
 const BUNDLED: &str = include_str!("../../profiles/default.json");
+const PHILIPS: &str = include_str!("../../profiles/philips.json");
 const SONOFF: &str = include_str!("../../profiles/sonoff.json");
 const FILE_NAME: &str = "device-profiles.json";
 const MAX_CATALOG_BYTES: u64 = 1024 * 1024;
 static BUNDLED_CATALOG: OnceLock<Catalog> = OnceLock::new();
+static PHILIPS_CATALOG: OnceLock<Catalog> = OnceLock::new();
 static SONOFF_CATALOG: OnceLock<Catalog> = OnceLock::new();
 static LOCAL_CATALOG: OnceLock<Catalog> = OnceLock::new();
 static GENERATED: std::sync::RwLock<Option<Arc<Catalog>>> = std::sync::RwLock::new(None);
@@ -81,7 +83,7 @@ impl Compatibility {
         let minimum = version(&self.minimum_zhub_version).context("invalid minimum Zhub version")?;
         ensure!(minimum <= version(env!("CARGO_PKG_VERSION")).expect("numeric Zhub version"),
             "catalog requires Zhub {}", self.minimum_zhub_version);
-        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1" | "standard_color_v1" | "zigbee_ota_v1")),
+        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1" | "standard_color_v1" | "zigbee_ota_v1" | "ikea_light_v1")),
             "catalog requires an unsupported capability");
         Ok(())
     }
@@ -118,6 +120,8 @@ struct LoadedProfile {
     skip_default_response: bool,
     ota: Option<bool>,
     ikea_off_transition: bool,
+    ikea_unfreeze: bool,
+    ikea_restore_on_announce: bool,
     tuya_endpoint: Option<u8>,
     mqtt_on_off: Vec<Shared<str>>,
 }
@@ -141,6 +145,10 @@ struct Profile {
     ota: Option<bool>,
     #[serde(default)]
     ikea_off_transition: bool,
+    #[serde(default)]
+    ikea_unfreeze: bool,
+    #[serde(default)]
+    ikea_restore_on_announce: bool,
     tuya_endpoint: Option<u8>,
     #[serde(default)]
     binds: Vec<u16>,
@@ -405,6 +413,8 @@ impl Profile {
             skip_default_response: self.skip_default_response,
             ota: self.ota,
             ikea_off_transition: self.ikea_off_transition,
+            ikea_unfreeze: self.ikea_unfreeze,
+            ikea_restore_on_announce: self.ikea_restore_on_announce,
             tuya_endpoint: self.tuya_endpoint,
             mqtt_on_off,
         }
@@ -1039,6 +1049,8 @@ fn resolved_profile(device: &Device) -> Option<(&'static str, Arc<LoadedProfile>
             .expect("bundled device profiles are valid")).profile(device, true).map(|profile| ("bundled", profile)))
         .or_else(|| SONOFF_CATALOG.get_or_init(|| Catalog::embedded(SONOFF.as_bytes(), false)
             .expect("bundled SONOFF profiles are valid")).profile(device, false).map(|profile| ("bundled", profile)))
+        .or_else(|| PHILIPS_CATALOG.get_or_init(|| Catalog::embedded(PHILIPS.as_bytes(), false)
+            .expect("bundled Philips profiles are valid")).profile(device, false).map(|profile| ("bundled", profile)))
         .or_else(|| {
             if super::native_definition(device).is_some() { return None; }
             let catalog = GENERATED.read().unwrap().clone()?;
@@ -1074,6 +1086,19 @@ pub(crate) fn display_model(device: &Device) -> Option<Shared<str>> {
 pub(crate) fn suppress_off_transition(device: &Device) -> bool {
     device.firmware.as_deref().is_some_and(|version| super::ikea::suppress_off_transition(Some(version)))
         && profile(device).is_some_and(|profile| profile.ikea_off_transition)
+}
+
+pub(crate) fn ikea_restore_on_announce(device: &Device) -> bool {
+    profile(device).is_some_and(|profile| profile.ikea_restore_on_announce)
+}
+
+pub(crate) fn supports_ikea_unfreeze(device: &Device) -> bool {
+    profile(device).is_some_and(|profile| profile.ikea_unfreeze)
+}
+
+pub(crate) fn ikea_unfreeze(device: &Device) -> bool {
+    supports_ikea_unfreeze(device)
+        && device.options.get("unfreeze_support").and_then(serde_json::Value::as_bool) != Some(false)
 }
 
 pub(crate) fn allows_ota(device: &Device) -> bool {
@@ -1220,7 +1245,7 @@ pub fn status(directory: &Path) -> serde_json::Value {
         Index::Packed { metadata, .. } => Some(metadata),
         _ => None,
     });
-    let loaded = [LOCAL_CATALOG.get(), BUNDLED_CATALOG.get(), SONOFF_CATALOG.get(), generated.as_deref()]
+    let loaded = [LOCAL_CATALOG.get(), BUNDLED_CATALOG.get(), SONOFF_CATALOG.get(), PHILIPS_CATALOG.get(), generated.as_deref()]
         .into_iter().flatten().map(|catalog| catalog.cache.lock().unwrap().len()).sum::<usize>();
     serde_json::json!({
         "metadata": metadata,

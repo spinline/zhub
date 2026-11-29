@@ -446,6 +446,18 @@ impl Hub {
         self.write_reporting(ieee, key, write, wait).await
     }
 
+    pub(super) async fn restore_ikea_reporting(&self, device: &Device) {
+        for (key, &configuration) in &device.active_reporting {
+            let write = ReportingWrite {
+                configuration,
+                keep_on_interview: device.reporting.contains_key(key),
+            };
+            if let Err(error) = self.write_reporting(&device.ieee, key, write, None).await {
+                debug!("{} could not restore IKEA reporting for {key}: {error:#}", device.ieee);
+            }
+        }
+    }
+
     async fn write_reporting(
         &self,
         ieee: &str,

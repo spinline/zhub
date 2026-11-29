@@ -186,9 +186,11 @@
   .cluster-list { font-size: 13px; }
   .cluster-list code { background: var(--chip); border-radius: 6px; padding: 1px 6px; margin: 2px; display: inline-block; }
 
-  .settings { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(320px, 100%), 1fr)); align-items: start; }
+  .settings { columns: 320px; column-gap: 12px; }
+  .settings > .card { break-inside: avoid; margin-bottom: 12px; }
   .settings .card h3 { margin: 0; font-size: 15px; }
-  .settings .wide { grid-column: 1 / -1; }
+  .settings input[type="file"] { min-width: 0; max-width: 100%; }
+  .settings .ctl:has(input[type="file"]) { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
   details.members summary { cursor: pointer; color: var(--muted); font-size: 13px; }
   details.members .member { display: flex; align-items: center; gap: 8px; padding: 4px 0; font-size: 14px; }
   details.members .member span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

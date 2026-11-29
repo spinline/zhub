@@ -67,6 +67,14 @@ pub(super) enum NativeExtend {
     PhilipsEffects {
         #[serde(default)]
         color: bool,
+        #[serde(default)]
+        gradient: bool,
+    },
+    HueWhite { color_temp_min: Option<u16> },
+    HueWallSwitch,
+    IkeaLightConfig {
+        #[serde(default)]
+        color_options: bool,
     },
     Identify,
 }
@@ -321,16 +329,36 @@ impl NativeExtend {
                 features.extend(measurements.iter().map(super::meter::Measurement::feature))
             }
             Self::RemoteOnOff(remote) => features.push(remote.feature()),
-            Self::PhilipsEffects { color } => {
+            Self::PhilipsEffects { color, gradient } => {
                 features.push(super::philips::effect_feature(*color));
+                if *gradient {
+                    features.push(Feature::new("gradient", "Gradient", Kind::Text, Place::Hidden, Source::Command(Command::HueGradient)));
+                }
                 features.push(Feature::new("philips_raw", "Philips effect report", Kind::Text, Place::Hidden,
                     Source::Attr { cluster:0xfc03,attr:2,ty:0x41,conv:Conv::Text,write:Write::No,report:None,manufacturer:Some(0x100b) }));
+            }
+            Self::HueWhite { color_temp_min } =>
+                features.extend_from_slice(super::philips::white_features(*color_temp_min)),
+            Self::HueWallSwitch => features.extend_from_slice(super::philips::WALL_SWITCH_FEATURES),
+            Self::IkeaLightConfig { color_options } => {
+                features.extend([
+                    common::level_config::EXECUTE_IF_OFF,
+                    common::level_config::CURRENT_LEVEL_STARTUP,
+                ]);
+                if *color_options {
+                    features.push(Feature::new("color_options", "Color options", common::numeric("", Some(0.0), Some(1.0), None),
+                        Place::Hidden, common::attr(crate::zcl::cluster::COLOR, 0x000f, types::BITMAP8,
+                            common::number(1.0, None), Write::Attribute, None)));
+                }
             }
             Self::Identify => features.push(common::IDENTIFY),
         }
     }
 
     pub(super) fn validate(&self) -> Result<()> {
+        if let Self::HueWhite { color_temp_min: Some(minimum) } = self {
+            ensure!(matches!(minimum, 153 | 222), "unsupported Hue White Ambiance temperature range");
+        }
         if let Self::Light { color, color_report, .. } = self {
             ensure!(color_report.is_none() || color.is_some(), "color reporting needs a color definition");
             if let Some(color) = color {

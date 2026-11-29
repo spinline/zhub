@@ -51,6 +51,7 @@ pub struct Target {
     pub has_color_temp: bool,
     pub color: crate::light_color::Capabilities,
     pub suppress_off_transition: bool,
+    pub ikea_unfreeze: bool,
     pub color_temp_min: Option<f64>,
     pub color_temp_max: Option<f64>,
     /// Hue lights: level 1 is off, so 1 becomes 2
@@ -64,6 +65,7 @@ pub struct Target {
 pub struct Memory {
     pub brightness: Option<f64>,
     pub turned_off_with_transition: bool,
+    pub ikea_frozen_until: Option<std::time::Instant>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -156,7 +158,7 @@ pub fn plan(message: &Map<String, Json>, target: &Target, memory: &Memory) -> Pl
 
     let has = |keys: &[&str]| keys.iter().any(|k| message.contains_key(*k));
     let on_off_part = has(&["state", "brightness", "brightness_percent", "on_time", "off_wait_time"]);
-    let mut others: Vec<Result<Part>> = Vec::new();
+    let mut others: Vec<(&str, Result<Part>)> = Vec::new();
     // A light without the cluster has no converter for these keys
     let level = |part: fn(&Map<String, Json>, &Target) -> Result<Part>| {
         if target.has_level { part(message, target) } else { Err(anyhow::anyhow!("No converter available for brightness steps or moves")) }
@@ -165,45 +167,54 @@ pub fn plan(message: &Map<String, Json>, target: &Target, memory: &Memory) -> Pl
         if target.has_color_temp { part(message, target) } else { Err(anyhow::anyhow!("No converter available for color temperature")) }
     };
     if message.contains_key("color") {
-        others.push(transition(message, target).and_then(|(tenths, _)| crate::light_color::plan(message, target, tenths)));
+        others.push(("color", transition(message, target).and_then(|(tenths, _)| crate::light_color::plan(message, target, tenths))));
     }
     for key in ["hue_move","saturation_move","hue_step","saturation_step","effect"] {
         if (key != "effect" || target.color.enabled() && target.color.effects) && let Some(value) = message.get(key) {
             if target.color.enabled() {
-                others.push(transition(message,target).and_then(|(tenths,_)| crate::light_color::effect_or_motion(key,value,message,tenths)));
+                others.push((key, transition(message,target).and_then(|(tenths,_)| crate::light_color::effect_or_motion(key,value,message,tenths))));
             } else {
-                others.push(Err(anyhow::anyhow!("No converter available for color motion")));
+                others.push((key, Err(anyhow::anyhow!("No converter available for color motion"))));
             }
         }
     }
     if has(&["color_temp", "color_temp_percent"]) && !message.contains_key("color") {
-        others.push(color(color_temp));
+        others.push(("color_temp", color(color_temp)));
     }
     if has(&["brightness_step", "brightness_step_onoff"]) {
-        others.push(level(brightness_step));
+        others.push(("brightness_step", level(brightness_step)));
     }
     if has(&["brightness_move", "brightness_move_onoff"]) {
-        others.push(level(brightness_move));
+        others.push(("brightness_move", level(brightness_move)));
     }
     if message.contains_key("color_temp_step") {
-        others.push(color(color_temp_step));
+        others.push(("color_temp_step", color(color_temp_step)));
     }
     if has(&["color_temp_move", "colortemp_move"]) {
-        others.push(color(color_temp_move));
+        others.push(("color_temp_move", color(color_temp_move)));
     }
     let main = on_off_part.then(|| {
-        if target.has_level {
+        let result = if target.has_level {
             onoff_brightness(message, target, &mut plan.memory)
         } else {
             on_off(message, target)
-        }
+        };
+        ("state", result)
     });
-    if off {
-        plan.parts.extend(others);
-        plan.parts.extend(main);
-    } else {
-        plan.parts.extend(main);
-        plan.parts.extend(others);
+    let mut ordered = others;
+    if let Some(main) = main {
+        if off { ordered.push(main); } else { ordered.insert(0, main); }
+    }
+    let now = std::time::Instant::now();
+    for (key, mut part) in ordered {
+        if target.ikea_unfreeze && key != "effect" && let Ok(part) = &mut part {
+            let value = message.get(key);
+            let tenths = transition(message, target).map_or(0.0, |(value, _)| value);
+            if crate::devices::ikea::track_transition(&mut plan.memory.ikea_frozen_until, key, value, tenths, now) {
+                part.steps.insert(0, Step::Command { cluster: cluster::LEVEL, command: LEVEL_STOP, payload: vec![0, 0] });
+            }
+        }
+        plan.parts.push(part);
     }
     plan.rest = message
         .iter()
@@ -563,6 +574,7 @@ mod tests {
             has_color_temp: true,
             color: Default::default(),
             suppress_off_transition: false,
+            ikea_unfreeze: false,
             color_temp_min: Some(153.0),
             color_temp_max: Some(454.0),
             turns_off_at_brightness1: true,
@@ -626,7 +638,7 @@ mod tests {
     fn off_with_transition_fades_and_on_restores_the_level() {
         let (p, memory) = parts(json!({"state": "OFF", "transition": 2}), &hue(true, 180.0), &Memory::default());
         assert_eq!(cmd(&p[0]), (cluster::LEVEL, LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF, vec![0, 20, 0, 0, 0]));
-        assert_eq!(memory, Memory { brightness: Some(180.0), turned_off_with_transition: true });
+        assert_eq!(memory, Memory { brightness: Some(180.0), turned_off_with_transition: true, ikea_frozen_until: None });
         // A plain ON afterwards restores 180 (the level was clobbered to the minimum)
         let (p, memory) = parts(json!({"state": "ON"}), &hue(false, 2.0), &memory);
         assert_eq!(cmd(&p[0]), (cluster::LEVEL, LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF, vec![180, 0, 0, 0, 0]));
@@ -635,7 +647,7 @@ mod tests {
         // Without a transition: plain Off, the level is remembered but not clobbered
         let (p, memory) = parts(json!({"state": "OFF"}), &hue(true, 120.0), &Memory::default());
         assert_eq!(cmd(&p[0]), (cluster::ON_OFF, ON_OFF_OFF, vec![]));
-        assert_eq!(memory, Memory { brightness: Some(120.0), turned_off_with_transition: false });
+        assert_eq!(memory, Memory { brightness: Some(120.0), turned_off_with_transition: false, ikea_frozen_until: None });
         let (p, _) = parts(json!({"state": "ON"}), &hue(false, 120.0), &memory);
         assert_eq!(cmd(&p[0]), (cluster::ON_OFF, ON_OFF_ON, vec![]));
         // ON with a transition fades in to the level

@@ -158,14 +158,26 @@ for (const {model,manufacturer} of generatedMeters) {
 
 const philipsModel = "ZHUB-DIFF-PHILIPS";
 const philipsProfile = {model:philipsModel,vendor:"Test",description:"Philips effect fixture",card:"light",
-  extends:[{type:"light",brightness:true},{type:"philips_effects",color:true}]};
+  extends:[{type:"light",brightness:true},{type:"philips_effects",color:true,gradient:true}]};
 for (const [name,data] of [["fireplace",[0x21,0,1,2]],["candle",[0x20,0,1]],["stop",[0x20,0,0]]]) {
   fixtures.push({name:`Philips/effect/${name}`,model:philipsModel,cluster:0xfc03,generated:true,feature:"effect",
     data:[0x1c,0x0b,0x10,1,0x0a,2,0,0x41,data.length,...data]});
 }
+for (const [name, fields] of [
+  ["both-parameter-groups",{effectType:2,effectSpeed:0.5,gradientParams:{scale:1.5,offset:2},
+    gradientColors:{style:4,colors:[{x:0.20,y:0.30},{x:0.62,y:0.29}]}}],
+  ["with-standard-fields",{onOff:true,brightness:107,colorMirek:270,colorXY:{x:0.26,y:0.32},fadeSpeed:25}],
+]) {
+  const data = [...new Uint8Array(philips.EncodeManuSpecificPhilips2(fields))];
+  fixtures.push({name:`Philips/report/${name}`,model:philipsModel,cluster:0xfc03,generated:true,
+    feature:"gradient",data:[0x1c,0x0b,0x10,1,0x0a,2,0,0x41,data.length,...data]});
+}
+if (entries.some(profile => profile.model === "LOM001")) {
+  attribute("LOM001",6,0,0x10,[1,0],undefined,{generated:true,feature:"state"});
+}
 const ikeaModel = "ZHUB-DIFF-IKEA";
 const ikeaProfile = {model:ikeaModel,vendor:"Test",description:"Firmware transition fixture",card:"light",
-  ikea_off_transition:true,extends:[{type:"light",brightness:true}]};
+  ikea_off_transition:true,ikea_unfreeze:true,extends:[{type:"light",brightness:true,color_temp:{min:250,max:454}}]};
 const colorCases = [
   {model:"ZHUB-DIFF-XY", xy:true},
   {model:"ZHUB-DIFF-HS", xy:true, hs:true},
@@ -360,9 +372,29 @@ commandCases(colorCases[1].model,[6,8,0x0300],[
 
 commandCases(philipsModel,[3,0xfc03],[{effect:"fireplace"},{effect:"candle"},{effect:"colorloop"},
   {effect:"finish_effect"},{effect:"blink"}],{generated:true});
+commandCases(philipsModel,[0xfc03],[
+  {gradient:["#663399","#bbee77"]},
+  {gradient:["#000000","#ff0000","#0000ff"],gradient_style:"mirrored",transition:2.5},
+  {gradient:["#ffffff"],gradient_style:"scattered"},
+  {gradient:Array(9).fill("#234567")},
+  {gradient:Array(10).fill("#234567")},
+],{generated:true});
+for (const message of [{brightness:50},{brightness_move:25}]) {
+  outbound.push({name:`IKEA/unfreeze/${Object.keys(message)[0]}`,model:ikeaModel,clusters:[6,8,0x300],endpoint:11,
+    message,prior_message:{color_temp:300,transition:20},light:true,generated:true});
+}
 for (const firmware of ["1.0.012","1.0.013","1.1.1.0-5.7.2.0","2.3.092"]) {
   outbound.push({name:`IKEA/off-with-transition/${firmware}`,model:ikeaModel,clusters:[6,8],endpoint:11,
     message:{state:"OFF",transition:1},light:true,firmware,initial_off:true,generated:true});
+}
+if (entries.some(profile => profile.model === "LOM001")) {
+  commandCases("LOM001",[6],[{state:"ON"},{state:"OFF"}],{light:true,generated:true});
+  commandCases("LOM001",[6],[{power_on_behavior:"previous"}],{generated:true});
+}
+const ikeaGenerated = entries.find(profile=>profile.ikea_restore_on_announce && !profile.ikea_unfreeze);
+if (ikeaGenerated) {
+  commandCases(ikeaGenerated.model,[6,8],[{brightness:75,transition:1}],{light:true,generated:true});
+  commandCases(ikeaGenerated.model,[6,8],[{level_config:{current_level_startup:"previous",execute_if_off:true}}],{generated:true});
 }
 for (const fixture of outbound) {
   const profile = catalogColors.find(profile=>profile.model===fixture.model && profile.manufacturer===fixture.manufacturer);
@@ -441,9 +473,9 @@ async function outboundReference(fixture) {
         scale:10,valueMin:-100,valueMax:100,access:"ALL"})]});
   } else if (fixture.model === philipsModel) {
     mapped = reference.prepareDefinition({model:philipsModel,vendor:"Test",description:"Effect fixture",
-      extend:[philips.m.light({color:true})]});
+      extend:[philips.m.light({color:true,gradient:true})]});
   } else if (fixture.model === ikeaModel) {
-    mapped = reference.prepareDefinition({model:ikeaModel,vendor:"Test",description:"Firmware fixture",extend:[ikeaLight()]});
+    mapped = reference.prepareDefinition({model:ikeaModel,vendor:"Test",description:"Firmware fixture",extend:[ikeaLight({colorTemp:true})]});
   } else if (byColorModel.has(fixture.model)) {
     mapped = colorReference(byColorModel.get(fixture.model));
   } else {
@@ -462,6 +494,12 @@ async function outboundReference(fixture) {
     state:{state:fixture.initial_off?"OFF":"ON",brightness:100},options:{},endpoint_name:fixture.channel};
   const converters = new Set();
   try {
+    if (fixture.prior_message) {
+      const [key,value] = Object.entries(fixture.prior_message)[0];
+      const setup = mapped.toZigbee.find(item=>item.convertSet && item.key?.includes(key));
+      await setup.convertSet(endpoint,key,value,{...meta,message:fixture.prior_message});
+      frames.length = 0;
+    }
     for (const [property,value] of Object.entries(fixture.message)) {
       const key = alias(property);
       if (key === "transition") continue;

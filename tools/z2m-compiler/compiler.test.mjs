@@ -170,3 +170,18 @@ test("compiles standard OTA policy and withholds custom providers", () => {
   assert.deepEqual(result.profiles.map(p=>[p.model,p.ota]), [["OTA-TOP",true],["OTA-INLINE",true],["OTA-FALSE",false]]);
   assert.match(result.definitions[3].reason,/custom OTA/);
 });
+
+test("imports Philips plugs and withholds incomplete vendor-specific light wrappers", () => {
+  const result = compile(definitions(`
+    import * as p from "../lib/philips";
+    import {ikeaLight as tradfri} from "../lib/ikea";
+    const definitions = [
+      {zigbeeModel:["PLUG"], model:"Plug", vendor:"Philips", description:"Plug", extend:[p.m.onOff()]},
+      {zigbeeModel:["HUE"], model:"Hue", vendor:"Philips", description:"Hue", extend:[p.m.light({gradient:true})]},
+      {zigbeeModel:["IKEA"], model:"IKEA", vendor:"IKEA", description:"IKEA", extend:[tradfri({colorTemp:{range:[250,454],viaColor:true}})]},
+    ];
+  `), []);
+  assert.deepEqual(result.profiles.map(profile=>[profile.model,profile.ota]), [["PLUG",true]]);
+  assert.match(result.definitions[1].reason, /Philips light wrapper/);
+  assert.match(result.definitions[2].reason, /IKEA light wrapper/);
+});

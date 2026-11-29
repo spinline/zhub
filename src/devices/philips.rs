@@ -1,21 +1,18 @@
 //! Philips Hue devices (zigbee-herdsman-converters `src/devices/philips.ts`,
 //! `src/lib/philips.ts`).
 
-use super::{EnumLabels, Shared};
+use super::EnumLabels;
 
 use anyhow::{Result, bail};
 
 use super::common::{self, level_config};
-use super::{
-    Action, Card, Command, CommandFrame, Conv, Definition, Feature, Fingerprint, Kind, Place, Preset, Source, TimeBase,
-    Write,
-};
+use super::{Action, Command, CommandFrame, Conv, Feature, Kind, Place, Preset, Source, Write};
 use crate::zcl::{cluster, types};
 
 /// Signify's manufacturer-specific cluster carrying Hue effects
 const HUE_EFFECT_CLUSTER: u16 = 0xFC03;
 /// Signify's cluster the Hue switches send their button notifications on
-const HUE_NOTIFICATION_CLUSTER: u16 = 0xFC00;
+
 const SIGNIFY: u16 = 0x100B;
 
 /// ZCL Trigger Effect identifiers
@@ -84,12 +81,21 @@ pub fn effect_frames(name: &str) -> Result<Vec<CommandFrame>> {
 }
 
 pub(super) fn effect_frames_for_color(name: &str, color: bool) -> Result<Vec<CommandFrame>> {
-    if !color && matches!(name,"fireplace"|"colorloop") { bail!("this effect requires a color light"); }
+    if !color && matches!(name, "fireplace" | "colorloop") {
+        bail!("this effect requires a color light");
+    }
     let stop_hue = || hue_frame(vec![0x20, 0x00, 0x00]);
-    let zcl = |name: &str| ZCL_EFFECTS.iter().find(|(n, _)| *n == name).map(|(_, id)| common::trigger_effect_frame(*id));
+    let zcl = |name: &str| {
+        ZCL_EFFECTS
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, id)| common::trigger_effect_frame(*id))
+    };
     Ok(match name {
         "none" | "stop_hue_effect" => vec![stop_hue()],
-        "finish_effect" | "stop_effect" => vec![stop_hue(), zcl(name).expect("stop effects are ZCL effects")],
+        "finish_effect" | "stop_effect" => {
+            vec![stop_hue(), zcl(name).expect("stop effects are ZCL effects")]
+        }
         _ => {
             if let Some(&(_, effect)) = HUE_EFFECTS.iter().find(|(n, _)| *n == name) {
                 vec![hue_frame(vec![0x21, 0x00, 0x01, effect])]
@@ -108,55 +114,238 @@ pub(super) fn effect_feature(color: bool) -> Feature {
     let mut feature = EFFECT.clone();
     if color {
         feature.source = Source::Command(Command::HueColorEffect);
-        feature.kind = Kind::Enum { values: EnumLabels::Static(&[
-            "blink","breathe","okay","channel_change","candle","fireplace","colorloop",
-            "sunset","sunrise","sparkle","opal","glisten","underwater","cosmos","sunbeam",
-            "enchant","none","finish_effect","stop_effect","stop_hue_effect",
-        ]) };
+        feature.kind = Kind::Enum {
+            values: EnumLabels::Static(&[
+                "blink",
+                "breathe",
+                "okay",
+                "channel_change",
+                "candle",
+                "fireplace",
+                "colorloop",
+                "sunset",
+                "sunrise",
+                "sparkle",
+                "opal",
+                "glisten",
+                "underwater",
+                "cosmos",
+                "sunbeam",
+                "enchant",
+                "none",
+                "finish_effect",
+                "stop_effect",
+                "stop_hue_effect",
+            ]),
+        };
     }
     feature
 }
 
-/// Effect-state messages are manufacturer-specific byte strings. Leave other
-/// Philips2 payload variants to their own decoder.
-pub(crate) fn effect_report(cluster: u16, manufacturer: Option<u16>, payload: &[u8]) -> Option<serde_json::Value> {
-    if cluster != HUE_EFFECT_CLUSTER || manufacturer != Some(SIGNIFY) { return None; }
-    let mut out = serde_json::Map::new();
-    let flags = u16::from_le_bytes(payload.get(..2)?.try_into().ok()?);
-    if flags & !0x21 != 0 { return None; }
-    let mut position = 2;
-    if flags & 0x01 != 0 {
-        out.insert("on".into(),serde_json::json!(*payload.get(position)? != 0));
-        position += 1;
+const GRADIENT_MAX: (f64, f64) = (0.7347, 0.8264);
+const GRADIENT_STYLES: &[&str] = &["linear", "scattered", "mirrored"];
+
+pub(super) fn gradient_frame(value: &serde_json::Value) -> Result<CommandFrame> {
+    let colors = value
+        .as_array()
+        .or_else(|| value.get("colors")?.as_array())
+        .ok_or_else(|| anyhow::anyhow!("gradient requires an array of RGB colors"))?;
+    anyhow::ensure!(
+        (1..=9).contains(&colors.len()),
+        "gradient requires 1 to 9 colors"
+    );
+    let transition = match value.get("transition") {
+        None => 0.4,
+        Some(value) => value
+            .as_f64()
+            .or_else(|| value.as_str()?.parse().ok())
+            .filter(|duration| duration.is_finite())
+            .ok_or_else(|| anyhow::anyhow!("gradient transition must be numeric"))?,
+    };
+    let fade = (transition * 10.0).round().clamp(0.0, 65535.0) as u16;
+    let style = value
+        .get("style")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("linear");
+    let style = GRADIENT_STYLES
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(style))
+        .ok_or_else(|| anyhow::anyhow!("unknown gradient style"))? as u8
+        * 2;
+    let count = colors.len() as u8;
+    let mut payload = Vec::with_capacity(11 + colors.len() * 3);
+    payload.extend([0x50, 0x01]);
+    payload.extend(fade.to_le_bytes());
+    payload.extend([4 + 3 * count, count << 4, style, 0, 0]);
+    for color in colors.iter().rev() {
+        let rgb = crate::light_color::hex_rgb(color.as_str().unwrap_or_default())?;
+        let (x, y) = crate::light_color::rgb_to_xy(rgb, false);
+        let x = (x * 4095.0 / GRADIENT_MAX.0).round().clamp(0.0, 4095.0) as u16;
+        let y = (y * 4095.0 / GRADIENT_MAX.1).round().clamp(0.0, 4095.0) as u16;
+        payload.extend([
+            x as u8,
+            ((y as u8 & 0x0f) << 4) | ((x >> 8) as u8),
+            (y >> 4) as u8,
+        ]);
     }
-    if flags & 0x20 != 0 {
-        let effect = *payload.get(position)?;
+    payload.extend([count << 3, 0]);
+    Ok(hue_frame(payload))
+}
+
+fn xy_hex(x: f64, y: f64) -> String {
+    if y == 0.0 {
+        return "#000000".into();
+    }
+    let z = (1.0 - x - y) / y;
+    let x = x / y;
+    let mut rgb = [
+        x * 1.656492 - 0.354851 - z * 0.255038,
+        -x * 0.707196 + 1.655397 + z * 0.036152,
+        x * 0.051713 - 0.121364 + z * 1.01153,
+    ];
+    let strongest = rgb.iter().copied().fold(1.0, f64::max);
+    if strongest > 1.0 && rgb.iter().filter(|value| **value == strongest).count() == 1 {
+        rgb.iter_mut().for_each(|value| *value /= strongest);
+    }
+    let [r, g, b] = rgb.map(|value| (value.clamp(0.0, 1.0) * 255.0).round() as u8);
+    format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+/// Decode Philips2 attribute state in wire order (gradient precedes speed and parameters).
+pub(crate) fn effect_report(
+    cluster: u16,
+    manufacturer: Option<u16>,
+    payload: &[u8],
+) -> Option<serde_json::Value> {
+    use serde_json::json;
+    if cluster != HUE_EFFECT_CLUSTER || manufacturer != Some(SIGNIFY) {
+        return None;
+    }
+    let flags = u16::from_le_bytes(payload.get(..2)?.try_into().ok()?);
+    if flags & !0x01ff != 0 {
+        return None;
+    }
+    let mut data = payload.get(2..)?;
+    let mut take = |n| {
+        let (head, tail) = data.split_at_checked(n)?;
+        data = tail;
+        Some(head)
+    };
+    let mut out = serde_json::Map::new();
+    if flags & 1 != 0 {
+        out.insert("on".into(), json!(take(1)?[0] != 0));
+    }
+    if flags & 2 != 0 {
+        out.insert("level".into(), json!(take(1)?[0]));
+    }
+    if flags & 4 != 0 {
+        out.insert(
+            "color_temp".into(),
+            json!(u16::from_le_bytes(take(2)?.try_into().ok()?)),
+        );
+        out.insert("color_mode".into(), json!("color_temp"));
+    }
+    if flags & 8 != 0 {
+        let xy = take(4)?;
+        out.insert(
+            "color".into(),
+            json!({
+                "x": f64::from(u16::from_le_bytes([xy[0], xy[1]])) / 65535.0,
+                "y": f64::from(u16::from_le_bytes([xy[2], xy[3]])) / 65535.0,
+            }),
+        );
+        out.insert("color_mode".into(), json!("xy"));
+    }
+    if flags & 16 != 0 {
+        out.insert(
+            "transition".into(),
+            json!(f64::from(u16::from_le_bytes(take(2)?.try_into().ok()?)) / 10.0),
+        );
+    }
+    if flags & 32 != 0 {
+        let effect = take(1)?[0];
         let name = match effect {
             0 => "none".to_owned(),
-            _ => HUE_EFFECTS.iter().find(|(_,id)|*id == effect)
-                .map_or_else(|| format!("unknown_0x{effect:x}"), |(name,_)| (*name).to_owned()),
+            _ => HUE_EFFECTS
+                .iter()
+                .find(|(_, id)| *id == effect)
+                .map_or_else(
+                    || format!("unknown_0x{effect:x}"),
+                    |(name, _)| (*name).to_owned(),
+                ),
         };
-        out.insert("effect".into(),serde_json::json!(name));
-        position += 1;
+        out.insert("effect".into(), json!(name));
     }
-    if position != payload.len() { return None; }
-    out.insert("philips_raw".into(),serde_json::json!(payload.iter().map(|b|format!("{b:02x}")).collect::<String>()));
+    if flags & 0x100 != 0 {
+        let size = usize::from(take(1)?[0]);
+        let gradient = take(size)?;
+        let count = usize::from(*gradient.first()? >> 4);
+        if count > 9 || size != 4 + count * 3 {
+            return None;
+        }
+        let style = match gradient[1] {
+            2 => "scattered",
+            4 => "mirrored",
+            _ => "linear",
+        };
+        let mut xy = Vec::with_capacity(count);
+        let mut rgb = Vec::with_capacity(count);
+        for color in gradient[4..].chunks_exact(3) {
+            let x = f64::from(u16::from(color[0]) | (u16::from(color[1] & 15) << 8)) / 4095.0
+                * GRADIENT_MAX.0;
+            let y = f64::from((u16::from(color[2]) << 4) | u16::from(color[1] >> 4)) / 4095.0
+                * GRADIENT_MAX.1;
+            xy.push(json!({"x":x, "y":y}));
+            rgb.push(xy_hex(x, y));
+        }
+        out.insert("gradient".into(), json!(rgb));
+        out.insert("gradient_xy".into(), json!(xy));
+        out.insert("gradient_style".into(), json!(style));
+    }
+    if flags & 128 != 0 {
+        out.insert("effect_speed".into(), json!(f64::from(take(1)?[0]) / 255.0));
+    }
+    if flags & 64 != 0 {
+        let params = take(2)?;
+        out.insert("gradient_scale".into(), json!(f64::from(params[0]) / 8.0));
+        out.insert("gradient_offset".into(), json!(f64::from(params[1]) / 8.0));
+    }
+    if !data.is_empty() {
+        return None;
+    }
+    out.insert(
+        "philips_raw".into(),
+        json!(
+            payload
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        ),
+    );
     Some(serde_json::Value::Object(out))
 }
 
 /// The effect state Zigbee2MQTT keeps: Hue effects by name, stops as "none"; the short
 /// ZCL effects leave no state
 pub fn effect_state(name: &str) -> Option<&'static str> {
-    if matches!(name, "none" | "stop_hue_effect" | "finish_effect" | "stop_effect") {
+    if matches!(
+        name,
+        "none" | "stop_hue_effect" | "finish_effect" | "stop_effect"
+    ) {
         return Some("none");
     }
-    HUE_EFFECTS.iter().find(|(n, _)| *n == name).map(|(n, _)| *n)
+    HUE_EFFECTS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(n, _)| *n)
 }
 
 const EFFECT: Feature = Feature::new(
     "effect",
     "Effect",
-    Kind::Enum { values: EnumLabels::Static(EFFECTS) },
+    Kind::Enum {
+        values: EnumLabels::Static(EFFECTS),
+    },
     Place::Config,
     Source::Command(Command::HueEffect),
 )
@@ -212,7 +401,12 @@ const fn startup_presets(presets: [Preset; 5]) -> [Preset; 6] {
 }
 
 /// `philips.m.light({colorTemp: {range}})` + `m.identify()`
-const fn white_ambiance(min: f64, max: f64, presets: &'static [Preset], startup: &'static [Preset]) -> [Feature; 11] {
+const fn white_ambiance(
+    min: f64,
+    max: f64,
+    presets: &'static [Preset],
+    startup: &'static [Preset],
+) -> [Feature; 11] {
     [
         common::ON_OFF,
         common::brightness(2.0),
@@ -232,35 +426,13 @@ const fn white_ambiance(min: f64, max: f64, presets: &'static [Preset], startup:
 
 static LTA009_PRESETS: [Preset; 5] = color_temp_presets(153, 454);
 static LTA009_STARTUP: [Preset; 6] = startup_presets(color_temp_presets(153, 454));
-static LTA009_FEATURES: [Feature; 11] = white_ambiance(153.0, 454.0, &LTA009_PRESETS, &LTA009_STARTUP);
-
-pub static LTA009: Definition = Definition {
-    fingerprint: &[Fingerprint::Model("LTA009")],
-    vendor: Shared::Static("Philips"),
-    description: Shared::Static("Hue white ambiance E27 1100lm with Bluetooth"),
-    name: None,
-    card: Card::Light,
-    features: Shared::Static(&LTA009_FEATURES),
-    binds: Shared::Static(&[]),
-    time_base: TimeBase::Zigbee2000,
-    tuya_time_since_2000: false,
-};
+static LTA009_FEATURES: [Feature; 11] =
+    white_ambiance(153.0, 454.0, &LTA009_PRESETS, &LTA009_STARTUP);
 
 static LTA005_PRESETS: [Preset; 5] = color_temp_presets(222, 454);
 static LTA005_STARTUP: [Preset; 6] = startup_presets(color_temp_presets(222, 454));
-static LTA005_FEATURES: [Feature; 11] = white_ambiance(222.0, 454.0, &LTA005_PRESETS, &LTA005_STARTUP);
-
-pub static LTA005: Definition = Definition {
-    fingerprint: &[Fingerprint::Model("LTA005")],
-    vendor: Shared::Static("Philips"),
-    description: Shared::Static("Hue White Ambiance E27 filament screw globe"),
-    name: None,
-    card: Card::Light,
-    features: Shared::Static(&LTA005_FEATURES),
-    binds: Shared::Static(&[]),
-    time_base: TimeBase::Zigbee2000,
-    tuya_time_since_2000: false,
-};
+static LTA005_FEATURES: [Feature; 11] =
+    white_ambiance(222.0, 454.0, &LTA005_PRESETS, &LTA005_STARTUP);
 
 /// `philips.m.light()` + `m.identify()`: dimmable white, no color temperature
 static WHITE_FEATURES: [Feature; 7] = [
@@ -274,17 +446,13 @@ static WHITE_FEATURES: [Feature; 7] = [
     common::IDENTIFY,
 ];
 
-pub static LWA017: Definition = Definition {
-    fingerprint: &[Fingerprint::Model("LWA017")],
-    vendor: Shared::Static("Philips"),
-    description: Shared::Static("Hue white A60 bulb E27 1050lm with Bluetooth"),
-    name: None,
-    card: Card::Light,
-    features: Shared::Static(&WHITE_FEATURES),
-    binds: Shared::Static(&[]),
-    time_base: TimeBase::Zigbee2000,
-    tuya_time_since_2000: false,
-};
+pub(super) fn white_features(color_temp_min: Option<u16>) -> &'static [Feature] {
+    match color_temp_min {
+        Some(153) => &LTA009_FEATURES,
+        Some(222) => &LTA005_FEATURES,
+        _ => &WHITE_FEATURES,
+    }
+}
 
 // ---- RDM001: Hue wall switch module ----
 
@@ -293,7 +461,12 @@ const DEVICE_MODE: Feature = Feature::new(
     "device_mode",
     "Device mode",
     Kind::Enum {
-        values: EnumLabels::Static(&["single_rocker", "single_push_button", "dual_rocker", "dual_push_button"]),
+        values: EnumLabels::Static(&[
+            "single_rocker",
+            "single_push_button",
+            "dual_rocker",
+            "dual_push_button",
+        ]),
     },
     Place::Config,
     Source::Attr {
@@ -314,46 +487,31 @@ const DEVICE_MODE: Feature = Feature::new(
 // Zigbee2MQTT has no description for this one
 .describe("The switches connected to the module: one or two, rockers or push buttons");
 
-pub static RDM001: Definition = Definition {
-    fingerprint: &[
-        Fingerprint::Model("RDM001"),
-        Fingerprint::Model("9290030171"),
-        Fingerprint::Model("RDM004"),
-    ],
-    vendor: Shared::Static("Philips"),
-    description: Shared::Static("Hue wall switch module"),
-    name: None,
-    card: Card::Sensor,
-    features: Shared::Static(&[
-        common::BATTERY,
-        common::action(
-            &[
-                "left_press",
-                "left_press_release",
-                "right_press",
-                "right_press_release",
-                "left_hold",
-                "left_hold_release",
-                "right_hold",
-                "right_hold_release",
-                "toggle",
-                "brightness_move_up",
-                "brightness_move_down",
-                "brightness_stop",
-            ],
-            &[
-                Action::HueButtons(&[(1, "left"), (2, "right")]),
-                Action::Toggle,
-                Action::BrightnessMove,
-            ],
-        ),
-        DEVICE_MODE,
-    ]),
-    // As Zigbee2MQTT: the switch's On/Off commands and Hue notifications come to the hub
-    binds: Shared::Static(&[cluster::ON_OFF, HUE_NOTIFICATION_CLUSTER]),
-    time_base: TimeBase::Zigbee2000,
-    tuya_time_since_2000: false,
-};
+pub(super) const WALL_SWITCH_FEATURES: &[Feature] = &[
+    common::BATTERY,
+    common::action(
+        &[
+            "left_press",
+            "left_press_release",
+            "right_press",
+            "right_press_release",
+            "left_hold",
+            "left_hold_release",
+            "right_hold",
+            "right_hold_release",
+            "toggle",
+            "brightness_move_up",
+            "brightness_move_down",
+            "brightness_stop",
+        ],
+        &[
+            Action::HueButtons(&[(1, "left"), (2, "right")]),
+            Action::Toggle,
+            Action::BrightnessMove,
+        ],
+    ),
+    DEVICE_MODE,
+];
 
 #[cfg(test)]
 mod tests {
@@ -368,14 +526,59 @@ mod tests {
         device
     }
 
-    fn feature(key: &str) -> &'static Feature {
-        LTA009.features.iter().find(|f| f.key == key).unwrap()
+    fn feature(key: &str) -> Feature {
+        features(&lamp())
+            .into_iter()
+            .find(|f| f.key == key)
+            .unwrap()
+    }
+
+    #[test]
+    fn rejects_truncated_gradient_and_preserves_the_wire_style() {
+        let frame = gradient_frame(
+            &json!({"colors":["#ff0000","#0000ff"],"style":"scattered","transition":1}),
+        )
+        .unwrap();
+        assert_eq!(&frame.payload[..9], &[0x50, 0x01, 10, 0, 10, 0x20, 2, 0, 0]);
+        let decoded = effect_report(frame.cluster, frame.manufacturer, &frame.payload).unwrap();
+        assert_eq!(decoded["gradient_style"], "scattered");
+        assert_eq!(decoded["transition"], 1.0);
+        for length in 0..frame.payload.len() {
+            assert!(
+                effect_report(frame.cluster, frame.manufacturer, &frame.payload[..length])
+                    .is_none()
+            );
+        }
     }
 
     #[test]
     fn found_by_model() {
-        assert!(std::ptr::eq(&*definition(&lamp()).unwrap(), &LTA009));
-        assert_eq!(features(&lamp()).len(), LTA009.features.len());
+        for model in [
+            "LTA009",
+            "LTA005",
+            "LWA017",
+            "RDM001",
+            "RDM004",
+            "9290030171",
+        ] {
+            let mut device = lamp();
+            device.model = Some(model.into());
+            assert_eq!(
+                crate::devices::definition_info(&device).unwrap().source,
+                "bundled"
+            );
+            assert!(crate::devices::native_definition(&device).is_none());
+            let def = definition(&device).unwrap();
+            let (expected, binds) = match model {
+                "LTA009" => (white_features(Some(153)), &[][..]),
+                "LTA005" => (white_features(Some(222)), &[][..]),
+                "LWA017" => (white_features(None), &[][..]),
+                _ => (WALL_SWITCH_FEATURES, &[0x0006, 0xfc00][..]),
+            };
+            assert_eq!(json!(def.features), json!(expected));
+            assert_eq!(&*def.binds, binds);
+            assert!(!def.tuya_time_since_2000);
+        }
     }
 
     /// The bytes of Zigbee2MQTT's `hueEffects` table
@@ -383,11 +586,20 @@ mod tests {
     fn hue_effects_match_zigbee2mqtt() {
         let candle = effect_frames("candle").unwrap();
         assert_eq!(candle, [hue_frame(vec![0x21, 0x00, 0x01, 0x01])]);
-        assert_eq!(effect_frames("enchant").unwrap()[0].payload, [0x21, 0x00, 0x01, 0x11]);
-        assert_eq!(effect_frames("none").unwrap(), [hue_frame(vec![0x20, 0x00, 0x00])]);
+        assert_eq!(
+            effect_frames("enchant").unwrap()[0].payload,
+            [0x21, 0x00, 0x01, 0x11]
+        );
+        assert_eq!(
+            effect_frames("none").unwrap(),
+            [hue_frame(vec![0x20, 0x00, 0x00])]
+        );
         let stop = effect_frames("stop_effect").unwrap();
         assert_eq!(stop[1], common::trigger_effect_frame(0xFF));
-        assert_eq!(effect_frames("channel_change").unwrap(), [common::trigger_effect_frame(0x0B)]);
+        assert_eq!(
+            effect_frames("channel_change").unwrap(),
+            [common::trigger_effect_frame(0x0B)]
+        );
         assert!(effect_frames("fireplace").is_err());
         for name in EFFECTS {
             assert!(effect_frames(name).is_ok(), "{name}");
@@ -401,8 +613,16 @@ mod tests {
     fn commands_are_write_only() {
         assert_eq!(feature("effect").access, Access::Write);
         assert_eq!(feature("identify").access, Access::Write);
-        assert!(feature("identify").validate(&lamp(), json!("identify")).is_ok());
-        assert!(feature("effect").validate(&lamp(), json!("rainbow")).is_err());
+        assert!(
+            feature("identify")
+                .validate(&lamp(), json!("identify"))
+                .is_ok()
+        );
+        assert!(
+            feature("effect")
+                .validate(&lamp(), json!("rainbow"))
+                .is_err()
+        );
     }
 
     #[test]
@@ -411,25 +631,55 @@ mod tests {
         assert_eq!(startup.decode_int(0xFFFF), Some(json!("previous")));
         // Inside the range a preset is only a shortcut: the number stays
         assert_eq!(startup.decode_int(153), Some(json!(153.0)));
-        assert_eq!(feature("current_level_startup").decode_int(0), Some(json!("minimum")));
-        assert_eq!(feature("current_level_startup").decode_int(255), Some(json!("previous")));
-        assert_eq!(level_config::ON_LEVEL.decode_int(255), Some(json!("previous")));
-        assert_eq!(level_config::ON_TRANSITION_TIME.decode_int(0xFFFF), Some(json!("disabled")));
-        assert_eq!(level_config::ON_TRANSITION_TIME.decode_int(15), Some(json!(1.5)));
+        assert_eq!(
+            feature("current_level_startup").decode_int(0),
+            Some(json!("minimum"))
+        );
+        assert_eq!(
+            feature("current_level_startup").decode_int(255),
+            Some(json!("previous"))
+        );
+        assert_eq!(
+            level_config::ON_LEVEL.decode_int(255),
+            Some(json!("previous"))
+        );
+        assert_eq!(
+            level_config::ON_TRANSITION_TIME.decode_int(0xFFFF),
+            Some(json!("disabled"))
+        );
+        assert_eq!(
+            level_config::ON_TRANSITION_TIME.decode_int(15),
+            Some(json!(1.5))
+        );
     }
 
     #[test]
     fn presets_validate_and_encode() {
         let device = lamp();
         let startup = feature("color_temp_startup");
-        assert_eq!(startup.validate(&device, json!("previous")).unwrap(), json!("previous"));
+        assert_eq!(
+            startup.validate(&device, json!("previous")).unwrap(),
+            json!("previous")
+        );
         assert_eq!(startup.encode(&json!("previous")).unwrap(), 0xFFFF);
         // A shortcut is written as its value
-        assert_eq!(startup.validate(&device, json!("neutral")).unwrap(), json!(370.0));
+        assert_eq!(
+            startup.validate(&device, json!("neutral")).unwrap(),
+            json!(370.0)
+        );
         assert!(startup.validate(&device, json!("bogus")).is_err());
-        assert_eq!(feature("color_temp").validate(&device, json!("coolest")).unwrap(), json!(153.0));
+        assert_eq!(
+            feature("color_temp")
+                .validate(&device, json!("coolest"))
+                .unwrap(),
+            json!(153.0)
+        );
         let off = &level_config::OFF_TRANSITION_TIME;
-        assert_eq!(off.encode(&off.validate(&device, json!(2.5)).unwrap()).unwrap(), 25);
+        assert_eq!(
+            off.encode(&off.validate(&device, json!(2.5)).unwrap())
+                .unwrap(),
+            25
+        );
         assert_eq!(off.encode(&json!("disabled")).unwrap(), 0xFFFF);
         assert!(off.validate(&device, json!(6553.5)).is_err());
     }
@@ -438,9 +688,18 @@ mod tests {
     fn filament_globe_has_its_own_range() {
         let mut device = lamp();
         device.model = Some("LTA005".into());
-        assert!(std::ptr::eq(&*definition(&device).unwrap(), &LTA005));
-        let ct = features(&device).into_iter().find(|f| f.key == "color_temp").unwrap();
-        assert_eq!(ct.validate(&device, json!("coolest")).unwrap(), json!(222.0));
+        assert_eq!(
+            crate::devices::definition_info(&device).unwrap().source,
+            "bundled"
+        );
+        let ct = features(&device)
+            .into_iter()
+            .find(|f| f.key == "color_temp")
+            .unwrap();
+        assert_eq!(
+            ct.validate(&device, json!("coolest")).unwrap(),
+            json!(222.0)
+        );
         assert!(ct.validate(&device, json!(153)).is_err());
     }
 
@@ -448,11 +707,19 @@ mod tests {
     fn wall_switch_mode_is_manufacturer_specific() {
         let mut device = lamp();
         device.model = Some("RDM001".into());
-        let mode = features(&device).into_iter().find(|f| f.key == "device_mode").unwrap();
-        let Source::Attr { manufacturer, .. } = mode.source else { panic!() };
+        let mode = features(&device)
+            .into_iter()
+            .find(|f| f.key == "device_mode")
+            .unwrap();
+        let Source::Attr { manufacturer, .. } = mode.source else {
+            panic!()
+        };
         assert_eq!(manufacturer, Some(SIGNIFY));
         assert_eq!(mode.encode(&json!("dual_rocker")).unwrap(), 2);
-        let action = features(&device).into_iter().find(|f| f.key == "action").unwrap();
+        let action = features(&device)
+            .into_iter()
+            .find(|f| f.key == "action")
+            .unwrap();
         assert_eq!(action.access, Access::Read);
     }
 
@@ -466,8 +733,22 @@ mod tests {
     fn white_bulb_has_no_color_temperature() {
         let mut device = lamp();
         device.model = Some("LWA017".into());
-        assert!(std::ptr::eq(&*definition(&device).unwrap(), &LWA017));
+        assert_eq!(
+            crate::devices::definition_info(&device).unwrap().source,
+            "bundled"
+        );
         let keys: Vec<_> = features(&device).into_iter().map(|f| f.key).collect();
-        assert_eq!(keys, ["on", "level", "power_on_behavior", "current_level_startup", "execute_if_off", "effect", "identify"]);
+        assert_eq!(
+            keys,
+            [
+                "on",
+                "level",
+                "power_on_behavior",
+                "current_level_startup",
+                "execute_if_off",
+                "effect",
+                "identify"
+            ]
+        );
     }
 }
