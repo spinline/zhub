@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { convertTuyaDefinition, importProfiles, ts } from "../tuya-catalog/import.mjs";
-import { literal, property, standardFeatures } from "./standard.mjs";
+import { literal, property, standardProfile } from "./standard.mjs";
 import { pack } from "./pack.mjs";
 
 const key = ({model, manufacturer}) => JSON.stringify([model, manufacturer ?? null]);
@@ -43,27 +43,42 @@ function identities(node) {
 
 export function compile(sources, manual) {
   const reserved = new Set(manual.map(key));
-  const rows = [], candidates = new Map();
+  const rows = [], candidates = new Map(), ambiguousModels = new Set();
+  let definitionCount = 0;
   for (const { path, text } of sources) {
     const parsed = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
     if (parsed.parseDiagnostics.length) throw new Error(`TypeScript parse error: ${path}`);
-    const modernAliases = new Set(parsed.statements.flatMap(statement => {
+    const modernAliases = new Map(parsed.statements.flatMap(statement => {
       if (!ts.isImportDeclaration(statement) || !/modernExtend$/.test(statement.moduleSpecifier.text)) return [];
       const bindings = statement.importClause?.namedBindings;
-      return bindings && ts.isNamespaceImport(bindings) ? [bindings.name.text] : [];
+      if (bindings && ts.isNamespaceImport(bindings)) return [[bindings.name.text, "*"]];
+      if (bindings && ts.isNamedImports(bindings)) {
+        return bindings.elements.map(entry => [entry.name.text, (entry.propertyName ?? entry.name).text]);
+      }
+      return [];
     }));
     function visit(node) {
       if (ts.isObjectLiteralExpression(node) && property(node, "model") && property(node, "vendor")
         && (property(node, "extend") || property(node, "exposes") || property(node, "zigbeeModel") || property(node, "fingerprint"))) {
+        definitionCount++;
         const label = property(node, "model").getText().slice(0, 100);
+        let vendor = "(dynamic)";
+        try { vendor = literal(property(node, "vendor")); } catch { /* counted separately */ }
         let selected;
         try { selected = identities(node); }
         catch (error) {
-          rows.push({ path, label, status: "Unsupported", reason: error.message });
+          const fingerprints = property(node, "fingerprint");
+          if (fingerprints && ts.isArrayLiteralExpression(fingerprints)) {
+            for (const entry of fingerprints.elements) {
+              const model = property(entry, "modelID");
+              if (model && ts.isStringLiteral(model)) ambiguousModels.add(model.text);
+            }
+          }
+          rows.push({ path, label, vendor, status: "Unsupported", reason: error.message });
           return;
         }
         for (const identity of selected) {
-          const row = { path, label, ...identity };
+          const row = { path, label, vendor, ...identity };
           rows.push(row);
           const id = key(identity);
           if (reserved.has(id)) {
@@ -95,8 +110,8 @@ export function compile(sources, manual) {
         : {
             model: row.model, manufacturer: row.manufacturer,
             vendor: literal(property(node, "vendor")), name: literal(property(node, "model")),
-            description: literal(property(node, "description")), card: "sensor",
-            features: standardFeatures(node, modernAliases),
+            description: literal(property(node, "description")),
+            ...standardProfile(node, modernAliases),
           };
       if (![profile.vendor ?? "Tuya", profile.name, profile.description].every(scalar)) throw new Error("invalid profile metadata");
       profiles.push(profile);
@@ -112,7 +127,20 @@ export function compile(sources, manual) {
       row.reason = error.message;
     }
   }
-  return {profiles, definitions: rows};
+  for (const row of rows) {
+    if (row.model && row.manufacturer && row.status !== "Fully supported" && !reserved.has(key(row)))
+      ambiguousModels.add(row.model);
+  }
+  const withheld = new Set();
+  for (const row of rows) {
+    if (!row.manufacturer && row.status === "Fully supported" && ambiguousModels.has(row.model)) {
+      row.status = "Partially supported";
+      row.reason = "Model fallback withheld because a specific variant needs review";
+      withheld.add(row.model);
+    }
+  }
+  return {profiles: profiles.filter(profile => profile.manufacturer || !withheld.has(profile.model)),
+    definitions: rows, definitionCount};
 }
 
 export function verifyReference(source) {
@@ -148,15 +176,27 @@ export function catalogChanges(profiles, previous) {
   return changes;
 }
 
+function catalogVersion(revision) {
+  if (!/^[a-f0-9]{40}$/.test(revision)) throw new Error("invalid upstream revision");
+  const hash = createHash("sha256");
+  for (const file of ["tools/z2m-compiler/compiler.mjs", "tools/z2m-compiler/standard.mjs",
+    "tools/z2m-compiler/pack.mjs", "tools/tuya-catalog/import.mjs",
+    "profiles/catalog.json", "profiles/default.json", "profiles/sonoff.json"]) {
+    const body = readFileSync(new URL(`../../${file}`, import.meta.url));
+    hash.update(`${file}:${body.length}:`).update(body);
+  }
+  return `1-${revision.slice(0, 12)}-${hash.digest("hex").slice(0, 12)}`;
+}
+
 function main([action, ...args]) {
+  if (action === "version" && args.length === 1) return console.log(catalogVersion(args[0]));
   if (action === "verify-reference" && args[0]) return verifyReference(readFileSync(args[0], "utf8"));
   if (action !== "build" || args.length < 2 || args.length > 3) throw new Error("usage: compiler.mjs build <upstream checkout> <output directory> [previous catalog.json] | verify-reference <pinned tuya.ts>");
   const [checkout, output, previousPath] = args;
   const revision = execFileSync("git", ["-C", checkout, "rev-parse", "HEAD"], {encoding: "utf8"}).trim();
-  if (!/^[a-f0-9]{40}$/.test(revision)) throw new Error("invalid upstream revision");
   const {license} = JSON.parse(readFileSync(join(checkout, "package.json"), "utf8"));
   if (license !== "MIT") throw new Error(`upstream license requires review: ${license}`);
-  const metadata = {version: `1-${revision.slice(0, 12)}`, source_commit: revision, license};
+  const metadata = {version: catalogVersion(revision), source_commit: revision, license};
   const manual = ["catalog", "default", "sonoff"].map(name =>
     JSON.parse(readFileSync(new URL(`../../profiles/${name}.json`, import.meta.url), "utf8")).profiles);
   const sources = sourceFiles(join(checkout, "src/devices")).map(path =>
@@ -170,7 +210,18 @@ function main([action, ...args]) {
   writeFileSync(join(output, "catalog.json"), JSON.stringify({version: 1, profiles}, null, 2) + "\n");
   const previous = previousPath ? JSON.parse(readFileSync(previousPath, "utf8")) : undefined;
   if (previous && (previous.version !== 1 || !Array.isArray(previous.profiles))) throw new Error("invalid previous catalog");
+  const counts = rows => Object.fromEntries(Object.entries(Object.groupBy(rows, row => row.status))
+    .map(([status, matching]) => [status, matching.length]));
+  const brandCoverage = Object.entries(Object.groupBy(result.definitions, row => row.vendor)).map(([vendor, matching]) => ({
+    vendor, fingerprints_or_unresolved: matching.length, outcomes: counts(matching),
+    fully_converted_percent: 100 * matching.filter(row => row.status === "Fully supported").length / matching.length,
+  })).sort((a,b) => a.vendor.localeCompare(b.vendor));
+  const blockerCounts = Object.entries(Object.groupBy(result.definitions.filter(row => row.reason), row => row.reason))
+    .map(([reason, matching]) => ({reason, count: matching.length})).sort((a,b) => b.count - a.count);
   const report = {metadata, profiles: profiles.length, generated: result.profiles.length,
+    ast_definition_count: result.definitionCount,
+    unique_fingerprints: new Set(result.definitions.filter(row => row.model).map(key)).size,
+    outcomes: counts(result.definitions), brand_coverage: brandCoverage, blockers: blockerCounts,
     changes: catalogChanges(profiles, previous?.profiles ?? manual[0]), definitions: result.definitions};
   writeFileSync(join(output, "report.json"), JSON.stringify(report, null, 2) + "\n");
   writeFileSync(join(output, "LICENSE.upstream"), readFileSync(join(checkout, "LICENSE")));

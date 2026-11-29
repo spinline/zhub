@@ -360,9 +360,8 @@ async fn upload_catalog(State(hub): State<Arc<Hub>>, request: Request) -> ApiRes
     // The staging file stays owned by the blocking task if the HTTP client disconnects.
     let count = tokio::task::spawn_blocking(move || {
         let _update = _update;
-        catalog::activate(&directory, staged.path())
+        update_catalog_profiles(&hub, || catalog::activate(&directory, staged.path()))
     }).await??;
-    for device in hub.devices() { hub.republish(&device.device.ieee); }
     Ok(Json(json!({"profiles": count})))
 }
 
@@ -372,10 +371,23 @@ async fn rollback_catalog(State(hub): State<Arc<Hub>>) -> ApiResult {
     let directory = hub.data_directory().to_path_buf();
     tokio::task::spawn_blocking(move || {
         let _update = update;
-        catalog::rollback(&directory)
+        update_catalog_profiles(&hub, || catalog::rollback(&directory))
     }).await??;
-    for device in hub.devices() { hub.republish(&device.device.ieee); }
     Ok(Json(json!({"ok": true})))
+}
+
+/// Compare selected profiles outside the async worker. Republishing uses the
+/// existing MQTT discovery diff, including deletion of obsolete retained topics.
+fn update_catalog_profiles<T>(hub: &Hub, update: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let devices = hub.catalog_devices();
+    let previous: Vec<_> = devices.iter().map(catalog::revision).collect();
+    let result = update()?;
+    for (device, revision) in devices.iter().zip(previous) {
+        if catalog::revision(device) != revision {
+            hub.republish(&device.ieee);
+        }
+    }
+    Ok(result)
 }
 
 #[derive(Deserialize)]

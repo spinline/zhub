@@ -92,3 +92,35 @@ catalog path from the hub, radio and Matter.
 Create the fixtures with `node tools/z2m-compiler/benchmark.mjs /tmp/zhub-benchmark`
 and run `zhub --catalog-benchmark` with a generated package path. To measure
 production memory separately, sample the running hub on the target host.
+
+## Compatibility audit and catalog changes
+
+A build reports AST-recognized definition objects, unique model/manufacturer
+keys, conversion outcomes per brand and the most common blockers. A source
+definition can generate several rows, and a definition with a dynamic identity
+can produce an unresolved row. The count of rows therefore differs from the
+count of device definitions. The report counts existing manually selected
+profiles separately from new automatic conversions.
+
+A model-only generated profile is withheld when a recognized specific
+manufacturer variant for its model cannot be converted. Exact converted
+variants keep their own profiles. Manual, bundled and native definitions keep
+their existing priority. The negative LRU holds at most 64 bounded keys per
+catalog. An I/O or parse error never populates that cache. Update and rollback
+open a fresh catalog generation with empty caches.
+
+Upload and rollback compare the previously selected profile bodies with the new
+ones. Zhub republishes only the affected paired devices. MQTT's discovery diff
+updates configurations and removes obsolete retained configurations known to
+the running bridge. Catalog changes preserve stored Zigbee and Matter identity.
+Review the reporting and binding tabs before explicitly changing configuration
+on a paired device.
+
+From Settings, the browser can check the public Zhub repository on GitHub's
+HTTPS API. The version includes both the upstream revision and a digest of the
+compiler inputs. Release notes show changes against the preceding release.
+The GitHub download link supplies the SHA-256 published by GitHub for the
+specific release asset. After downloading, select the local package and use
+the existing verified streaming upload. The GitHub asset CDN does not permit
+cross-origin reads, so checking for an update and installing the file remain
+separate browser actions. Manual local packages still work offline.

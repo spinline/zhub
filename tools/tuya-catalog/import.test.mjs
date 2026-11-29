@@ -163,3 +163,15 @@ test("preserves literal numeric settings and the MQTT values of explicit binary 
   assert.throws(() => importProfiles(radar.replace('"ON", "OFF"', '"YES", "NO"'), empty, ["_TZE_radar"]),
     /unsupported binary expose/);
 });
+
+test("preserves literal, sparse Tuya enum wire values and rejects mixed encodings", () => {
+  const input = fixture
+    .replace("tuya.exposes.temperatureUnit()", 'e.enum("temperature_unit", ea.STATE_SET, ["celsius", "fahrenheit"])')
+    .replace("tuya.valueConverter.temperatureUnitEnum",
+      "tuya.valueConverterBasic.lookup({celsius: tuya.enum(7), fahrenheit: tuya.enum(99)})");
+  const profile = importProfiles(input, empty, ["_TZE_example"]).profiles[0];
+  assert.deepEqual(profile.features[1].kind, {
+    type: "enum", wire: "enum", options: [{raw:7,value:"celsius"},{raw:99,value:"fahrenheit"}],
+  });
+  assert.throws(() => importProfiles(input.replace("tuya.enum(99)", "99"), empty, ["_TZE_example"]), /mixed lookup wire types/);
+});

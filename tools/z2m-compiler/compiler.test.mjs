@@ -46,3 +46,22 @@ test("reports only added, changed and removed release profiles", () => {
     added: [profile("add")], changed: [profile("change", "revised")], removed: [profile("remove")],
   });
 });
+
+test("withholds a model fallback when an exact hardware variant requires native code", () => {
+  const sources = definitions(`import {onOff as relay, identify} from "./modernExtend";
+  const definitions = [
+    {zigbeeModel:["SHARED"], model:"Shared", vendor:"A", description:"Switch", extend:[relay()]},
+    {fingerprint:[{modelID:"SHARED",manufacturerName:"special"}], model:"Variant", vendor:"A",
+      description:"Custom switch", configure() {}, extend:[relay()]},
+    {fingerprint:[{modelID:"SHARED",manufacturerName:"ordinary"}], model:"Safe", vendor:"A",
+      description:"Ordinary switch", extend:[relay({powerOnBehavior:false}), identify()]},
+  ];`);
+  const result = compile(sources, []);
+  assert.equal(result.definitionCount, 3);
+  assert.equal(result.profiles.length, 1);
+  assert.equal(result.profiles[0].manufacturer, "ordinary");
+  assert.equal(result.profiles[0].card, "outlet");
+  assert.equal(result.profiles[0].identify, true);
+  assert.equal(result.profiles[0].features[0].zcl.on_off_command, true);
+  assert.match(result.definitions[0].reason, /fallback withheld/);
+});

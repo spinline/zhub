@@ -35,7 +35,8 @@ jobs:
           url=https://github.com/Koenkk/zigbee-herdsman-converters.git
           sha=$(git ls-remote "$url" HEAD | cut -f1)
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-          tag="catalog-${sha:0:12}"
+          npm ci --prefix tools/tuya-catalog --ignore-scripts
+          tag="catalog-$(node tools/z2m-compiler/compiler.mjs version "$sha")"
           printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
           gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,isDraft \
             --jq 'map(select(.isDraft == false and (.tagName | startswith("catalog-")))) | .[0].tagName // ""' > "$RUNNER_TEMP/previous-catalog-tag"
@@ -56,7 +57,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          npm ci --prefix tools/tuya-catalog --ignore-scripts
           node --test tools/tuya-catalog/import.test.mjs tools/z2m-compiler/compiler.test.mjs
           node tools/z2m-compiler/compiler.mjs verify-reference "$RUNNER_TEMP/reference-tuya.ts"
           previous=()
@@ -99,6 +99,7 @@ jobs:
           TAG: ${{ needs.catalog.outputs.tag }}
         run: |
           sha256sum -c device-catalog.zpc.sha256
+          jq -c '{version:.metadata.version, added:(.changes.added|length), changed:(.changes.changed|length), removed:(.changes.removed|length)}' report.json > release-notes.json
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
-            --title "Device catalog $TAG" --notes "Verified catalog package and upstream compatibility report." \
+            --title "Device catalog $TAG" --notes-file release-notes.json \
             device-catalog.zpc device-catalog.zpc.sha256 catalog.json report.json LICENSE.upstream

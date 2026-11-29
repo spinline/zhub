@@ -167,6 +167,7 @@ pub enum Conv {
     CatalogEnum(std::sync::Arc<[(i64, Shared<str>)]>),
     /// Battery in half-percent units; 0xFF means unknown
     BatteryHalfPercent,
+    Illuminance,
     Text,
 }
 
@@ -187,6 +188,11 @@ impl Conv {
                 .map(|(_, name)| json!(name)),
             Self::CatalogEnum(ref map) => map.iter().find(|(value, _)| *value == raw).map(|(_, name)| json!(name)),
             Self::BatteryHalfPercent => (raw != 0xFF).then(|| json!((raw / 2).clamp(0, 100))),
+            Self::Illuminance => match raw {
+                0 => Some(json!(0)),
+                1..=0xfffe => Some(round2(10_f64.powf((raw - 1) as f64 / 10_000.0))),
+                _ => None,
+            },
             Self::Text => None,
         }
     }
@@ -220,7 +226,7 @@ impl Conv {
                 let name = value.as_str().unwrap_or_default();
                 map.iter().find(|(_, label)| label == &name).map(|(raw, _)| *raw).with_context(|| format!("invalid option: {value}"))
             }
-            Self::Bit(_) | Self::BatteryHalfPercent | Self::Text => bail!("this feature is read-only"),
+            Self::Bit(_) | Self::BatteryHalfPercent | Self::Illuminance | Self::Text => bail!("this feature is read-only"),
         }
     }
 }
@@ -738,6 +744,9 @@ mod tests {
     fn battery_and_bits() {
         assert_eq!(Conv::BatteryHalfPercent.decode_int(200), Some(json!(100)));
         assert_eq!(Conv::BatteryHalfPercent.decode_int(0xFF), None);
+        assert_eq!(Conv::Illuminance.decode_int(0), Some(json!(0)));
+        assert_eq!(Conv::Illuminance.decode_int(10_001).and_then(|v| v.as_f64()), Some(10.0));
+        assert_eq!(Conv::Illuminance.decode_int(0xffff), None);
         assert_eq!(Conv::Bit(3).decode_int(0x0009), Some(json!(true)));
         assert_eq!(Conv::Bit(1).decode_int(0x0009), Some(json!(false)));
     }

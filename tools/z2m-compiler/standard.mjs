@@ -84,17 +84,71 @@ function batteryFeatures(args) {
   return fields;
 }
 
-export function standardFeatures(definition, aliases) {
+function switchFeatures(args) {
+  check(args && Object.keys(args).every(key => ["powerOnBehavior", "configureReporting", "description"].includes(key)),
+    "unsupported onOff option");
+  const {powerOnBehavior = true, configureReporting = true, description = "On/off state of this switch"} = args;
+  check(typeof powerOnBehavior === "boolean" && typeof configureReporting === "boolean" && typeof description === "string",
+    "invalid onOff option");
+  const features = [{
+    key:"on", label:"State", description, place:"card", writable:true, kind:{type:"binary",on:1,off:0},
+    zcl:{cluster:6, attribute:0, data_type:16, on_off_command:true,
+      report:configureReporting ? {min:0,max:65000,change:1} : undefined},
+  }];
+  if (powerOnBehavior) features.push({
+    key:"power_on_behavior", label:"Power-on behavior", description:"Controls the state after power is restored",
+    place:"config", writable:true,
+    kind:{type:"enum",options:[[0,"off"],[1,"on"],[2,"toggle"],[255,"previous"]].map(([raw,value]) => ({raw,value}))},
+    zcl:{cluster:6, attribute:0x4003, data_type:48},
+  });
+  return features;
+}
+
+function occupancyFeatures(args) {
+  check(args && Object.keys(args).every(key => ["reporting", "reportingConfig"].includes(key)), "unsupported occupancy option");
+  const {reporting: enabled = true, reportingConfig = {min:"MIN",max:"1_HOUR",change:0}} = args;
+  check(typeof enabled === "boolean", "invalid occupancy reporting flag");
+  return [{
+    key:"occupancy", label:"Occupancy", description:"Indicates whether the device detected occupancy", place:"card",
+    kind:{type:"bit",bit:0}, zcl:{cluster:0x0406,attribute:0,data_type:0x18,report:enabled ? reporting(reportingConfig) : undefined},
+  }];
+}
+
+function illuminanceFeatures(args) {
+  check(args && Object.keys(args).every(key => ["reporting"].includes(key)), "unsupported illuminance option");
+  const {reporting: report = {min:"10_SECONDS",max:"1_HOUR",change:5}} = args;
+  return [{
+    key:"illuminance", label:"Illuminance", description:"Measured illuminance. 0 = too low to be measured", place:"card",
+    kind:{type:"illuminance"}, zcl:{cluster:0x0400,attribute:0,data_type:0x21,report:reporting(report)},
+  }];
+}
+
+export function standardProfile(definition, aliases) {
   const extensions = property(definition, "extend");
   const allowed = new Set(["model", "vendor", "description", "fingerprint", "zigbeeModel", "extend"]);
   check(definition.properties.every(p => ts.isPropertyAssignment(p) && allowed.delete(p.name.text)), "custom definition field needs native review");
   check(extensions && ts.isArrayLiteralExpression(extensions) && extensions.elements.length, "missing literal Modern Extend list");
+  let identify = false, card = "sensor";
   const features = extensions.elements.flatMap(extension => {
-    check(ts.isCallExpression(extension) && ts.isPropertyAccessExpression(extension.expression) &&
-      aliases.has(extension.expression.expression.getText()) && extension.arguments.length <= 1, "unsupported Modern Extend expression");
-    const extensionName = extension.expression.name.text;
+    check(ts.isCallExpression(extension) && extension.arguments.length <= 1, "unsupported Modern Extend expression");
+    const {expression} = extension;
+    const extensionName = ts.isPropertyAccessExpression(expression) && aliases.get(expression.expression.getText()) === "*"
+      ? expression.name.text : ts.isIdentifier(expression) ? aliases.get(expression.text) : undefined;
+    check(extensionName && extensionName !== "*", "unsupported Modern Extend expression");
     const input = extension.arguments.length ? literal(extension.arguments[0]) : {};
     if (extensionName === "battery") return batteryFeatures(input);
+    if (extensionName === "onOff") {
+      card = "outlet";
+      return switchFeatures(input);
+    }
+    if (extensionName === "occupancy") return occupancyFeatures(input);
+    if (extensionName === "illuminance") return illuminanceFeatures(input);
+    if (extensionName === "identify") {
+      check(!identify && Object.keys(input).every(key => key === "isSleepy") &&
+        (input.isSleepy === undefined || input.isSleepy === false), "unsupported identify option");
+      identify = true;
+      return [];
+    }
     const preset = Object.hasOwn(presets, extensionName) ? presets[extensionName] : null;
     check(preset || ["numeric", "binary", "enumLookup"].includes(extensionName), `unsupported Modern Extend ${extensionName}`);
     const args = { ...(preset && { access: "STATE_GET", ...preset }), ...input };
@@ -124,6 +178,7 @@ export function standardFeatures(definition, aliases) {
     }
     return { key: args.name, label: args.label ?? args.name, description: args.description, place, writable, kind, zcl };
   });
-  check(features.length && new Set(features.map(feature => feature.key)).size === features.length, "missing or duplicate feature names");
-  return features;
+  check((features.length || identify) && new Set(features.map(feature => feature.key)).size === features.length,
+    "missing or duplicate feature names");
+  return {card, features, ...(identify && {identify})};
 }

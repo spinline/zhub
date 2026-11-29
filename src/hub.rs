@@ -1136,6 +1136,15 @@ impl Hub {
         self.events.subscribe()
     }
 
+    pub(crate) fn catalog_devices(&self) -> Vec<Device> {
+        self.data.lock().unwrap().devices.values().map(|device| {
+            let mut identity = Device::new(device.ieee.clone(), device.nwk);
+            identity.model.clone_from(&device.model);
+            identity.manufacturer.clone_from(&device.manufacturer);
+            identity
+        }).collect()
+    }
+
     pub fn devices(&self) -> Vec<DeviceView> {
         let data = self.data.lock().unwrap();
         data.devices.values().map(|d| self.view(d, &data.settings)).collect()

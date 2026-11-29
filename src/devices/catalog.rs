@@ -32,12 +32,15 @@ pub const MAX_PACKED_BYTES: u64 = 64 * 1024 * 1024;
 const MAGIC: &[u8; 8] = b"ZHUBPC01";
 const RECORD_SIZE: u64 = 20;
 const CACHE_CAPACITY: usize = 32;
+const NEGATIVE_CAPACITY: usize = 64;
+type MissingFingerprint = (Option<Box<str>>, Option<Box<str>>);
 const MAX_PROFILE_BYTES: usize = 256 * 1024;
 
 pub(super) struct Catalog {
     source: CatalogSource,
     index: Index,
     cache: Mutex<VecDeque<(u64, Arc<LoadedProfile>)>>,
+    missing: Mutex<VecDeque<MissingFingerprint>>,
 }
 
 enum Index {
@@ -78,6 +81,7 @@ struct LoadedProfile {
     model: Option<Shared<str>>,
     manufacturer: Option<Shared<str>>,
     definition: Shared<Definition>,
+    revision: [u8; 32],
     query_on_announce: bool,
     tuya_endpoint: Option<u8>,
     mqtt_on_off: Vec<Shared<str>>,
@@ -101,6 +105,8 @@ struct Profile {
     binds: Vec<u16>,
     #[serde(default)]
     time_base: TimeBase,
+    #[serde(default)]
+    identify: bool,
     features: Vec<Field>,
 }
 
@@ -128,6 +134,9 @@ struct ZclAttribute {
     attribute: u16,
     data_type: u8,
     report: Option<Report>,
+    manufacturer: Option<u16>,
+    #[serde(default)]
+    on_off_command: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -153,6 +162,7 @@ enum FieldKind {
         options: Vec<EnumOption>,
     },
     Bitmap,
+    Illuminance,
     Text,
     BatteryHalfPercent,
     Bit {
@@ -225,7 +235,7 @@ impl Profile {
                         .name
                         .as_ref()
                         .is_none_or(|value| !value.trim().is_empty())
-                    && !profile.features.is_empty(),
+                    && (profile.identify || !profile.features.is_empty()),
                 "incomplete device profile"
             );
             ensure!(
@@ -243,6 +253,7 @@ impl Profile {
                 profile.model
             );
             let mut keys = BTreeSet::new();
+            if profile.identify { keys.insert("identify"); }
             let mut datapoints = BTreeSet::new();
             let mut attributes = BTreeSet::new();
             for feature in &profile.features {
@@ -261,7 +272,7 @@ impl Profile {
                         && feature
                             .zcl
                             .as_ref()
-                            .is_none_or(|zcl| attributes.insert((zcl.cluster, zcl.attribute))),
+                            .is_none_or(|zcl| attributes.insert((zcl.cluster, zcl.attribute, zcl.manufacturer))),
                     "duplicate feature, datapoint or attribute in {}: {}",
                     profile.model,
                     feature.key
@@ -289,16 +300,19 @@ impl Profile {
     fn compile(self) -> LoadedProfile {
         let mqtt_on_off = self.features.iter().filter(|field| field.mqtt_on_off)
             .map(|field| Shared::owned(field.key.clone())).collect();
+        let mut features: Vec<_> = self.features.into_iter().map(Field::compile).collect();
+        if self.identify { features.push(super::common::IDENTIFY.clone()); }
         LoadedProfile {
             model: None,
             manufacturer: None,
+            revision: [0; 32],
             definition: Shared::Owned(Arc::new(Definition {
                 fingerprint: &[],
                 vendor: self.vendor.map_or(Shared::Static("Tuya"), Shared::owned),
                 description: Shared::owned(self.description),
                 name: self.name.map(Shared::owned),
                 card: self.card,
-                features: Shared::Owned(self.features.into_iter().map(Field::compile).collect()),
+                features: Shared::Owned(features.into()),
                 binds: Shared::Owned(self.binds.into()),
                 time_base: self.time_base,
                 tuya_time_since_2000: self.tuya_time_since_2000,
@@ -330,6 +344,7 @@ impl Field {
                         | FieldKind::Enum { .. }
                         | FieldKind::Binary { .. }
                         | FieldKind::Bit { .. }
+                        | FieldKind::Illuminance
                 ) && matches!(
                     zcl.data_type,
                     types::UINT8
@@ -343,6 +358,12 @@ impl Field {
                         | types::BITMAP16
                 ),
                 "unsupported ZCL field type"
+            );
+            ensure!(
+                !zcl.on_off_command || (self.writable && self.key == "on" && zcl.cluster == 6 && zcl.attribute == 0
+                    && zcl.data_type == types::BOOL && zcl.manufacturer.is_none()
+                    && matches!(self.kind, FieldKind::Binary { on: 1, off: 0, .. })),
+                "invalid native On/Off command mapping"
             );
             ensure!(
                 zcl.report.is_none_or(|report| report.min <= report.max),
@@ -396,6 +417,11 @@ impl Field {
                         "duplicate or invalid enum option"
                     );
                 }
+            }
+            FieldKind::Illuminance => {
+                ensure!(!self.writable && self.zcl.as_ref().is_some_and(|zcl|
+                    zcl.cluster == 0x0400 && zcl.attribute == 0 && zcl.data_type == types::UINT16),
+                    "unsupported illuminance mapping");
             }
             FieldKind::Bitmap | FieldKind::Text => {
                 ensure!(!self.writable, "this data type is read-only")
@@ -456,13 +482,13 @@ impl Field {
                 attr: zcl.attribute,
                 ty: zcl.data_type,
                 conv,
-                write: if self.writable {
+                write: if zcl.on_off_command { Write::OnOff } else if self.writable {
                     Write::Attribute
                 } else {
                     Write::No
                 },
                 report: zcl.report,
-                manufacturer: None,
+                manufacturer: zcl.manufacturer,
             },
             None => Source::Tuya {
                 dp: self.dp.expect("validated Tuya datapoint"),
@@ -516,6 +542,10 @@ impl Field {
                 (Kind::Enum { values: EnumLabels::Owned(labels) },
                     source(wire.map_or(dp_type::VALUE, DiscreteWire::ty), Conv::CatalogEnum(raw)))
             }
+            FieldKind::Illuminance => (
+                super::common::numeric("lx", None, None, None),
+                source(dp_type::VALUE, Conv::Illuminance),
+            ),
             FieldKind::Bitmap => (
                 super::common::numeric("", None, None, None),
                 source(
@@ -718,14 +748,14 @@ fn scan_index(reader: impl BufRead, allow_missing_model: bool) -> Result<Box<[Re
 impl Catalog {
     fn embedded(bytes: &'static [u8], allow_missing_model: bool) -> Result<Self> {
         let index = scan_index(Cursor::new(bytes), allow_missing_model)?;
-        Ok(Self { source: CatalogSource::Embedded(bytes), index: Index::Legacy(index), cache: Mutex::default() })
+        Ok(Self { source: CatalogSource::Embedded(bytes), index: Index::Legacy(index), cache: Mutex::default(), missing: Mutex::default() })
     }
 
     fn disk(path: &Path) -> Result<Self> {
         let file = File::open(path)?;
         ensure!(file.metadata()?.len() <= MAX_CATALOG_BYTES, "legacy catalog exceeds its 1 MiB limit");
         let index = scan_index(BufReader::new(&file), false)?;
-        Ok(Self { source: CatalogSource::Disk(Mutex::new(file)), index: Index::Legacy(index), cache: Mutex::default() })
+        Ok(Self { source: CatalogSource::Disk(Mutex::new(file)), index: Index::Legacy(index), cache: Mutex::default(), missing: Mutex::default() })
     }
 
     fn packed(path: &Path, validate: bool) -> Result<Self> {
@@ -748,7 +778,7 @@ impl Catalog {
             && metadata.source_commit.bytes().all(|b| b.is_ascii_hexdigit())
             && !metadata.license.is_empty(), "incomplete catalog metadata");
         let catalog = Self { source: CatalogSource::Disk(Mutex::new(file)),
-            index: Index::Packed { start, count, metadata }, cache: Mutex::default() };
+            index: Index::Packed { start, count, metadata }, cache: Mutex::default(), missing: Mutex::default() };
         if validate {
             let mut offset = data_start;
             let mut previous = None;
@@ -759,7 +789,7 @@ impl Catalog {
                 ensure!(record.offset == offset, "invalid packed profile offset");
                 offset += u64::from(record.size);
                 ensure!(offset <= length, "packed profile exceeds end of file");
-                let profile = catalog.load_profile(record)?;
+                let (profile, _) = catalog.load_profile(record)?;
                 profile.validate()?;
                 ensure!(fingerprint(Some(&profile.model), profile.manufacturer.as_deref()) == record.hash,
                     "packed fingerprint does not match its profile");
@@ -787,71 +817,95 @@ impl Catalog {
         }
     }
 
-    fn load_profile(&self, record: Record) -> Result<Profile> {
+    fn load_profile(&self, record: Record) -> Result<(Profile, [u8; 32])> {
         ensure!((1..=MAX_PROFILE_BYTES).contains(&(record.size as usize)), "invalid profile size");
         match &self.source {
             CatalogSource::Embedded(bytes) => {
                 let start = record.offset as usize;
-                Ok(serde_json::from_slice(&bytes[start..start + record.size as usize])?)
+                let body = &bytes[start..start + record.size as usize];
+                Ok((serde_json::from_slice(body)?, Sha256::digest(body).into()))
             }
             CatalogSource::Disk(file) => {
                 let mut file = file.lock().unwrap();
                 file.seek(SeekFrom::Start(record.offset))?;
                 let mut bytes = vec![0; record.size as usize];
                 file.read_exact(&mut bytes)?;
-                Ok(serde_json::from_slice(&bytes)?)
+                Ok((serde_json::from_slice(&bytes)?, Sha256::digest(&bytes).into()))
             }
         }
     }
 
-    fn find(&self, model: Option<&str>, manufacturer: Option<&str>) -> Option<Arc<LoadedProfile>> {
+    fn lookup(&self, model: Option<&str>, manufacturer: Option<&str>) -> Result<Option<Arc<LoadedProfile>>> {
         let mut cache = self.cache.lock().unwrap();
         if let Some(pos) = cache.iter().position(|(_, profile)| profile.matches(model, manufacturer)) {
             let entry = cache.remove(pos).unwrap();
             let profile = entry.1.clone();
             cache.push_front(entry);
-            return Some(profile);
+            return Ok(Some(profile));
+        }
+        let mut missing = self.missing.lock().unwrap();
+        if let Some(pos) = missing.iter().position(|(m, vendor)|
+            (m.as_deref(), vendor.as_deref()) == (model, manufacturer))
+        {
+            let entry = missing.remove(pos).unwrap();
+            missing.push_front(entry);
+            return Ok(None);
         }
         let hash = fingerprint(model, manufacturer);
         let (mut lo, mut hi) = (0, self.index.len());
         while lo < hi {
             let middle = lo + (hi - lo) / 2;
-            if self.record(middle).ok()?.hash < hash { lo = middle + 1; } else { hi = middle; }
+            if self.record(middle)?.hash < hash { lo = middle + 1; } else { hi = middle; }
         }
         for i in lo..self.index.len() {
-            let record = self.record(i).ok()?;
+            let record = self.record(i)?;
             if record.hash != hash { break; }
-            match self.load_profile(record) {
-                Ok(raw) if manufacturer == raw.manufacturer.as_deref()
-                    && model.is_none_or(|model| model == raw.model) => {
-                    if let Err(error) = raw.validate() {
-                        tracing::warn!("Invalid device profile: {error:#}");
-                        return None;
-                    }
-                    let mut profile = raw.compile();
-                    profile.model = model.map(|model| Shared::owned(model.to_owned()));
-                    profile.manufacturer = manufacturer.map(|manufacturer| Shared::owned(manufacturer.to_owned()));
-                    let profile = Arc::new(profile);
-                    cache.push_front((record.offset, profile.clone()));
-                    if cache.len() > CACHE_CAPACITY { cache.pop_back(); }
-                    return Some(profile);
-                }
-                Ok(_) => {}
-                Err(error) => tracing::warn!("Cannot read device profile: {error:#}"),
+            let (raw, revision) = self.load_profile(record)?;
+            if manufacturer == raw.manufacturer.as_deref() && model.is_none_or(|m| m == raw.model) {
+                raw.validate()?;
+                let mut profile = raw.compile();
+                profile.revision = revision;
+                profile.model = model.map(|value| Shared::owned(value.to_owned()));
+                profile.manufacturer = manufacturer.map(|value| Shared::owned(value.to_owned()));
+                let profile = Arc::new(profile);
+                cache.push_front((record.offset, profile.clone()));
+                if cache.len() > CACHE_CAPACITY { cache.pop_back(); }
+                return Ok(Some(profile));
             }
         }
-        None
+        if [model, manufacturer].into_iter().flatten().all(|value| value.len() <= 256) {
+            missing.push_front((model.map(Box::from), manufacturer.map(Box::from)));
+            if missing.len() > NEGATIVE_CAPACITY { missing.pop_back(); }
+        }
+        Ok(None)
+    }
+
+    #[cfg(test)]
+    fn find(&self, model: Option<&str>, manufacturer: Option<&str>) -> Option<Arc<LoadedProfile>> {
+        self.lookup(model, manufacturer).unwrap()
     }
 
     fn profile(&self, device: &Device, allow_missing_model: bool) -> Option<Arc<LoadedProfile>> {
         let model = device.model.as_deref();
         let manufacturer = device.manufacturer.as_deref();
-        match model {
-            Some(model) => manufacturer.and_then(|m| self.find(Some(model), Some(m)))
-                .or_else(|| self.find(Some(model), None)),
-            None if allow_missing_model => manufacturer.and_then(|m| self.find(None, Some(m))),
-            None => None,
-        }
+        let result: Result<_> = (|| {
+            if let Some(model) = model {
+                if let Some(vendor) = manufacturer
+                    && let Some(exact) = self.lookup(Some(model), Some(vendor))?
+                {
+                    return Ok(Some(exact));
+                }
+                return self.lookup(Some(model), None);
+            }
+            if allow_missing_model && manufacturer.is_some() {
+                return self.lookup(None, manufacturer);
+            }
+            Ok(None)
+        })();
+        result.unwrap_or_else(|error| {
+            tracing::warn!("Cannot look up device profile: {error:#}");
+            None
+        })
     }
 }
 
@@ -873,6 +927,11 @@ fn resolved_profile(device: &Device) -> Option<(&'static str, Arc<LoadedProfile>
             let catalog = GENERATED.read().unwrap().clone()?;
             catalog.profile(device, false).map(|profile| ("generated", profile))
         })
+}
+
+/// Stable across catalog generations for byte-identical selected profiles.
+pub(crate) fn revision(device: &Device) -> Option<[u8; 32]> {
+    resolved_profile(device).map(|(_, profile)| profile.revision)
 }
 
 fn profile(device: &Device) -> Option<Arc<LoadedProfile>> {
@@ -940,6 +999,9 @@ impl Profile {
                     .with_context(|| format!("{model}/{} invalid sample", feature.key))?;
                 let raw = feature.encode(&value)?;
                 match feature.source {
+                    Source::Attr { write: Write::OnOff, .. } => {
+                        ensure!((0..=1).contains(&raw), "invalid ZCL On/Off command");
+                    }
                     Source::Attr { attr, ty, .. } => {
                         let bytes = crate::zcl::encode_int(ty, raw)
                             .with_context(|| format!("{model}/{} does not fit its ZCL type", feature.key))?;
@@ -979,18 +1041,31 @@ pub fn benchmark(path: &Path) -> Result<serde_json::Value> {
     for sample in 0..samples {
         let model = format!("BENCH-{:05}", sample * count / samples);
         let start = Instant::now();
-        let profile = catalog.find(Some(&model), Some("Benchmark")).context("missing benchmark profile")?;
+        let profile = catalog.lookup(Some(&model), Some("Benchmark"))?.context("missing benchmark profile")?;
         cold_ns += start.elapsed().as_nanos();
         std::hint::black_box(profile);
     }
-    catalog.find(Some("BENCH-00000"), Some("Benchmark")).context("missing benchmark profile")?;
+    catalog.lookup(Some("BENCH-00000"), Some("Benchmark"))?.context("missing benchmark profile")?;
     let start = Instant::now();
     for _ in 0..100_000 {
-        std::hint::black_box(catalog.find(Some("BENCH-00000"), Some("Benchmark")));
+        std::hint::black_box(catalog.lookup(Some("BENCH-00000"), Some("Benchmark"))?);
     }
+    let warm_mean_ns = start.elapsed().as_nanos() as f64 / 100_000.0;
+    let start = Instant::now();
+    for i in 0..1_000 {
+        let model = format!("MISSING-{i}");
+        ensure!(catalog.lookup(Some(&model), Some("Benchmark"))?.is_none());
+    }
+    let negative_miss_us = start.elapsed().as_nanos() as f64 / 1_000_000.0;
+    ensure!(catalog.lookup(Some("MISSING-0"), Some("Benchmark"))?.is_none());
+    let start = Instant::now();
+    for _ in 0..100_000 {
+        std::hint::black_box(catalog.lookup(Some("MISSING-0"), Some("Benchmark"))?);
+    }
+    let negative_hit_ns = start.elapsed().as_nanos() as f64 / 100_000.0;
     Ok(serde_json::json!({"profiles": count, "open_us": open_us,
         "cold_samples": samples, "cold_mean_us": cold_ns as f64 / samples as f64 / 1000.0,
-        "warm_mean_ns": start.elapsed().as_nanos() as f64 / 100_000.0,
+        "warm_mean_ns": warm_mean_ns, "negative_miss_us": negative_miss_us, "negative_hit_ns": negative_hit_ns,
         "cached": catalog.cache.lock().unwrap().len()}))
 }
 
@@ -1107,6 +1182,18 @@ mod tests {
         assert_eq!(description(&second), "second");
         assert_eq!(description(&restore_file(&dir).unwrap().unwrap()), "first");
         assert_eq!(description(&second), "second");
+        let active = Catalog::packed(&dir.join(PACKED_FILE), false).unwrap();
+        for i in 0..100 {
+            assert!(active.find(Some("SNZB-02P"), Some(&i.to_string())).is_none());
+        }
+        assert_eq!(active.missing.lock().unwrap().len(), NEGATIVE_CAPACITY);
+        assert!(active.find(Some("SNZB-02P"), None).is_some());
+
+        // A truncated on-disk index returns an error and leaves the negative LRU untouched.
+        let broken = Catalog::packed(&dir.join(PACKED_FILE), false).unwrap();
+        std::fs::OpenOptions::new().write(true).open(dir.join(PACKED_FILE)).unwrap().set_len(16).unwrap();
+        assert!(broken.lookup(Some("not-cached"), None).is_err());
+        assert!(broken.missing.lock().unwrap().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -328,6 +328,11 @@
     <div class="card">
       <h3>Device catalog</h3>
       <dl class="info" id="catalogInfo"></dl>
+      <div class="actions">
+        <button id="catalogCheckRelease">Check GitHub Releases</button>
+        <a id="catalogDownload" hidden>Download catalog from GitHub</a>
+      </div>
+      <p id="catalogReleaseStatus" class="desc" role="status" hidden></p>
       <div class="ctl">
         <label class="label" for="catalogFile">Catalog package</label>
         <input id="catalogFile" type="file" accept=".zpc">
@@ -2371,6 +2376,55 @@ async function loadSettings() {
 
 let catalogBusy = false;
 let catalogCanRollback = false;
+let installedCatalogVersion = null;
+
+$("#catalogCheckRelease").onclick = async () => {
+  const button = $("#catalogCheckRelease");
+  const status = $("#catalogReleaseStatus");
+  const download = $("#catalogDownload");
+  download.hidden = true;
+  status.hidden = false;
+  status.textContent = "Checking GitHub Releases…";
+  button.disabled = true;
+  try {
+    await loadCatalog();
+    const repo = "spinline/zhub";
+    const response = await fetch(`https://api.github.com/repos/${repo}/releases?per_page=25`, {
+      credentials: "omit", redirect: "error", signal: AbortSignal.timeout(10000),
+    });
+    if (!response.ok) throw new Error("Could not check GitHub Releases.");
+    const releases = await response.json();
+    const release = releases.find(row => !row.draft && !row.prerelease &&
+      /^catalog-1-[0-9a-f]{12}-[0-9a-f]{12}$/.test(row.tag_name));
+    if (!release) {
+      status.textContent = "No catalog release is published yet.";
+      return;
+    }
+    const version = release.tag_name.slice("catalog-".length);
+    if (version === installedCatalogVersion) {
+      status.textContent = `Catalog ${version} is already installed.`;
+      return;
+    }
+    const url = `https://github.com/${repo}/releases/download/${release.tag_name}/device-catalog.zpc`;
+    const asset = release.assets.find(row => row.name === "device-catalog.zpc" && row.browser_download_url === url);
+    if (!asset || !/^sha256:[0-9a-f]{64}$/.test(asset.digest)) throw new Error("The release has no verified catalog asset.");
+    const notes = JSON.parse(release.body);
+    const counts = ["added", "changed", "removed"];
+    if (notes.version !== version || !counts.every(key => Number.isSafeInteger(notes[key]) && notes[key] >= 0))
+      throw new Error("Invalid catalog release metadata.");
+    status.textContent = `Catalog ${version} · Since the previous release: ${notes.added} added, ${notes.changed} changed, ${notes.removed} removed.`;
+    download.href = url;
+    download.onclick = () => {
+      $("#catalogChecksum").value = asset.digest.slice("sha256:".length);
+      updateCatalogButtons();
+    };
+    download.hidden = false;
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+};
 function updateCatalogButtons() {
   $("#catalogInstall").disabled = catalogBusy || !$("#catalogFile").files.length ||
     !/^[0-9a-f]{64}$/i.test($("#catalogChecksum").value.trim());
@@ -2379,6 +2433,7 @@ function updateCatalogButtons() {
 
 async function loadCatalog() {
   const catalog = await api("/api/catalog", null, "GET");
+  installedCatalogVersion = catalog.metadata?.version ?? null;
   infoRows($("#catalogInfo"), [
     ["Version", catalog.metadata?.version ?? "No generated catalog installed"],
     ["Source revision", catalog.metadata?.source_commit?.slice(0, 12)],

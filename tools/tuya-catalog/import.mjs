@@ -20,18 +20,29 @@ const exposes = {
   "e.battery": { key: "battery", label: "Battery", unit: "%", place: "diagnostic" },
   "e.contact": { key: "contact", label: "Contact", binary: true },
   "e.switch": { key: "state", localKey: "on", label: "State", binary: true, writable: true },
+  "tuya.exposes.switchType": { key: "switch_type", label: "Switch type", place: "config", writable: true, enumValues: ["toggle", "state", "momentary"] },
   "tuya.exposes.batteryState": { key: "battery_state", label: "Battery state", place: "diagnostic" },
   "tuya.exposes.temperatureUnit": { key: "temperature_unit", label: "Temperature unit", place: "config", writable: true },
 };
 
 const converters = {
   raw: (expose) => numericExpose(expose, 1),
+  divideBy2: (expose) => numericExpose(expose, 2),
+  divideBy1000: (expose) => numericExpose(expose, 1000),
   divideBy10: (expose) => numericExpose(expose, 10),
   divideBy100: (expose) => numericExpose(expose, 100),
   onOff: (expose) => binaryExpose(expose, 1, 0),
   trueFalseInvert: (expose) => binaryExpose(expose, 0, 1),
   trueFalse0: (expose) => readOnlyBinary(expose, 0),
   trueFalse1: (expose) => readOnlyBinary(expose, 1),
+  trueFalseEnum0: (expose) => readOnlyBinary(expose, 0, "enum"),
+  trueFalseEnum1: (expose) => readOnlyBinary(expose, 1, "enum"),
+  onOffEnumOn0: (expose) => binaryExpose(expose, 0, 1, "enum"),
+  onOffEnumOn1: (expose) => binaryExpose(expose, 1, 0, "enum"),
+  switchType: (expose) => checkedEnum(expose, "switch_type", ["momentary", "toggle", "state"]),
+  switchType2: (expose) => checkedEnum(expose, "switch_type", ["toggle", "state", "momentary"]),
+  backlightModeOffNormalInverted: (expose) => checkedEnum(expose, "backlight_mode", ["off", "normal", "inverted"]),
+  backlightModeOffLowMediumHigh: (expose) => checkedEnum(expose, "backlight_mode", ["off", "low", "medium", "high"]),
   batteryState: (expose) => enumExpose(expose, "battery_state", "number", ["low", "medium", "high"]),
   countdown: (expose) => numericExpose(expose, 1),
   powerOnBehavior: (expose) => enumExpose(expose, "power_on_behavior", "number", ["off", "on", "previous"]),
@@ -49,19 +60,50 @@ function numericExpose(expose, divisor) {
   return { ...number(expose.unit, divisor), ...expose.limits };
 }
 
-function binaryExpose(expose, on, off) {
+function binaryExpose(expose, on, off, wire = "bool") {
   requireThat(expose.binary, `binary converter on ${expose.key}`);
-  return { type: "binary", wire: "bool", on, off };
+  return { type: "binary", wire, on, off };
 }
 
-function readOnlyBinary(expose, on) {
+function readOnlyBinary(expose, on, wire = "number") {
   requireThat(expose.binary && !expose.writable, `expected read-only binary expose ${expose.key}`);
-  return { type: "binary", wire: "number", on, off: 1 - on };
+  return { type: "binary", wire, on, off: 1 - on };
 }
 
 function enumExpose(expose, key, wire, values) {
   requireThat((expose.baseKey ?? expose.key) === key, `enum converter on ${expose.key}`);
   return enumeration(wire, values);
+}
+
+function checkedEnum(expose, key, values) {
+  requireThat(expose.enumValues?.length === values.length &&
+    values.every(value => expose.enumValues.includes(value)), `enum converter does not match expose ${expose.key}`);
+  return enumExpose(expose, key, "enum", values);
+}
+
+function literalLookup(expose, converter) {
+  const [map] = converter.arguments;
+  requireThat(converter.arguments.length === 1 && ts.isObjectLiteralExpression(map) && expose.enumValues,
+    "lookup requires a literal enum expose and a fixed mapping");
+  let wire;
+  const options = map.properties.map(entry => {
+    requireThat(ts.isPropertyAssignment(entry) && (ts.isIdentifier(entry.name) || ts.isStringLiteral(entry.name)),
+      "dynamic lookup option");
+    const value = entry.name.text;
+    const node = entry.initializer;
+    const wrapped = call(node, "tuya.enum") && node.arguments.length === 1;
+    const raw = wrapped ? node.arguments[0] : node;
+    const type = wrapped ? "enum" : "number";
+    requireThat(ts.isNumericLiteral(raw) && (wire === undefined || type === wire), "invalid or mixed lookup wire types");
+    wire = type;
+    const numeric = Number(raw.text);
+    requireThat(Number.isInteger(numeric) && numeric >= 0 && numeric <= 255, "lookup value outside supported range");
+    return {raw: numeric, value};
+  });
+  requireThat(options.length === expose.enumValues.length &&
+    new Set(options.map(option => option.raw)).size === options.length &&
+    expose.enumValues.every(value => options.some(option => option.value === value)), "lookup does not match exposed enum values");
+  return {type:"enum", wire, options};
 }
 
 function property(object, key) {
@@ -254,7 +296,7 @@ function standaloneExpose(node) {
     requireThat(node.arguments.length === 0 && methods.size === 0, `unsupported expose ${name}`);
     return { ...exposes[name], description };
   }
-  requireThat(name === "e.numeric" || name === "e.binary", `unsupported expose ${name}`);
+  requireThat(name === "e.numeric" || name === "e.binary" || name === "e.enum", `unsupported expose ${name}`);
   const [propertyName, access, on, off] = node.arguments;
   const key = literal(propertyName, "feature name");
   requireThat(/^[a-z][a-z0-9_]*$/.test(key), `invalid feature name ${key}`);
@@ -267,6 +309,14 @@ function standaloneExpose(node) {
     requireThat(node.arguments.length === 4 && literal(on, "on value") === "ON"
       && literal(off, "off value") === "OFF" && methods.size === 0, `unsupported binary expose ${key}`);
     return { ...feature, binary: true, mqttOnOff: true };
+  }
+  if (name === "e.enum") {
+    const enumValues = items(on, "enum options").map(value => literal(value, "enum option"));
+    const category = methods.has("withCategory") ? literal(methods.get("withCategory"), "enum category") : feature.place;
+    methods.delete("withCategory");
+    requireThat(["config", "diagnostic", "card"].includes(category) && node.arguments.length === 3 && methods.size === 0 && enumValues.length &&
+      new Set(enumValues).size === enumValues.length, `unsupported enum expose ${key}`);
+    return { ...feature, enumValues, place: category };
   }
   requireThat(node.arguments.length === 2, `unsupported numeric expose ${key}`);
   const limitNames = { withValueMin: "min", withValueMax: "max", withValueStep: "step" };
@@ -319,7 +369,7 @@ function convert(definition, manufacturer, zigbeeModel) {
     const dp = Number(id.text);
     requireThat(Number.isInteger(dp) && dp >= 0 && dp <= 255 && !ids.has(dp) && !datapoints.has(key), `invalid or duplicate datapoint ${key}`);
     ids.add(dp);
-    datapoints.set(key, { dp, converter: converter.getText() });
+    datapoints.set(key, { dp, converter });
   }
   const nodes = items(property(definition, "exposes"), "exposes");
   const profileExposes = relays ? relayExposes(nodes, relays.channels) : nodes.map(standaloneExpose);
@@ -328,8 +378,10 @@ function convert(definition, manufacturer, zigbeeModel) {
     requireThat(dp, `missing datapoint for ${expose.key}`);
     datapoints.delete(expose.key);
     const prefix = "tuya.valueConverter.";
-    const converter = dp.converter.slice(prefix.length);
-    requireThat(dp.converter.startsWith(prefix) && Object.hasOwn(converters, converter), `unsupported conversion ${dp.converter}`);
+    const expression = dp.converter.getText();
+    const converter = expression.slice(prefix.length);
+    const lookup = call(dp.converter, "tuya.valueConverterBasic.lookup");
+    requireThat(lookup || (expression.startsWith(prefix) && Object.hasOwn(converters, converter)), `unsupported conversion ${expression}`);
     return {
       key: expose.localKey ?? expose.key,
       label: expose.label,
@@ -338,7 +390,7 @@ function convert(definition, manufacturer, zigbeeModel) {
       ...(expose.writable ? { writable: true } : {}),
       ...(expose.description !== undefined ? { description: expose.description } : {}),
       ...(expose.mqttOnOff ? { mqtt_on_off: true } : {}),
-      kind: converters[converter](expose),
+      kind: lookup ? literalLookup(expose, dp.converter) : converters[converter](expose),
     };
   });
   requireThat(datapoints.size === 0, `unhandled datapoints: ${[...datapoints.keys()].join(", ")}`);
