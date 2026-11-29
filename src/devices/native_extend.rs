@@ -29,6 +29,8 @@ pub(super) enum NativeExtend {
         #[serde(default)]
         effect: bool,
         color_temp: Option<ColorTemperature>,
+        color: Option<crate::light_color::Capabilities>,
+        color_report: Option<Report>,
         #[serde(default)]
         power_on_behavior: bool,
         on_off_report: Option<Report>,
@@ -62,6 +64,10 @@ pub(super) enum NativeExtend {
         measurements: Vec<super::meter::Measurement>,
     },
     RemoteOnOff(super::remote::OnOffRemote),
+    PhilipsEffects {
+        #[serde(default)]
+        color: bool,
+    },
     Identify,
 }
 
@@ -157,6 +163,8 @@ impl NativeExtend {
                 brightness,
                 effect,
                 color_temp,
+                color,
+                color_report,
                 power_on_behavior,
                 on_off_report,
                 brightness_report,
@@ -170,25 +178,45 @@ impl NativeExtend {
                     ));
                 }
                 if *effect {
+                    let values = if color.is_some() {
+                        &["blink","breathe","okay","channel_change","finish_effect","stop_effect","colorloop","stop_colorloop"][..]
+                    } else {
+                        &["blink","breathe","okay","channel_change","finish_effect","stop_effect"][..]
+                    };
                     features.push(
                         Feature::new(
                             "effect",
                             "Effect",
                             Kind::Enum {
-                                values: EnumLabels::Static(&[
-                                    "blink",
-                                    "breathe",
-                                    "okay",
-                                    "channel_change",
-                                    "finish_effect",
-                                    "stop_effect",
-                                ]),
+                                values: EnumLabels::Static(values),
                             },
                             Place::Config,
-                            Source::Command(Command::StandardEffect),
+                            Source::Command(if color.is_some() { Command::StandardColorEffect } else { Command::StandardEffect }),
                         )
                         .describe("Trigger a standard Zigbee light effect"),
                     );
+                }
+                if let Some(color) = color {
+                    let mut append = |key, attr, ty, report| {
+                        features.push(Feature::new(key, key, common::numeric("", None, None, None), Place::Hidden,
+                            common::attr(crate::zcl::cluster::COLOR, attr, ty, common::number(1.0, None), Write::No, report)));
+                    };
+                    append("color_mode", 8, types::ENUM8, None);
+                    if color.xy {
+                        append("color_x", 3, types::UINT16, *color_report);
+                        append("color_y", 4, types::UINT16, *color_report);
+                    }
+                    if color.hs {
+                        let (hue, ty) = if color.enhanced_hue { (0x4000,types::UINT16) } else { (0,types::UINT8) };
+                        append("color_hue", hue, ty, *color_report);
+                        append("color_saturation", 1, types::UINT8, *color_report);
+                    }
+                    if color.apply_red_fix {
+                        append("color_red_fix", 0x400a, types::BITMAP16, None);
+                    }
+                    features.push(Feature::new("color_options", "Color options", common::numeric("",Some(0.0),Some(1.0),None),
+                        Place::Hidden, common::attr(crate::zcl::cluster::COLOR, 0x000f, types::BITMAP8,
+                            common::number(1.0,None), Write::Attribute,None)));
                 }
                 if let Some(config) = color_temp {
                     if config.startup {
@@ -293,11 +321,23 @@ impl NativeExtend {
                 features.extend(measurements.iter().map(super::meter::Measurement::feature))
             }
             Self::RemoteOnOff(remote) => features.push(remote.feature()),
+            Self::PhilipsEffects { color } => {
+                features.push(super::philips::effect_feature(*color));
+                features.push(Feature::new("philips_raw", "Philips effect report", Kind::Text, Place::Hidden,
+                    Source::Attr { cluster:0xfc03,attr:2,ty:0x41,conv:Conv::Text,write:Write::No,report:None,manufacturer:Some(0x100b) }));
+            }
             Self::Identify => features.push(common::IDENTIFY),
         }
     }
 
     pub(super) fn validate(&self) -> Result<()> {
+        if let Self::Light { color, color_report, .. } = self {
+            ensure!(color_report.is_none() || color.is_some(), "color reporting needs a color definition");
+            if let Some(color) = color {
+                ensure!(color.enabled() && (!color.enhanced_hue || color.hs) && (!color.apply_red_fix || color.xy),
+                    "invalid light color capabilities");
+            }
+        }
         if let Self::RemoteOnOff(remote) = self { remote.validate()?; }
         if let Self::IasZone {
             zone_type,

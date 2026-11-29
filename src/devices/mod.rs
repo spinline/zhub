@@ -9,6 +9,7 @@
 pub mod catalog;
 pub mod common;
 mod native_extend;
+pub(crate) mod ikea;
 mod transform;
 pub(crate) mod meter;
 mod remote;
@@ -290,7 +291,9 @@ pub enum Command {
     Identify,
     /// The Hue effect list: ZCL Trigger Effect or Signify's effect command
     HueEffect,
+    HueColorEffect,
     StandardEffect,
+    StandardColorEffect,
 }
 
 /// One ZCL cluster command to send
@@ -318,15 +321,23 @@ impl Command {
                 };
                 Ok(vec![common::trigger_effect_frame(effect)])
             }
+            Self::StandardColorEffect => {
+                let part = crate::light_color::effect_or_motion("effect", value, &serde_json::Map::new(), 0.0)?;
+                Ok(part.steps.into_iter().filter_map(|step| match step {
+                    crate::z2m_light::Step::Command {cluster,command,payload} => Some(CommandFrame {cluster,command,payload,manufacturer:None}),
+                    crate::z2m_light::Step::Read { .. } => None,
+                }).collect())
+            }
             Self::HueEffect => philips::effect_frames(value.as_str().unwrap_or_default()),
+            Self::HueColorEffect => philips::effect_frames_for_color(value.as_str().unwrap_or_default(),true),
         }
     }
 
     /// The state the command leaves behind, if any
     pub fn state_after(&self, value: &Json) -> Option<Json> {
         match self {
-            Self::Identify | Self::StandardEffect => None,
-            Self::HueEffect => philips::effect_state(value.as_str().unwrap_or_default()).map(|s| json!(s)),
+            Self::Identify | Self::StandardEffect | Self::StandardColorEffect => None,
+            Self::HueEffect | Self::HueColorEffect => philips::effect_state(value.as_str().unwrap_or_default()).map(|s| json!(s)),
         }
     }
 }
@@ -664,6 +675,8 @@ pub struct Definition {
 /// What the UI shows about a matched definition
 #[derive(Debug, Clone, Serialize)]
 pub struct DefinitionInfo {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_model: Option<Shared<str>>,
     pub vendor: Shared<str>,
     pub description: Shared<str>,
     pub source: &'static str,
@@ -696,6 +709,7 @@ pub fn definition_info(device: &Device) -> Option<DefinitionInfo> {
     let (def, source) = catalog::definition_with_source(device)
         .or_else(|| native_definition(device).map(|def| (Shared::Static(def), "native")))?;
     Some(DefinitionInfo {
+        display_model: catalog::display_model(device),
         vendor: def.vendor.clone(),
         description: def.description.clone(),
         source,

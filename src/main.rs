@@ -17,6 +17,7 @@ mod thermostat;
 mod tuya;
 mod web;
 mod z2m_light;
+mod light_color;
 mod zcl;
 mod zdo;
 

@@ -247,3 +247,24 @@ Catalog metadata version 2 records the minimum Zhub version, required
 capabilities, compiler revision and upstream commit. The release check reads
 compatibility before downloading; local install and rollback use the same
 metadata validation. Catalogs with legacy metadata are still readable.
+
+## Standard light color and manufacturer options
+
+A native light can declare `color: {xy, hs, enhanced_hue, apply_red_fix}`
+and a separate `color_report` interval. The native engine retains the active
+color mode and merges partial reports. RGB, XY, hue/saturation and brightness
+commands share the MQTT light planner. The color-temperature lookup is
+read-only binary data derived from the MIT-licensed upstream table identified
+in `NOTICE`. Each entry stores little-endian X and Y as two 64-bit floats at
+10 K intervals starting at 1000 K.
+
+An explicit `philips_effects` module exposes Hue effects and reads the
+effect-state subset of Philips2. The `ikea_off_transition` flag applies IKEA's
+firmware-dependent rule for a second OFF command. Automatic conversion still
+withholds vendor wrappers using behavior beyond those modules, including Hue
+gradients and IKEA's unfreeze and announce paths.
+
+Static white-label metadata can update the displayed name, vendor and
+description for an already identified device. Labels do not supply the
+model/manufacturer key, and a label requiring a more specific fingerprint
+than the runtime index can represent is rejected.

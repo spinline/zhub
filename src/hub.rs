@@ -360,7 +360,8 @@ fn untouched_name(device: &Device) -> bool {
 /// Drops stale state keys the definition does not know (e.g. after the definition changed)
 fn prune_state(device: &mut Device) {
     let features = devices::features(device);
-    device.state.retain(|key, _| features.iter().any(|f| f.key == key.as_str()));
+    let has_color = crate::light_color::Capabilities::from_features(&features).enabled();
+    device.state.retain(|key, _| (has_color && key == "color") || features.iter().any(|f| f.key == key.as_str()));
 }
 
 /// Gives interviewed devices that still have an automatic name a name from their
@@ -461,6 +462,9 @@ fn apply_zcl_records(device: &mut Device, endpoint: Option<u8>, cluster_id: u16,
             || feature.endpoint.is_some_and(|id| Some(id) != endpoint) {
             continue;
         }
+        if cluster == cluster::COLOR && crate::light_color::is_color_internal(feature.key.as_str()) {
+            continue;
+        }
         let precision = match (device.model.as_deref(), feature.key.as_str()) {
             (Some("SNZB-02P" | "SNZB-02D"), "temperature") => device.options.get("temperature_precision"),
             (Some("SNZB-02P" | "SNZB-02D"), "humidity") => device.options.get("humidity_precision"),
@@ -487,6 +491,18 @@ fn apply_zcl_records(device: &mut Device, endpoint: Option<u8>, cluster_id: u16,
                 device.state.insert(feature.key.to_string(), decoded);
             }
         }
+    }
+    if cluster_id == 0xfc03 && features.iter().any(|feature| feature.key == "philips_raw") {
+        for record in records.iter().filter(|record|record.id == 2) {
+            if let Some(Value::Bytes(payload)) = &record.value
+                && let Some(Json::Object(state)) = devices::philips::effect_report(cluster_id,manufacturer,payload)
+            {
+                device.state.extend(state);
+            }
+        }
+    }
+    if cluster_id == cluster::COLOR && manufacturer.is_none() {
+        crate::light_color::apply_reports(device, &features, records);
     }
 }
 
@@ -980,9 +996,20 @@ impl Hub {
     pub fn set_state_quiet(&self, ieee: &str, values: Vec<(&'static str, Json)>) {
         let mut data = self.data.lock().unwrap();
         if let Some(device) = data.devices.get_mut(ieee) {
-            for (key, value) in values {
-                device.state.insert(key.to_owned(), value);
+            let mut mode = None;
+            let mut temp = None;
+            let mut color = serde_json::Map::new();
+            for (key,value) in values {
+                match key {
+                    "color_mode" => mode = Some(value),
+                    "color_temp" => temp = Some(value),
+                    "color" => if let Json::Object(fields) = value { color = fields; },
+                    _ => { device.state.insert(key.to_owned(),value); }
+                }
             }
+            if mode.is_some() || !color.is_empty() {
+                crate::light_color::update(device,mode,temp,color);
+            } else if let Some(temp) = temp { device.state.insert("color_temp".into(),temp); }
             drop(data);
             self.dirty.notify_one();
         }
@@ -2486,6 +2513,20 @@ impl Hub {
                 });
                 Ok(false)
             }
+            Source::Command(devices::Command::StandardColorEffect) => {
+                let part = crate::light_color::effect_or_motion("effect", &value, &serde_json::Map::new(), 0.0)?;
+                for step in part.steps {
+                    match step {
+                        crate::z2m_light::Step::Command {cluster,command,payload} =>
+                            self.send_zcl_command(ieee,cluster,command,payload).await?,
+                        crate::z2m_light::Step::Read {cluster,attributes,after_ms} => {
+                            tokio::time::sleep(Duration::from_millis(after_ms)).await;
+                            self.read_attrs(ieee,cluster,&attributes).await?;
+                        }
+                    }
+                }
+                Ok(false)
+            }
             Source::Command(command) => {
                 for frame in command.frames(&value)? {
                     self.cluster_command(&device, frame).await?;
@@ -3684,6 +3725,9 @@ mod tests {
             channel: Option<String>,
             reporting: Option<BTreeMap<u16,u32>>,
             reporting_cluster: Option<u16>,
+            firmware: Option<String>,
+            initial_off: Option<bool>,
+            color_range: Option<[u16;2]>,
         }
         let directory = std::path::PathBuf::from(std::env::var("ZHUB_DIFFERENTIAL_DIR")?);
         devices::catalog::load_local(&directory)?;
@@ -3692,6 +3736,11 @@ mod tests {
         for fixture in fixtures {
             let mut device = Device::new("00:12:4b:00:00:00:00:01".into(), 1);
             device.model = Some(fixture.model);
+            device.firmware = fixture.firmware;
+            if let Some([min,max]) = fixture.color_range {
+                device.state.insert("color_temp_min".into(),json!(min));
+                device.state.insert("color_temp_max".into(),json!(max));
+            }
             device.manufacturer = fixture.manufacturer;
             if fixture.endpoint != 1 && (fixture.channel.is_some() || device.model.as_deref() == Some("ZHUB-DIFF-ENDPOINT")) {
                 device.endpoints.push(Endpoint { id: 1, profile: HA_PROFILE, device_id: 0,
@@ -3724,9 +3773,11 @@ mod tests {
                     let range = |key| features.iter().find(|f| f.key == key).map(|f| f.range(&device));
                     let (min, max) = range("color_temp").unwrap_or_default();
                     let target = crate::z2m_light::Target {
-                        on: Some(true), brightness: Some(100.0),
+                        on: Some(!fixture.initial_off.unwrap_or(false)), brightness: Some(100.0),
+                        suppress_off_transition: devices::catalog::suppress_off_transition(&device),
                         has_level: range("level").is_some(),
                         has_color_temp: range("color_temp").is_some(),
+                        color: crate::light_color::Capabilities::from_features(&features),
                         color_temp_min: min, color_temp_max: max,
                         turns_off_at_brightness1: range("level").is_some_and(|r| r.0 == Some(2.0)),
                         transition: None,
@@ -3768,6 +3819,15 @@ mod tests {
                                     cluster:tuya::CLUSTER, manufacturer:None, command:tuya::cmd::DATA_REQUEST,
                                     payload:tuya::data_request(0, &[datapoint])[2..].to_vec(),
                                 })
+                            }
+                            Source::Command(command) => {
+                                let value = feature.validate(&device,value)?;
+                                for frame in command.frames(&value)? {
+                                    let ep = device.endpoint_with(frame.cluster).context("missing command endpoint")?;
+                                    frames.push(json!({"endpoint":ep,"frame_type":1,"cluster":frame.cluster,
+                                        "command":frame.command,"manufacturer":frame.manufacturer,"payload":frame.payload}));
+                                }
+                                continue;
                             }
                             _ => bail!("unsupported outbound fixture feature"),
                         };

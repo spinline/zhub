@@ -304,7 +304,7 @@ impl Bridge {
                         "scenes":self.hub.scene_list(&v.device.ieee,Some(ep.id),None).unwrap_or_default().iter().map(|s|json!({"id":s["id"],"name":s["name"]})).collect::<Vec<_>>()
                     }))).collect::<Map<String,Json>>(),
                     "definition": v.definition.as_ref().map(|d| json!({
-                        "model": v.device.model,
+                        "model": d.display_model.as_ref().map(|name|name.as_str()).or(v.device.model.as_deref()),
                         "vendor": d.vendor,
                         "description": d.description,
                         "exposes": exposes(v),
@@ -646,8 +646,11 @@ pub fn device_payload(view: &DeviceView) -> Json {
     if let Some(level) = view.device.state.get("level") {
         out.insert("brightness".into(), level.clone());
     }
-    if view.device.state.contains_key("color_temp") {
+    if view.device.state.contains_key("color_temp") && !out.contains_key("color_mode") {
         out.insert("color_mode".into(), json!("color_temp"));
+    }
+    if let Some(flags) = out.get("color_options").and_then(Json::as_f64) {
+        out.insert("color_options".into(),json!({"execute_if_off":(flags as u8 & 1)!=0}));
     }
     for (key, value) in &mut out {
         if let Some((on, off)) = binary_words(key, Some(&view.device))
@@ -1041,6 +1044,13 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
         if let Some(f) = feature("color_temp") {
             features.push(numeric(f, "color_temp"));
         }
+        let cap = crate::light_color::Capabilities::from_features(&view.features);
+        for (available,name,axes) in [(cap.xy,"color_xy",["x","y"]),(cap.hs,"color_hs",["hue","saturation"])] {
+            if available {
+                features.push(json!({"type":"composite","name":name,"property":"color","access":7,
+                    "features":axes.map(|axis| json!({"type":"numeric","name":axis,"property":axis,"access":7}))}));
+            }
+        }
         out.push(json!({"type": "light", "features": features}));
         covered.extend(LIGHT_KEYS);
     }
@@ -1282,8 +1292,14 @@ fn light_target(views: &[&DeviceView]) -> Option<z2m_light::Target> {
     let brightness = levels.iter().filter_map(|v| v.device.state.get("level").and_then(Json::as_f64)).reduce(f64::max);
     let color_temp_min = temps.iter().filter_map(|v| range(v, "color_temp").0).reduce(f64::max);
     let color_temp_max = temps.iter().filter_map(|v| range(v, "color_temp").1).reduce(f64::min);
+    let color = views.iter().map(|view| crate::light_color::Capabilities::from_features(&view.features))
+        .reduce(|a,b| crate::light_color::Capabilities {xy:a.xy&&b.xy, hs:a.hs&&b.hs,
+            enhanced_hue:a.enhanced_hue&&b.enhanced_hue, apply_red_fix:a.apply_red_fix&&b.apply_red_fix,effects:a.effects&&b.effects})
+        .unwrap_or_default();
     Some(z2m_light::Target {
         on,
+        suppress_off_transition: views.iter().any(|view| crate::devices::catalog::suppress_off_transition(&view.device)),
+        color,
         brightness,
         has_level: !levels.is_empty(),
         has_color_temp: !temps.is_empty(),
@@ -1379,7 +1395,8 @@ pub async fn apply_to(hub: &Arc<Hub>, destination: ControlTarget<'_>, mut comman
             }
         }
     }
-    let light = light_target(&members).filter(|_| command.keys().any(|k| z2m_light::KEYS.contains(&k.as_str())));
+    let light = light_target(&members).filter(|target| command.keys().any(|k| z2m_light::KEYS.contains(&k.as_str()))
+        || (target.color.enabled() && target.color.effects && command.contains_key("effect")));
     let (parts, rest, rest_first) = match &light {
         Some(t) => {
             let memory = LIGHT_MEMORY.lock().unwrap().get(&key).cloned().unwrap_or_default();
@@ -1478,7 +1495,8 @@ async fn run_light(hub: &Arc<Hub>, target: &Option<&DeviceView>, group: &Option<
         }
     }
     for m in members {
-        let values: Vec<(&'static str, Json)> = part.state.iter().filter(|(k, _)| m.features.iter().any(|f| f.key == *k)).cloned().collect();
+        let values: Vec<(&'static str, Json)> = part.state.iter().filter(|(k, _)| m.features.iter().any(|f| f.key == *k) ||
+            (*k == "color" && crate::light_color::Capabilities::from_features(&m.features).enabled())).cloned().collect();
         if !values.is_empty() {
             hub.set_state_quiet(&m.device.ieee, values);
         }
@@ -1528,6 +1546,18 @@ pub(crate) fn translate_rest(mut command: Map<String, Json>, device: Option<&Dev
     command
         .into_iter()
         .map(|(key, mut value)| {
+            if key == "color_options" && device.is_some_and(|device|
+                crate::light_color::Capabilities::from_features(&crate::devices::feature_snapshot(device)).enabled())
+            {
+                let setting = value.as_object().context("color_options must be an object").and_then(|fields| {
+                    match fields.get("execute_if_off") {
+                        None | Some(Json::Null) => Ok(json!(0)),
+                        Some(Json::Bool(enabled)) => Ok(json!(u8::from(*enabled))),
+                        _ => anyhow::bail!("execute_if_off must be boolean"),
+                    }
+                });
+                return (key,setting);
+            }
             let key = match key.as_str() {
                 "current_heating_setpoint" | "occupied_heating_setpoint" => "setpoint".to_owned(),
                 _ => key,
@@ -1559,6 +1589,19 @@ async fn get(hub: &Arc<Hub>, name: &str, keys: Vec<String>) -> anyhow::Result<()
     let mut last_error = None;
     for key in keys {
         let catalog_field = target.is_some_and(|view| crate::devices::catalog::mqtt_on_off(&view.device, &key));
+        if (key == "color" || key == "color_mode") && let Some(view) = target {
+            let cap = crate::light_color::Capabilities::from_features(&view.features);
+            if cap.enabled() {
+                let mut attrs = vec![8];
+                if key == "color" {
+                    if cap.xy { attrs.extend([3,4]); }
+                    if cap.hs { attrs.extend([if cap.enhanced_hue { 0x4000 } else { 0 },1]); }
+                    if view.features.iter().any(|feature|feature.key=="color_temp") { attrs.push(7); }
+                }
+                if let Err(e) = hub.read_attrs(&reader, crate::zcl::cluster::COLOR, &attrs).await { last_error = Some(e); }
+                continue;
+            }
+        }
         let result = match z2m_light::get_reads(&key).filter(|_| !catalog_field) {
             Some((cluster, attrs)) => hub.read_attrs(&reader, cluster, attrs).await,
             None => hub.read_feature(&reader, &translate_rest(Map::from_iter([(key, Json::Null)]), None)[0].0).await,

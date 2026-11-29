@@ -123,15 +123,26 @@ function illuminanceFeatures(args) {
 }
 
 function lightExtend(args) {
-  const keys = ["effect", "brightness", "powerOnBehavior", "colorTemp", "configureReporting", "levelReportingConfig", "turnsOffAtBrightness1"];
+  const keys = ["effect", "brightness", "powerOnBehavior", "colorTemp", "configureReporting", "levelReportingConfig", "turnsOffAtBrightness1", "color"];
   check(args && Object.keys(args).every(key => keys.includes(key)), "unsupported light option");
   const {effect = true, brightness = true, powerOnBehavior = true, configureReporting = false,
-    colorTemp, levelReportingConfig, turnsOffAtBrightness1 = false} = args;
+    colorTemp, color, levelReportingConfig, turnsOffAtBrightness1 = false} = args;
   check([effect, brightness, powerOnBehavior, configureReporting, turnsOffAtBrightness1].every(value => typeof value === "boolean"), "invalid light flags");
   const result = {type:"light", brightness, effect, power_on_behavior:powerOnBehavior, ...(turnsOffAtBrightness1 && {minimum_brightness:2})};
   if (configureReporting) {
     result.on_off_report = {min:0,max:65000,change:1};
     if (brightness) result.brightness_report = reporting({min:5,max:65000,change:1,...levelReportingConfig});
+  }
+  if (color !== undefined && color !== false) {
+    const options = color === true ? {} : color;
+    check(options && typeof options === "object" && !Array.isArray(options) &&
+      Object.keys(options).every(key=>["modes","applyRedFix","enhancedHue"].includes(key)), "unsupported color option");
+    const {modes=["xy"],applyRedFix=false,enhancedHue=false}=options;
+    check(Array.isArray(modes) && modes.includes("xy") && new Set(modes).size === modes.length &&
+      modes.every(mode=>["xy","hs"].includes(mode)) && typeof applyRedFix === "boolean" && typeof enhancedHue === "boolean" &&
+      (!enhancedHue || modes.includes("hs")),"unsupported light color modes");
+    result.color = {xy:true,hs:modes.includes("hs"),enhanced_hue:enhancedHue,apply_red_fix:applyRedFix};
+    if (configureReporting) result.color_report={min:10,max:65000,change:1};
   }
   if (colorTemp !== undefined) {
     check(colorTemp && Object.keys(colorTemp).every(key => ["range","startup"].includes(key))
@@ -202,7 +213,7 @@ function electricityExtend(args) {
 
 export function standardProfile(definition, aliases, constants) {
   const extensions = property(definition, "extend");
-  const allowed = new Set(["model", "vendor", "description", "fingerprint", "zigbeeModel", "extend"]);
+  const allowed = new Set(["model", "vendor", "description", "fingerprint", "zigbeeModel", "extend", "whiteLabel"]);
   check(definition.properties.every(p => ts.isPropertyAssignment(p) && allowed.delete(p.name.text)), "custom definition field needs native review");
   const resolver = staticResolver(constants);
   let identify = false, skipDefaultResponse = false, card = "sensor";

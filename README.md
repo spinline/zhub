@@ -12,7 +12,9 @@ the radio's serial settings. See [Build and install](#build-and-install).
   `/opt/var/lib/zhub/state.json`.
 - Interviews joining devices (ZDO), binds their clusters to the hub and configures
   reporting.
-- Lights: on/off, brightness, color temperature, startup and transition settings, effects.
+- Lights: on/off, brightness, color temperature, startup and transition settings, and effects.
+  Compatible catalog profiles also support RGB, XY, and hue/saturation over MQTT,
+  including enhanced hue and combined brightness and color commands.
 - Sensors: temperature, humidity, occupancy, IAS zones (contact, motion, water), battery.
 - Remotes and switch modules: button presses become the `action` value.
 - Groups: lights in a Zigbee group take one multicast command (on/off, brightness,
@@ -351,6 +353,18 @@ Data-point reads and writes are checked in simulation. Hardware testing
 coverage varies by model.
 
 ## Generated device catalogs
+
+The current catalog build contains **796 profiles**, including 704 automatically
+converted Zigbee2MQTT profiles and 92 maintained Tuya profiles. This package
+requires Zhub **0.1.3** or later. Standard color profiles retain the active color
+mode and merge split X/Y reports. Matching white-label fingerprints can change
+the display model and vendor while keeping the original Zigbee identity.
+
+The build passed 182 incoming and 135 outgoing comparisons against the
+[upstream converters](https://github.com/Koenkk/zigbee-herdsman-converters/tree/0d298966f58bc0701657e3b369582c948f9ea6f3).
+These tests cover selected behavior using simulated Zigbee frames. Automatic
+conversion still withholds Philips and IKEA wrappers that require additional
+behavior, including Hue gradients and the IKEA unfreeze sequence.
 
 In **Settings → Device catalog**, choose the `device-catalog.zpc` package from
 a catalog release, paste the checksum from its matching

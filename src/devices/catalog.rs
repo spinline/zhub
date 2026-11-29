@@ -81,7 +81,7 @@ impl Compatibility {
         let minimum = version(&self.minimum_zhub_version).context("invalid minimum Zhub version")?;
         ensure!(minimum <= version(env!("CARGO_PKG_VERSION")).expect("numeric Zhub version"),
             "catalog requires Zhub {}", self.minimum_zhub_version);
-        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1")),
+        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1" | "standard_color_v1")),
             "catalog requires an unsupported capability");
         Ok(())
     }
@@ -112,9 +112,11 @@ struct LoadedProfile {
     model: Option<Shared<str>>,
     manufacturer: Option<Shared<str>>,
     definition: Shared<Definition>,
+    display_model: Option<Shared<str>>,
     revision: [u8; 32],
     query_on_announce: bool,
     skip_default_response: bool,
+    ikea_off_transition: bool,
     tuya_endpoint: Option<u8>,
     mqtt_on_off: Vec<Shared<str>>,
 }
@@ -126,6 +128,7 @@ struct Profile {
     manufacturer: Option<String>,
     vendor: Option<String>,
     name: Option<String>,
+    display_model: Option<String>,
     description: String,
     card: Card,
     #[serde(default = "yes")]
@@ -134,6 +137,8 @@ struct Profile {
     query_on_announce: bool,
     #[serde(default)]
     skip_default_response: bool,
+    #[serde(default)]
+    ikea_off_transition: bool,
     tuya_endpoint: Option<u8>,
     #[serde(default)]
     binds: Vec<u16>,
@@ -382,6 +387,7 @@ impl Profile {
             model: None,
             manufacturer: None,
             revision: [0; 32],
+            display_model: self.display_model.map(Shared::owned),
             definition: Shared::Owned(Arc::new(Definition {
                 fingerprint: &[],
                 vendor: self.vendor.map_or(Shared::Static("Tuya"), Shared::owned),
@@ -395,6 +401,7 @@ impl Profile {
             })),
             query_on_announce: self.query_on_announce,
             skip_default_response: self.skip_default_response,
+            ikea_off_transition: self.ikea_off_transition,
             tuya_endpoint: self.tuya_endpoint,
             mqtt_on_off,
         }
@@ -1055,6 +1062,15 @@ pub(super) fn definition(device: &Device) -> Option<Shared<Definition>> {
 
 pub(crate) fn query_on_announce(device: &Device) -> bool {
     profile(device).is_some_and(|profile| profile.query_on_announce)
+}
+
+pub(crate) fn display_model(device: &Device) -> Option<Shared<str>> {
+    profile(device).and_then(|profile| profile.display_model.clone())
+}
+
+pub(crate) fn suppress_off_transition(device: &Device) -> bool {
+    device.firmware.as_deref().is_some_and(|version| super::ikea::suppress_off_transition(Some(version)))
+        && profile(device).is_some_and(|profile| profile.ikea_off_transition)
 }
 
 pub(crate) fn skip_default_response(device: &Device) -> bool {

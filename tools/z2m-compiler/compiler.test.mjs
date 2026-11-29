@@ -9,7 +9,7 @@ const definitions = [
   {zigbeeModel: ["TEMP"], model: "T", vendor: "Vendor", description: "Temperature", extend: [m.temperature()]},
   {fingerprint: [{modelID:"TEMP",manufacturerName:"other"}], model: "Other", vendor: "Vendor", description: "Humidity", extend: [m.humidity({reporting: {min: 5,max: 9,change: 10}})]},
   {zigbeeModel: ["NATIVE"], model: "N", vendor: "Vendor", description: "Special", configure() {}, extend: [m.temperature()]},
-  {zigbeeModel: ["PARTIAL"], model: "P", vendor: "Vendor", description: "Other", extend: [m.temperature(),m.light({color:true})]},
+  {zigbeeModel: ["PARTIAL"], model: "P", vendor: "Vendor", description: "Other", extend: [m.temperature(),m.light({color:{vendorUnknown:true}})]},
 ];`;
 
 test("keeps exact fingerprints, standard scales and reporting while reporting custom code", () => {
@@ -73,7 +73,7 @@ test("combines literal light option spreads without guessing RGB behavior", () =
       {zigbeeModel:["WHITE"], model:"White", vendor:"Test", description:"White light",
         extend:[...[white({...{brightness:true}, turnsOffAtBrightness1:true, colorTemp:{range:[153,500]}})]]},
       {zigbeeModel:["RGB"], model:"RGB", vendor:"Test", description:"RGB light",
-        extend:[white({color:{modes:["xy"]}})]},
+        extend:[white({color:{modes:["xy"],vendorUnknown:true}})]},
     ];
   `);
   const result = compile(inputs, []);
@@ -81,7 +81,7 @@ test("combines literal light option spreads without guessing RGB behavior", () =
   assert.equal(result.profiles[0].extends[0].minimum_brightness, 2);
   assert.equal(result.profiles[0].extends[0].effect, true);
   assert.equal(result.profiles[0].extends[0].color_temp.startup, true);
-  assert.match(result.definitions[1].reason, /unsupported light option/);
+  assert.match(result.definitions[1].reason, /unsupported color option/);
 });
 
 test("resolves nested static helpers and constants while rejecting dynamic mutation", () => {
@@ -136,4 +136,22 @@ test("preserves bounded meter reporting, endpoint names and default-response qui
   assert.equal(current.scaled_report_change, 0.05);
   assert.deepEqual(result.profiles[2].extends[0], {type:"remote_on_off",commands:["off"],bind:true,endpoints:{top:16,bottom:17}});
   assert.match(result.definitions[3].reason, /known endpoint names/);
+});
+
+test("white labels change display metadata only for matching hardware identities", () => {
+  const input = definitions(`
+    import * as m from "./modernExtend";
+    const definitions = [
+      {fingerprint:[{modelID:"SHARED",manufacturerName:"A"},{modelID:"SHARED",manufacturerName:"B"}],
+        model:"Base",vendor:"Base Vendor",description:"Original",extend:[m.onOff()],
+        whiteLabel:[{model:"Docs"},{model:"Renamed",vendor:"Reseller",fingerprint:[{modelID:"SHARED",manufacturerName:"A"}]}]},
+      {zigbeeModel:["UNSPLIT"],model:"Generic",vendor:"Vendor",description:"Generic relay",extend:[m.onOff()],
+        whiteLabel:[{model:"Specific",fingerprint:[{modelID:"UNSPLIT",manufacturerName:"A"}]}]},
+    ];
+  `);
+  const result = compile(input, []);
+  assert.deepEqual(result.profiles.map(({model,manufacturer,name,vendor})=>[model,manufacturer,name,vendor]), [
+    ["SHARED","A","Renamed","Reseller"], ["SHARED","B","Base","Base Vendor"],
+  ]);
+  assert.match(result.definitions[2].reason,/split a model-only fingerprint/);
 });

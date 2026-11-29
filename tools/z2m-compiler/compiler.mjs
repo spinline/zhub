@@ -42,6 +42,39 @@ function identities(node, value) {
   return results;
 }
 
+function displayIdentity(node, row, value) {
+  const base = {
+    vendor: value(property(node, "vendor")), name: value(property(node, "model")),
+    description: value(property(node, "description")),
+  };
+  const labels = property(node,"whiteLabel");
+  if (!labels) return base;
+  const entries = value(labels);
+  if (!Array.isArray(entries)) throw new Error("unsupported whiteLabel declaration");
+  let selected;
+  for (const label of entries) {
+    if (!label || !scalar(label.model) || Object.keys(label).some(key=>!["model","vendor","description","fingerprint"].includes(key)) ||
+      [label.vendor,label.description].some(field=>field !== undefined && !scalar(field))) {
+      throw new Error("unsupported whiteLabel metadata");
+    }
+    if (label.fingerprint === undefined) continue; // Documentation alias, never a Zigbee match.
+    if (!Array.isArray(label.fingerprint) || !label.fingerprint.length)
+      throw new Error("unsupported whiteLabel fingerprint");
+    for (const f of label.fingerprint) {
+      if (!f || !scalar(f.modelID) || Object.keys(f).some(key=>!["modelID","manufacturerName"].includes(key)) ||
+        f.manufacturerName !== undefined && !scalar(f.manufacturerName))
+        throw new Error("whiteLabel requires additional fingerprint fields");
+      if (f.modelID !== row.model) continue;
+      if (f.manufacturerName !== undefined && row.manufacturer === undefined)
+        throw new Error("whiteLabel would split a model-only fingerprint");
+      if (f.manufacturerName === undefined || f.manufacturerName === row.manufacturer)
+        selected ??= label;
+    }
+  }
+  return selected ? {name:selected.model,display_model:selected.model,vendor:selected.vendor ?? base.vendor,
+    description:selected.description ?? base.description} : base;
+}
+
 export function compile(sources, manual) {
   const reserved = new Set(manual.map(key));
   const rows = [], candidates = new Map(), ambiguousModels = new Set();
@@ -116,8 +149,7 @@ export function compile(sources, manual) {
         ? convertTuyaDefinition(node, row.manufacturer, row.model)
         : {
             model: row.model, manufacturer: row.manufacturer,
-            vendor: value(property(node, "vendor")), name: value(property(node, "model")),
-            description: value(property(node, "description")),
+            ...displayIdentity(node,row,value),
             ...standardProfile(node, modernAliases, constants),
           };
       if (![profile.vendor ?? "Tuya", profile.name, profile.description].every(scalar)) throw new Error("invalid profile metadata");
@@ -187,7 +219,7 @@ function catalogVersion(revision) {
   if (!/^[a-f0-9]{40}$/.test(revision)) throw new Error("invalid upstream revision");
   const hash = createHash("sha256");
   for (const file of ["tools/z2m-compiler/compiler.mjs", "tools/z2m-compiler/standard.mjs", "tools/z2m-compiler/static.mjs",
-    "tools/z2m-compiler/pack.mjs", "tools/tuya-catalog/import.mjs", "src/devices/native_extend.rs", "src/devices/transform.rs", "src/devices/meter.rs", "src/devices/remote.rs", "src/devices/common.rs",
+    "tools/z2m-compiler/pack.mjs", "tools/tuya-catalog/import.mjs", "src/devices/native_extend.rs", "src/devices/transform.rs", "src/devices/meter.rs", "src/devices/remote.rs", "src/devices/common.rs", "src/light_color.rs", "src/light_color_xy.bin", "src/devices/ikea.rs", "src/devices/philips.rs",
     "profiles/catalog.json", "profiles/default.json", "profiles/sonoff.json"]) {
     const body = readFileSync(new URL(`../../${file}`, import.meta.url));
     hash.update(`${file}:${body.length}:`).update(body);
@@ -205,7 +237,7 @@ function main([action, ...args]) {
   if (license !== "MIT") throw new Error(`upstream license requires review: ${license}`);
   const version = catalogVersion(revision);
   const metadata = {version, source_commit: revision, license, compiler_revision: version.split("-").at(-1),
-    compatibility: {schema_version:2, minimum_zhub_version:"0.1.2", required_capabilities:["declarative_encode_v1","attribute_endpoints_v1","electricity_meter_v1","ias_zone_v1","scaled_meter_reporting_v1","relay_bank_v1","remote_on_off_v1"]}};
+    compatibility: {schema_version:2, minimum_zhub_version:"0.1.3", required_capabilities:["declarative_encode_v1","attribute_endpoints_v1","electricity_meter_v1","ias_zone_v1","scaled_meter_reporting_v1","relay_bank_v1","remote_on_off_v1","standard_color_v1"]}};
   const manual = ["catalog", "default", "sonoff"].map(name =>
     JSON.parse(readFileSync(new URL(`../../profiles/${name}.json`, import.meta.url), "utf8")).profiles);
   const sources = sourceFiles(join(checkout, "src/devices")).map(path =>

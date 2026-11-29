@@ -31,6 +31,8 @@ const ZCL_EFFECTS: &[(&str, u8)] = &[
 /// Hue effect types (`hueEffects` in Zigbee2MQTT); those of white ambiance lights
 const HUE_EFFECTS: &[(&str, u8)] = &[
     ("candle", 0x01),
+    ("fireplace", 0x02),
+    ("colorloop", 0x03),
     ("sunrise", 0x09),
     ("sparkle", 0x0A),
     ("opal", 0x0B),
@@ -78,6 +80,11 @@ fn hue_frame(payload: Vec<u8>) -> CommandFrame {
 /// As Zigbee2MQTT's `philipsTz.effect`: the stop variants all end Hue effects, and the
 /// ZCL ones also stop the ZCL effect
 pub fn effect_frames(name: &str) -> Result<Vec<CommandFrame>> {
+    effect_frames_for_color(name, false)
+}
+
+pub(super) fn effect_frames_for_color(name: &str, color: bool) -> Result<Vec<CommandFrame>> {
+    if !color && matches!(name,"fireplace"|"colorloop") { bail!("this effect requires a color light"); }
     let stop_hue = || hue_frame(vec![0x20, 0x00, 0x00]);
     let zcl = |name: &str| ZCL_EFFECTS.iter().find(|(n, _)| *n == name).map(|(_, id)| common::trigger_effect_frame(*id));
     Ok(match name {
@@ -93,6 +100,48 @@ pub fn effect_frames(name: &str) -> Result<Vec<CommandFrame>> {
             }
         }
     })
+}
+
+/// Use the same Hue effect command path for future catalog profiles and the
+/// existing native definitions. Legacy lights retain their selected effects.
+pub(super) fn effect_feature(color: bool) -> Feature {
+    let mut feature = EFFECT.clone();
+    if color {
+        feature.source = Source::Command(Command::HueColorEffect);
+        feature.kind = Kind::Enum { values: EnumLabels::Static(&[
+            "blink","breathe","okay","channel_change","candle","fireplace","colorloop",
+            "sunset","sunrise","sparkle","opal","glisten","underwater","cosmos","sunbeam",
+            "enchant","none","finish_effect","stop_effect","stop_hue_effect",
+        ]) };
+    }
+    feature
+}
+
+/// Effect-state messages are manufacturer-specific byte strings. Leave other
+/// Philips2 payload variants to their own decoder.
+pub(crate) fn effect_report(cluster: u16, manufacturer: Option<u16>, payload: &[u8]) -> Option<serde_json::Value> {
+    if cluster != HUE_EFFECT_CLUSTER || manufacturer != Some(SIGNIFY) { return None; }
+    let mut out = serde_json::Map::new();
+    let flags = u16::from_le_bytes(payload.get(..2)?.try_into().ok()?);
+    if flags & !0x21 != 0 { return None; }
+    let mut position = 2;
+    if flags & 0x01 != 0 {
+        out.insert("on".into(),serde_json::json!(*payload.get(position)? != 0));
+        position += 1;
+    }
+    if flags & 0x20 != 0 {
+        let effect = *payload.get(position)?;
+        let name = match effect {
+            0 => "none".to_owned(),
+            _ => HUE_EFFECTS.iter().find(|(_,id)|*id == effect)
+                .map_or_else(|| format!("unknown_0x{effect:x}"), |(name,_)| (*name).to_owned()),
+        };
+        out.insert("effect".into(),serde_json::json!(name));
+        position += 1;
+    }
+    if position != payload.len() { return None; }
+    out.insert("philips_raw".into(),serde_json::json!(payload.iter().map(|b|format!("{b:02x}")).collect::<String>()));
+    Some(serde_json::Value::Object(out))
 }
 
 /// The effect state Zigbee2MQTT keeps: Hue effects by name, stops as "none"; the short

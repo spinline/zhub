@@ -23,6 +23,11 @@ pub const KEYS: &[&str] = &[
     "off_wait_time",
     "transition",
     "color_temp",
+    "color",
+    "hue_move",
+    "saturation_move",
+    "hue_step",
+    "saturation_step",
     "color_temp_percent",
     "brightness_step",
     "brightness_step_onoff",
@@ -44,6 +49,8 @@ pub struct Target {
     pub brightness: Option<f64>,
     pub has_level: bool,
     pub has_color_temp: bool,
+    pub color: crate::light_color::Capabilities,
+    pub suppress_off_transition: bool,
     pub color_temp_min: Option<f64>,
     pub color_temp_max: Option<f64>,
     /// Hue lights: level 1 is off, so 1 becomes 2
@@ -157,7 +164,19 @@ pub fn plan(message: &Map<String, Json>, target: &Target, memory: &Memory) -> Pl
     let color = |part: fn(&Map<String, Json>, &Target) -> Result<Part>| {
         if target.has_color_temp { part(message, target) } else { Err(anyhow::anyhow!("No converter available for color temperature")) }
     };
-    if has(&["color_temp", "color_temp_percent"]) {
+    if message.contains_key("color") {
+        others.push(transition(message, target).and_then(|(tenths, _)| crate::light_color::plan(message, target, tenths)));
+    }
+    for key in ["hue_move","saturation_move","hue_step","saturation_step","effect"] {
+        if (key != "effect" || target.color.enabled() && target.color.effects) && let Some(value) = message.get(key) {
+            if target.color.enabled() {
+                others.push(transition(message,target).and_then(|(tenths,_)| crate::light_color::effect_or_motion(key,value,message,tenths)));
+            } else {
+                others.push(Err(anyhow::anyhow!("No converter available for color motion")));
+            }
+        }
+    }
+    if has(&["color_temp", "color_temp_percent"]) && !message.contains_key("color") {
         others.push(color(color_temp));
     }
     if has(&["brightness_step", "brightness_step_onoff"]) {
@@ -188,7 +207,7 @@ pub fn plan(message: &Map<String, Json>, target: &Target, memory: &Memory) -> Pl
     }
     plan.rest = message
         .iter()
-        .filter(|(k, _)| !KEYS.contains(&k.as_str()))
+        .filter(|(k, _)| !KEYS.contains(&k.as_str()) && !(k.as_str() == "effect" && target.color.enabled() && target.color.effects))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     plan
@@ -282,6 +301,7 @@ fn onoff_brightness(message: &Map<String, Json>, target: &Target, memory: &mut M
     if target_state == Some("off") {
         // 'Off' with a transition is Move to Level with On/Off to 0
         brightness = (transition_specified || brightness == Some(0.0)).then_some(0.0);
+        if target.suppress_off_transition && target.on == Some(false) { brightness = None; }
         if let Some(current) = target.brightness
             && target.on == Some(true)
         {
@@ -371,7 +391,9 @@ fn color_temp(message: &Map<String, Json>, target: &Target) -> Result<Part> {
     payload.extend(OPTIONS);
     Ok(Part {
         steps: vec![command(cluster::COLOR, COLOR_MOVE_TO_COLOR_TEMP, payload)],
-        state: vec![("color_temp", json!(mired.round()))],
+        state: if target.color.enabled() {
+            vec![("color_temp",json!(mired.round())),("color_mode",json!("color_temp"))]
+        } else { vec![("color_temp",json!(mired.round()))] },
     })
 }
 
@@ -539,6 +561,8 @@ mod tests {
             brightness: Some(brightness),
             has_level: true,
             has_color_temp: true,
+            color: Default::default(),
+            suppress_off_transition: false,
             color_temp_min: Some(153.0),
             color_temp_max: Some(454.0),
             turns_off_at_brightness1: true,

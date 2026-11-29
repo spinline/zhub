@@ -14,6 +14,8 @@ const reference = require(join(upstream, "dist/index.js"));
 const { Zcl } = require("zigbee-herdsman");
 const tuya = require(join(upstream, "dist/lib/tuya.js"));
 const modern = require(join(upstream, "dist/lib/modernExtend.js"));
+const philips = require(join(upstream,"dist/lib/philips.js"));
+const {ikeaLight} = require(join(upstream,"dist/lib/ikea.js"));
 const transformModel = "ZHUB-DIFF-TUYA";
 const transformVendor = "ZHUB-DIFF";
 const transformProfile = {
@@ -154,6 +156,62 @@ for (const {model,manufacturer} of generatedMeters) {
   attribute(model,0x0b04,0x050b,0x29,[-1250,350],manufacturer,extra);
 }
 
+const philipsModel = "ZHUB-DIFF-PHILIPS";
+const philipsProfile = {model:philipsModel,vendor:"Test",description:"Philips effect fixture",card:"light",
+  extends:[{type:"light",brightness:true},{type:"philips_effects",color:true}]};
+for (const [name,data] of [["fireplace",[0x21,0,1,2]],["candle",[0x20,0,1]],["stop",[0x20,0,0]]]) {
+  fixtures.push({name:`Philips/effect/${name}`,model:philipsModel,cluster:0xfc03,generated:true,feature:"effect",
+    data:[0x1c,0x0b,0x10,1,0x0a,2,0,0x41,data.length,...data]});
+}
+const ikeaModel = "ZHUB-DIFF-IKEA";
+const ikeaProfile = {model:ikeaModel,vendor:"Test",description:"Firmware transition fixture",card:"light",
+  ikea_off_transition:true,extends:[{type:"light",brightness:true}]};
+const colorCases = [
+  {model:"ZHUB-DIFF-XY", xy:true},
+  {model:"ZHUB-DIFF-HS", xy:true, hs:true},
+  {model:"ZHUB-DIFF-ENHANCED-HS", xy:true, hs:true, enhanced_hue:true, apply_red_fix:true},
+];
+const byColorModel = new Map(colorCases.map(item=>[item.model,item]));
+const colorProfiles = colorCases.map(({model,...color})=>({model,vendor:"Test",description:"Standard color fixture",card:"light",
+  extends:[{type:"light",brightness:true,effect:true,color}]}));
+const colorReference = ({model,hs,enhanced_hue,apply_red_fix})=>reference.prepareDefinition({
+  model,vendor:"Test",description:"Standard color fixture",
+  extend:[modern.light({effect:true,powerOnBehavior:false,color:{modes:hs?["xy","hs"]:["xy"],enhancedHue:!!enhanced_hue,applyRedFix:!!apply_red_fix}})],
+});
+for (const cap of colorCases) {
+  const {model,hs,enhanced_hue}=cap;
+  const extra={series:model,feature:"color",generated:true};
+  attribute(model,0x0300,8,0x30,[hs?0:1],undefined,extra);
+  if (!hs) {
+    attribute(model,0x0300,3,0x21,[28000],undefined,extra);
+    attribute(model,0x0300,4,0x21,[21000],undefined,extra);
+    attribute(model,0x0300,3,0x21,[35000],undefined,extra);
+  } else {
+    attribute(model,0x0300,enhanced_hue?0x4000:0,enhanced_hue?0x21:0x20,[enhanced_hue?50000:150],undefined,extra);
+    attribute(model,0x0300,1,0x20,[180],undefined,extra);
+  }
+}
+
+const colorVendors = new Set();
+const catalogColors = entries.filter(profile => {
+  if (!profile.extends?.some(item=>item.type==="light" && item.color) || colorVendors.has(profile.vendor)) return false;
+  colorVendors.add(profile.vendor);
+  return true;
+}).slice(0,5);
+const colorModels = new Set([...colorCases.map(c=>c.model),...catalogColors.map(c=>c.model)]);
+for (const profile of catalogColors) {
+  const options=profile.extends.find(item=>item.type==="light");
+  const model=profile.model, manufacturer=profile.manufacturer;
+  const extra={series:`color:${model}/${manufacturer??""}`,feature:"color",generated:true};
+  attribute(model,0x0300,8,0x30,[1],manufacturer,extra);
+  attribute(model,0x0300,3,0x21,[28000],manufacturer,extra);
+  attribute(model,0x0300,4,0x21,[21000],manufacturer,extra);
+  if (options.color_temp) {
+    attribute(model,0x0300,8,0x30,[2],manufacturer,extra);
+    attribute(model,0x0300,7,0x21,[250],manufacturer,extra);
+  }
+}
+
 const seriesAttrs = new Map();
 const seriesState = new Map();
 const endpointReference = () => reference.prepareDefinition({model:endpointModel,vendor:"Test",description:"Endpoint fixture",
@@ -162,7 +220,7 @@ const endpointReference = () => reference.prepareDefinition({model:endpointModel
     endpointNames:["remote"],valueMin:1,valueMax:100,access:"ALL",
   })]});
 for (const [index, fixture] of fixtures.entries()) {
-  fixture.data[1] = index + 1;
+  fixture.data[fixture.cluster === 0xfc03 ? 3 : 1] = index + 1;
 }
 reference.setLogger({debug() {}, info() {}, warning() {}, error() {}});
 
@@ -174,6 +232,10 @@ async function runReference(fixture) {
   const device = { ieeeAddr: "0x00124b0000000001", modelID: fixture.model,
     manufacturerName: fixture.manufacturer, type: "Router", endpoints: [endpoint],
     getEndpoint: () => endpoint };
+  if (fixture.model === philipsModel) {
+    const payload = Buffer.from(fixture.data);
+    return philips.manuSpecificPhilips2Fz.convert({}, {data:{state:payload.subarray(9)}},()=>{}, {}, {device,state:{}});
+  }
   const mapped = fixture.model === transformModel ? reference.prepareDefinition({
     model: transformModel, vendor: "Test", description: "Signed Tuya fixture",
     extend: [tuya.modernExtend.tuyaBase({dp:true})],
@@ -181,6 +243,7 @@ async function runReference(fixture) {
   }) : fixture.model === endpointModel ? endpointReference()
     : fixture.model === meterModel ? reference.prepareDefinition({model:meterModel,vendor:"Test",description:"Meter fixture",
       extend:[modern.electricityMeter({cluster:"electrical",configureReporting:false,voltage:false,current:false})]})
+    : byColorModel.has(fixture.model) ? colorReference(byColorModel.get(fixture.model))
     : await reference.findByDevice(device);
   if (!mapped) throw new Error(`No Zigbee2MQTT definition for ${fixture.name}`);
   const wire = Buffer.from(fixture.data);
@@ -200,7 +263,7 @@ async function runReference(fixture) {
   if (!converters.length) throw new Error(`No converter for ${fixture.name}`);
   for (const converter of converters) {
     Object.assign(state, await converter.convert(mapped, msg,
-      value => Object.assign(state, value), {}, { device, state: {}, mapped }));
+      value => Object.assign(state, value), {}, { device, state: colorModels.has(fixture.model) ? {...state} : {}, mapped }));
   }
   if (fixture.series) seriesState.set(fixture.series, state);
   return state;
@@ -267,6 +330,46 @@ for (const {model,manufacturer,extends:extensions} of generatedMeters) {
   }
 }
 
+for (const cap of colorCases) {
+  const {model, hs, apply_red_fix}=cap;
+  commandCases(model,[6,8,0x0300],[
+    {color:{x:0.29,y:0.41}},{color:"#30aaff",transition:2.3},{color:{r:101,g:42,b:255}},
+    {brightness:210,color:{x:0.3,y:0.4},transition:1.4},
+    ...(hs?[{color:{hue:120,saturation:85}},{color:{h:90,s:55,v:70},transition:1.1},
+      {color:{hue:265,direction:1}},{color:{saturation:56}}]:[{color:{hue:230,saturation:70}}]),
+    ...(apply_red_fix?[{color:{x:0.701,y:0.299}}]:[]),
+  ],{light:true,generated:true});
+}
+
+for (const {model,manufacturer,extends:extensions} of catalogColors) {
+  const options=extensions.find(item=>item.type==="light");
+  const clusters=[6,8,0x0300,3];
+  commandCases(model,clusters,[
+    {color:"#aa33fe",transition:0.5},{color:{x:0.37,y:0.43}},
+    ...(options.brightness?[{brightness:150,color:{x:0.4,y:0.38},transition:1.3}]:[]),
+    ...(options.color.hs?[{color:{hue:200,saturation:80}}]:[]),
+    ...(options.color_temp?[{color_temp:250}]:[]),
+    ...(options.effect?[{effect:"blink"},{effect:"colorloop",transition:11},{effect:"stop_colorloop"}]:[]),
+  ],{manufacturer,light:true,generated:true});
+  commandCases(model,clusters,[{color_options:{execute_if_off:true}},{color_options:{execute_if_off:false}}],
+    {manufacturer,generated:true});
+}
+commandCases(colorCases[1].model,[6,8,0x0300],[
+  {hue_move:20},{saturation_move:-40},{hue_move:"stop"},{hue_step:15,transition:0.1},{saturation_step:-9},
+],{light:true,generated:true});
+
+commandCases(philipsModel,[3,0xfc03],[{effect:"fireplace"},{effect:"candle"},{effect:"colorloop"},
+  {effect:"finish_effect"},{effect:"blink"}],{generated:true});
+for (const firmware of ["1.0.012","1.0.013","1.1.1.0-5.7.2.0","2.3.092"]) {
+  outbound.push({name:`IKEA/off-with-transition/${firmware}`,model:ikeaModel,clusters:[6,8],endpoint:11,
+    message:{state:"OFF",transition:1},light:true,firmware,initial_off:true,generated:true});
+}
+for (const fixture of outbound) {
+  const profile = catalogColors.find(profile=>profile.model===fixture.model && profile.manufacturer===fixture.manufacturer);
+  const config = profile?.extends.find(item=>item.type==="light")?.color_temp;
+  if (config) fixture.color_range=[config.min,config.max];
+}
+
 function framesOnly(result) {
   return result.rejected ? {rejected:true,frames:result.frames ?? []} : {frames:result.frames};
 }
@@ -291,9 +394,16 @@ async function outboundReference(fixture) {
     saveClusterAttributeKeyValue() {}, save() {},
     getClusterAttributeValue(cluster,key) {
       if (fixture.reporting) return fixture.reporting[attrId(cluster,key)];
-      return ({colorTempPhysicalMin:153,colorTempPhysicalMax:500,currentLevel:100,onLevel:255,onOff:1})[key];
+      return ({colorTempPhysicalMin:fixture.color_range?.[0]??153,colorTempPhysicalMax:fixture.color_range?.[1]??500,currentLevel:100,onLevel:255,onOff:1})[key];
     },
-    async command(cluster,name,payload,options) { record(this.ID, Zcl.FrameType.SPECIFIC,cluster,name,payload,options); },
+    async command(cluster,name,payload,options) {
+      if (cluster === "manuSpecificPhilips2" && name === "multiColor") {
+        frames.push({endpoint:this.ID,frame_type:1,cluster:0xfc03,command:0,
+          manufacturer:Zcl.ManufacturerCode.SIGNIFY_NETHERLANDS_B_V,payload:[...payload.data]});
+        return;
+      }
+      record(this.ID, Zcl.FrameType.SPECIFIC,cluster,name,payload,options);
+    },
     async write(cluster,attributes,options) {
       const payload = Object.entries(attributes).map(([key,attr])=>({
         attrId:attrId(cluster,key),
@@ -316,7 +426,7 @@ async function outboundReference(fixture) {
     },
   };
   const device = { ieeeAddr:"0x00124b0000000001",modelID:fixture.model,manufacturerName:fixture.manufacturer,
-    manufacturerID:0, powerSource:"Mains (single phase)", type:"Router",endpoints:[endpoint],getEndpoint:()=>endpoint, save() {} };
+    manufacturerID:0, softwareBuildID:fixture.firmware, powerSource:"Mains (single phase)", type:"Router",endpoints:[endpoint],getEndpoint:()=>endpoint, save() {} };
   let mapped;
   if (fixture.model === transformModel) {
     mapped = reference.prepareDefinition({model:transformModel,vendor:"Test",description:"Signed fixture",
@@ -329,6 +439,13 @@ async function outboundReference(fixture) {
       extend:[modern.numeric({name:"private_offset",description:"Offset",cluster:"msTemperatureMeasurement",
         attribute:{ID:0x0210,type:0x29},zigbeeCommandOptions:{manufacturerCode:0x1234},
         scale:10,valueMin:-100,valueMax:100,access:"ALL"})]});
+  } else if (fixture.model === philipsModel) {
+    mapped = reference.prepareDefinition({model:philipsModel,vendor:"Test",description:"Effect fixture",
+      extend:[philips.m.light({color:true})]});
+  } else if (fixture.model === ikeaModel) {
+    mapped = reference.prepareDefinition({model:ikeaModel,vendor:"Test",description:"Firmware fixture",extend:[ikeaLight()]});
+  } else if (byColorModel.has(fixture.model)) {
+    mapped = colorReference(byColorModel.get(fixture.model));
   } else {
     mapped = await reference.findByDevice(device);
   }
@@ -342,7 +459,7 @@ async function outboundReference(fixture) {
     fixture.channel && key.endsWith(`_${fixture.channel}`) ? key.slice(0,-fixture.channel.length-1) : key;
   const meta = {mapped,device,
     message:Object.fromEntries(Object.entries(fixture.message).map(([key,value])=>[alias(key),value])),
-    state:{state:"ON",brightness:100},options:{},endpoint_name:fixture.channel};
+    state:{state:fixture.initial_off?"OFF":"ON",brightness:100},options:{},endpoint_name:fixture.channel};
   const converters = new Set();
   try {
     for (const [property,value] of Object.entries(fixture.message)) {
@@ -364,10 +481,12 @@ async function outboundReference(fixture) {
 }
 
 const work = mkdtempSync(join(tmpdir(), "zhub-z2m-reference-"));
+// The upstream color converters use unref'ed timers before reading attributes.
+const keepAlive = setInterval(() => {}, 1000);
 try {
   copyFileSync(resolve(packagePath), join(work, "device-catalog.zpc"));
   writeFileSync(join(work, "fixtures.json"), JSON.stringify(fixtures));
-  writeFileSync(join(work, "device-profiles.json"), JSON.stringify({version:1,profiles:[transformProfile,privateProfile,meterProfile,endpointProfile]}));
+  writeFileSync(join(work, "device-profiles.json"), JSON.stringify({version:1,profiles:[transformProfile,privateProfile,meterProfile,endpointProfile,...colorProfiles,ikeaProfile,philipsProfile]}));
   execFileSync("cargo", ["+nightly-2026-10-16", "test", "--locked", "--bin", "zhub",
     "hub::tests::catalog_differential_fixtures", "--", "--ignored", "--exact"], {
     env: { ...process.env, ZHUB_DIFFERENTIAL_DIR: work }, stdio: "inherit",
@@ -437,5 +556,6 @@ try {
   console.log(`${coverage.outbound.passed}/${coverage.outbound.tests} outbound messages matched`);
   if (failures.length || outgoing.some(row=>!row.matched)) process.exitCode = 1;
 } finally {
+  clearInterval(keepAlive);
   rmSync(work, {recursive:true, force:true});
 }
