@@ -183,5 +183,5 @@ test("imports Philips plugs and withholds incomplete vendor-specific light wrapp
   `), []);
   assert.deepEqual(result.profiles.map(profile=>[profile.model,profile.ota]), [["PLUG",true]]);
   assert.match(result.definitions[1].reason, /Philips light wrapper/);
-  assert.match(result.definitions[2].reason, /IKEA light wrapper/);
+  assert.match(result.definitions[2].reason, /invalid IKEA viaColor configuration/);
 });

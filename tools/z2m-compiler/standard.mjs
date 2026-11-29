@@ -218,7 +218,7 @@ export function standardProfile(definition, aliases, constants) {
   const resolver = staticResolver(constants);
   let ota = resolver.value(property(definition,"ota"));
   check(ota === undefined || typeof ota === "boolean", "custom OTA source or policy requires review");
-  let identify = false, skipDefaultResponse = false, card = "sensor", ikeaRestore = false, ikeaUnfreeze = false;
+  let identify = false, skipDefaultResponse = false, card = "sensor", ikeaRestore = false, ikeaUnfreeze = false, ikeaViaColor = false;
   const native = [];
   const parsed = resolver.extensions(extensions).map(({node:extension, scope}) => {
     check(ts.isCallExpression(extension) && extension.arguments.length <= 1, "unsupported Modern Extend expression");
@@ -272,12 +272,14 @@ export function standardProfile(definition, aliases, constants) {
           levelConfig.features.length === 2 && levelConfig.features.includes("execute_if_off") &&
           levelConfig.features.includes("current_level_startup")),
         "IKEA light wrapper requires custom level configuration");
-      check(!colorTemp?.viaColor, "IKEA light wrapper requires viaColor temperature conversion");
+      const {viaColor, ...colorTempOptions} = typeof colorTemp === "object" && colorTemp !== null ? colorTemp : {};
+      check(viaColor === undefined || (viaColor === true && rest.color === true), "invalid IKEA viaColor configuration");
+      ikeaViaColor = viaColor === true;
       check(ota === undefined || ota === true, "conflicting IKEA OTA policy");
       check(!ikeaRestore, "duplicate IKEA light wrapper");
       ota = true;
       card = "light";
-      const light = lightExtend({...rest, ...(colorTemp && {colorTemp:colorTemp === true ? {range:[250,454]} : colorTemp})});
+      const light = lightExtend({...rest, ...(colorTemp && {colorTemp:colorTemp === true ? {range:[250,454]} : colorTempOptions})});
       ikeaRestore = true;
       ikeaUnfreeze = Boolean(light.color || light.color_temp);
       native.push(light, {type:"ikea_light_config", color_options:Boolean(light.color_temp && !light.color)});
@@ -382,5 +384,5 @@ export function standardProfile(definition, aliases, constants) {
   check(!endpoints || native.every(extension=>["relay_bank","remote_on_off"].includes(extension.type)), "native commands with endpoints need an explicit mapping");
   check((features.length || native.length) && new Set(features.map(feature => feature.key)).size === features.length,
     "missing or duplicate feature names");
-  return {card, features, ...(ota !== undefined && {ota}), ...(native.length && {extends:native}), ...(skipDefaultResponse && {skip_default_response:true}), ...(ikeaRestore && {ikea_restore_on_announce:true,ikea_off_transition:true}), ...(ikeaUnfreeze && {ikea_unfreeze:true})};
+  return {card, features, ...(ota !== undefined && {ota}), ...(native.length && {extends:native}), ...(skipDefaultResponse && {skip_default_response:true}), ...(ikeaRestore && {ikea_restore_on_announce:true,ikea_off_transition:true}), ...(ikeaUnfreeze && {ikea_unfreeze:true}), ...(ikeaViaColor && {ikea_via_color:true})};
 }

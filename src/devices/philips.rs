@@ -142,6 +142,181 @@ pub(super) fn effect_feature(color: bool) -> Feature {
     feature
 }
 
+pub(crate) const ATOMIC_KEYS: &[&str] = &[
+    "state",
+    "brightness",
+    "brightness_percent",
+    "color",
+    "color_temp",
+    "color_temp_percent",
+    "transition",
+    "effect_color",
+    "effect_speed",
+    "gradient_offset",
+    "gradient_scale",
+];
+
+pub(crate) struct AtomicLight {
+    pub frames: Vec<CommandFrame>,
+    pub state: Vec<(&'static str, serde_json::Value)>,
+    pub refresh: bool,
+}
+
+pub(crate) fn can_use_native_light(device: &crate::store::Device) -> bool {
+    device.endpoint_with(HUE_EFFECT_CLUSTER).is_some()
+        && crate::devices::feature_snapshot(device)
+            .iter()
+            .any(|feature| {
+                matches!(
+                    feature.source,
+                    Source::Command(Command::HueEffect | Command::HueColorEffect)
+                )
+            })
+}
+
+pub(crate) fn atomic_light(
+    message: &serde_json::Map<String, serde_json::Value>,
+    device: &crate::store::Device,
+    limits: (Option<f64>, Option<f64>),
+) -> Result<AtomicLight> {
+    use serde_json::{Value, json};
+    let (min, max) = limits;
+    let number = |key: &str| -> Result<Option<f64>> {
+        message
+            .get(key)
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                value
+                    .as_f64()
+                    .or_else(|| value.as_str()?.parse().ok())
+                    .filter(|n| n.is_finite())
+                    .ok_or_else(|| anyhow::anyhow!("{key} must be numeric"))
+            })
+            .transpose()
+    };
+    let mut flags: u16 = 0;
+    let mut fields = Vec::with_capacity(14);
+    let mut state = Vec::new();
+    if let Some(text) = message.get("state").and_then(Value::as_str) {
+        let on = match text.to_ascii_lowercase().as_str() {
+            "on" => true,
+            "off" => false,
+            "toggle" => device.state.get("on").and_then(Value::as_bool) != Some(true),
+            _ => bail!("state must be ON, OFF or TOGGLE"),
+        };
+        flags |= 1;
+        fields.push(u8::from(on));
+        state.push(("on", json!(on)));
+    }
+    let brightness = number("brightness")?
+        .or(number("brightness_percent")?.map(|n| (n * 255.0 / 100.0).round()))
+        .map(|value| value.clamp(1.0, 254.0) as u8);
+    let preset = message
+        .get("color_temp")
+        .and_then(Value::as_str)
+        .and_then(|text| match text {
+            "warmest" => max,
+            "warm" => Some(454.0),
+            "neutral" => Some(370.0),
+            "cool" => Some(250.0),
+            "coolest" => min,
+            _ => None,
+        });
+    let temperature = if let Some(percent) = number("color_temp_percent")? {
+        let minimum = min.unwrap_or(154.0);
+        Some((minimum + percent * (max.unwrap_or(500.0) - minimum) / 100.0).round())
+    } else if preset.is_some() {
+        preset
+    } else {
+        number("color_temp")?
+    };
+    if temperature.is_some_and(|value| !(0.0..=65535.0).contains(&value)) {
+        bail!("Philips2 color temperature is out of range");
+    }
+    let xy = message
+        .get("effect_color")
+        .filter(|value| !value.is_null())
+        .or_else(|| message.get("color").filter(|value| !value.is_null()))
+        .map(crate::light_color::philips_xy)
+        .transpose()?;
+    let reapply = message
+        .get("effect_color")
+        .is_some_and(|value| !value.is_null())
+        || (!message.contains_key("effect")
+            && (xy.is_some() || temperature.is_some())
+            && device
+                .options
+                .get("effect_color_mode")
+                .and_then(Value::as_str)
+                == Some("update"));
+    let effect = reapply
+        .then(|| device.state.get("effect").and_then(Value::as_str))
+        .flatten()
+        .and_then(|active| HUE_EFFECTS.iter().find(|(name, _)| *name == active));
+    if let Some(level) = brightness {
+        state.push(("level", json!(level)));
+        if effect.is_none() {
+            flags |= 2;
+            fields.push(level);
+        }
+    }
+    if let Some(value) = temperature {
+        flags |= 4;
+        fields.extend((value as u16).to_le_bytes());
+        state.push(("color_temp", json!(value)));
+        state.push(("color_mode", json!("color_temp")));
+    }
+    if let Some((x, y)) = xy {
+        flags |= 8;
+        fields.extend(((x * 65535.0) as u16).to_le_bytes());
+        fields.extend(((y * 65535.0) as u16).to_le_bytes());
+        state.push(("color", json!({"x":x,"y":y})));
+        if temperature.is_none() || message.contains_key("effect_color") {
+            state.push(("color_mode", json!("xy")));
+        }
+    }
+    let fade =
+        number("transition")?.or_else(|| device.options.get("transition").and_then(Value::as_f64));
+    if let Some(seconds) = fade {
+        flags |= 16;
+        fields.extend(((seconds * 10.0).round().clamp(0.0, 65535.0) as u16).to_le_bytes());
+    }
+    if let Some(&(name, id)) = effect {
+        flags |= 32;
+        fields.push(id);
+        state.push(("effect", json!(name)));
+    } else if (xy.is_some() || temperature.is_some()) && !message.contains_key("effect") {
+        state.push(("effect", json!("none")));
+    }
+    if let Some(speed) = number("effect_speed")? {
+        flags |= 0x80;
+        fields.push((speed.clamp(0.0, 1.0) * 255.0) as u8);
+    }
+    let scale = number("gradient_scale")?;
+    let offset = number("gradient_offset")?;
+    if scale.is_some() || offset.is_some() {
+        flags |= 0x40;
+        fields.extend(
+            [scale.unwrap_or(1.0), offset.unwrap_or_default()]
+                .map(|value| (value * 8.0).round().clamp(0.0, 255.0) as u8),
+        );
+    }
+    let mut frames = Vec::new();
+    if flags != 0 {
+        let mut payload = flags.to_le_bytes().to_vec();
+        payload.extend(fields);
+        frames.push(hue_frame(payload));
+    }
+    if let Some(level) = brightness.filter(|_| effect.is_some()) {
+        frames.push(hue_frame(vec![2, 0, level]));
+    }
+    Ok(AtomicLight {
+        frames,
+        state,
+        refresh: effect.is_some(),
+    })
+}
+
 const GRADIENT_MAX: (f64, f64) = (0.7347, 0.8264);
 const GRADIENT_STYLES: &[&str] = &["linear", "scattered", "mirrored"];
 

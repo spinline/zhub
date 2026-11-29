@@ -250,7 +250,7 @@ function main([action, ...args]) {
   if (license !== "MIT") throw new Error(`upstream license requires review: ${license}`);
   const version = catalogVersion(revision);
   const metadata = {version, source_commit: revision, license, compiler_revision: version.split("-").at(-1),
-    compatibility: {schema_version:2, minimum_zhub_version:"0.1.5", required_capabilities:["declarative_encode_v1","attribute_endpoints_v1","electricity_meter_v1","ias_zone_v1","scaled_meter_reporting_v1","relay_bank_v1","remote_on_off_v1","standard_color_v1","zigbee_ota_v1","ikea_light_v1"]}};
+    compatibility: {schema_version:2, minimum_zhub_version:"0.1.6", required_capabilities:["declarative_encode_v1","attribute_endpoints_v1","electricity_meter_v1","ias_zone_v1","scaled_meter_reporting_v1","relay_bank_v1","remote_on_off_v1","standard_color_v1","zigbee_ota_v1","ikea_light_v1","ikea_via_color_v1"]}};
   const manual = ["catalog", "default", "sonoff", "philips"].map(name =>
     JSON.parse(readFileSync(new URL(`../../profiles/${name}.json`, import.meta.url), "utf8")).profiles);
   const sources = sourceFiles(join(checkout, "src/devices")).map(path =>

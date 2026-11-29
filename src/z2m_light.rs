@@ -52,6 +52,7 @@ pub struct Target {
     pub color: crate::light_color::Capabilities,
     pub suppress_off_transition: bool,
     pub ikea_unfreeze: bool,
+    pub ikea_via_color: bool,
     pub color_temp_min: Option<f64>,
     pub color_temp_max: Option<f64>,
     /// Hue lights: level 1 is off, so 1 becomes 2
@@ -88,9 +89,14 @@ pub struct Plan {
     /// Converter results in Zigbee2MQTT's order; each runs even if an earlier one fails
     pub parts: Vec<Result<Part>>,
     pub memory: Memory,
+    pub(crate) ikea: Vec<Option<crate::devices::ikea::Transition>>,
     /// Keys for the hub's other features, and whether they go before the light keys
     pub rest: Map<String, Json>,
     pub rest_first: bool,
+}
+
+pub(crate) fn ikea_stop() -> Part {
+    Part { steps: vec![Step::Command { cluster: cluster::LEVEL, command: LEVEL_STOP, payload: vec![0, 0] }], state: Vec::new() }
 }
 
 const ON_OFF_OFF: u8 = 0x00;
@@ -205,15 +211,12 @@ pub fn plan(message: &Map<String, Json>, target: &Target, memory: &Memory) -> Pl
     if let Some(main) = main {
         if off { ordered.push(main); } else { ordered.insert(0, main); }
     }
-    let now = std::time::Instant::now();
-    for (key, mut part) in ordered {
-        if target.ikea_unfreeze && key != "effect" && let Ok(part) = &mut part {
+    for (key, part) in ordered {
+        plan.ikea.push((target.ikea_unfreeze && key != "effect" && part.is_ok()).then(|| {
             let value = message.get(key);
             let tenths = transition(message, target).map_or(0.0, |(value, _)| value);
-            if crate::devices::ikea::track_transition(&mut plan.memory.ikea_frozen_until, key, value, tenths, now) {
-                part.steps.insert(0, Step::Command { cluster: cluster::LEVEL, command: LEVEL_STOP, payload: vec![0, 0] });
-            }
-        }
+            crate::devices::ikea::Transition::new(key, value, tenths)
+        }));
         plan.parts.push(part);
     }
     plan.rest = message
@@ -366,6 +369,16 @@ fn onoff_brightness(message: &Map<String, Json>, target: &Target, memory: &mut M
 
 /// `light_colortemp`: mireds, percent of the range, or a preset name
 fn color_temp(message: &Map<String, Json>, target: &Target) -> Result<Part> {
+    if target.ikea_via_color {
+        let mired = message.get("color_temp_percent").or_else(|| message.get("color_temp"))
+            .and_then(Json::as_f64).ok_or_else(|| anyhow::anyhow!("IKEA XY temperature must be numeric"))?;
+        let (tenths, _) = transition(message, target)?;
+        let payload = crate::devices::ikea::color_temperature_payload(mired, tenths.round().clamp(0.0, 65535.0) as u16)?;
+        return Ok(Part {
+            steps: vec![command(cluster::COLOR, 0x07, payload)],
+            state: vec![("color_temp", json!(mired)), ("color_mode", json!("color_temp"))],
+        });
+    }
     let (min, max) = (target.color_temp_min, target.color_temp_max);
     let mut value = if let Some(v) = message.get("color_temp_percent") {
         json!(map_range(number(v, "color_temp_percent")?, 0.0, 100.0, min.unwrap_or(154.0), max.unwrap_or(500.0)))
@@ -575,6 +588,7 @@ mod tests {
             color: Default::default(),
             suppress_off_transition: false,
             ikea_unfreeze: false,
+            ikea_via_color: false,
             color_temp_min: Some(153.0),
             color_temp_max: Some(454.0),
             turns_off_at_brightness1: true,

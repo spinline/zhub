@@ -396,6 +396,24 @@ if (ikeaGenerated) {
   commandCases(ikeaGenerated.model,[6,8],[{brightness:75,transition:1}],{light:true,generated:true});
   commandCases(ikeaGenerated.model,[6,8],[{level_config:{current_level_startup:"previous",execute_if_off:true}}],{generated:true});
 }
+for (const profile of entries.filter(profile=>profile.ikea_via_color)) {
+  if (profile.model !== "TRADFRI bulb GU10 CWS 345lm") continue;
+  commandCases(profile.model,[6,8,0x300],[
+    {color_temp:300,transition:1.5},{color_temp:400},{color_temp_percent:75},{color_temp:"neutral"},
+  ],{light:true,generated:true});
+}
+for (const [name,message,initialEffect,options] of [
+  ["rgb-level-transition",{state:"ON",brightness:100,color:"#663399",transition:2}],
+  ["hs-level",{brightness_percent:72,color:{hue:240,saturation:80}}],
+  ["effect-color-and-deferred-level",{effect_color:{x:0.3,y:0.31},brightness:110},"fireplace"],
+  ["keep-active-effect",{color:{x:0.3,y:0.4},brightness:130},"candle",{effect_color_mode:"update"}],
+  ["gradient-params",{effect_speed:0.5,gradient_scale:1.5,gradient_offset:2}],
+  ["color-temperature",{color_temp:250,transition:1}],
+]) {
+  outbound.push({name:`Philips/atomic/${name}`,model:philipsModel,clusters:[6,8,0x300,0xfc03],endpoint:11,
+    message,light:false,generated:true,initial_effect:initialEffect,
+    philips_options:{hue_native_control:true,...options}});
+}
 for (const fixture of outbound) {
   const profile = catalogColors.find(profile=>profile.model===fixture.model && profile.manufacturer===fixture.manufacturer);
   const config = profile?.extends.find(item=>item.type==="light")?.color_temp;
@@ -420,7 +438,7 @@ async function outboundReference(fixture) {
   const attrId = (cluster,key) => /^\d+$/.test(key) ? Number(key) : Zcl.Utils.getCluster(cluster,undefined,{}).attributes[key]?.ID;
   const endpoint = {
     constructor:{name:"Endpoint"}, ID:fixture.endpoint, inputClusters:fixture.clusters, outputClusters:[],
-    getDevice:()=>device, supportsInputCluster:key=>fixture.clusters.includes(Zcl.Utils.getCluster(key,undefined,{}).ID),
+    getDevice:()=>device, supportsInputCluster:key=>fixture.clusters.includes(key === "manuSpecificPhilips2" ? 0xfc03 : Zcl.Utils.getCluster(key,undefined,{}).ID),
     supportsOutputCluster:()=>false,
     getInputClusters:()=>fixture.clusters.map(cluster=>Zcl.Utils.getCluster(cluster,undefined,{})),
     saveClusterAttributeKeyValue() {}, save() {},
@@ -473,7 +491,7 @@ async function outboundReference(fixture) {
         scale:10,valueMin:-100,valueMax:100,access:"ALL"})]});
   } else if (fixture.model === philipsModel) {
     mapped = reference.prepareDefinition({model:philipsModel,vendor:"Test",description:"Effect fixture",
-      extend:[philips.m.light({color:true,gradient:true})]});
+      extend:[philips.m.light({color:true,gradient:true,colorTemp:{range:[153,500]}})]});
   } else if (fixture.model === ikeaModel) {
     mapped = reference.prepareDefinition({model:ikeaModel,vendor:"Test",description:"Firmware fixture",extend:[ikeaLight({colorTemp:true})]});
   } else if (byColorModel.has(fixture.model)) {
@@ -491,7 +509,7 @@ async function outboundReference(fixture) {
     fixture.channel && key.endsWith(`_${fixture.channel}`) ? key.slice(0,-fixture.channel.length-1) : key;
   const meta = {mapped,device,
     message:Object.fromEntries(Object.entries(fixture.message).map(([key,value])=>[alias(key),value])),
-    state:{state:fixture.initial_off?"OFF":"ON",brightness:100},options:{},endpoint_name:fixture.channel};
+    state:{state:fixture.initial_off?"OFF":"ON",brightness:100,effect:fixture.initial_effect},options:fixture.philips_options ?? {},endpoint_name:fixture.channel};
   const converters = new Set();
   try {
     if (fixture.prior_message) {

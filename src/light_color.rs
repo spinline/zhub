@@ -224,6 +224,16 @@ fn parse(input: &Json) -> Result<Input> {
     })
 }
 
+pub(crate) fn philips_xy(value: &Json) -> Result<(f64, f64)> {
+    match parse(value)? {
+        Input::Xy(x, y) => Ok((x, y)),
+        Input::Rgb(rgb) => Ok(rounded_xy(rgb_to_xy(rgb, true))),
+        Input::Hs { hue: Some(h), sat: Some(s), value, .. } =>
+            Ok(rounded_xy(rgb_to_xy(hsv_rgb(h, s, value.unwrap_or(100.0)), true))),
+        _ => bail!("Philips2 requires both hue and saturation"),
+    }
+}
+
 pub fn plan(message: &Map<String, Json>, target: &Target, tenths: f64) -> Result<Part> {
     let capabilities = target.color;
     ensure!(capabilities.enabled(), "device has no color controls");
@@ -511,7 +521,7 @@ pub(crate) fn effect_or_motion(
 
 // Upstream's D65 lookup is indexed in 10 K increments. Keeping it in the
 // binary's read-only segment avoids allocating or populating a runtime table.
-fn temperature_xy(mired: f64) -> Option<(f64, f64)> {
+pub(crate) fn temperature_xy(mired: f64) -> Option<(f64, f64)> {
     let kelvin = (1_000_000.0 / mired).round();
     if !(1000.0..20010.0).contains(&kelvin) {
         return None;

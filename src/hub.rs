@@ -486,7 +486,8 @@ fn apply_zcl_records(device: &mut Device, endpoint: Option<u8>, cluster_id: u16,
             }
         }
     }
-    if cluster_id == 0xfc03 && features.iter().any(|feature| feature.key == "philips_raw") {
+    if cluster_id == 0xfc03 && (features.iter().any(|feature| feature.key == "philips_raw")
+        || device.options.get("hue_native_control").and_then(Json::as_bool) == Some(true)) {
         for record in records.iter().filter(|record|record.id == 2) {
             if let Some(Value::Bytes(payload)) = &record.value
                 && let Some(Json::Object(state)) = devices::philips::effect_report(cluster_id,manufacturer,payload)
@@ -889,6 +890,14 @@ impl Hub {
         .await
     }
 
+    pub(crate) async fn send_ikea_group_command(&self, id: u16, cluster: u16, command: u8, payload: &[u8]) -> Result<()> {
+        let frame = zcl::frame(zcl::FC_CLUSTER_SPECIFIC | zcl::FC_DISABLE_DEFAULT_RESPONSE, self.next_seq(), command, payload);
+        let handle = self.stack.send_aps_groupcast(id, HA_PROFILE, cluster, HUB_ENDPOINT, RADIUS, frame, TxPriority::UserNormal)
+            .map_err(|error| anyhow!("cannot queue IKEA group command: {error:?}"))?;
+        self.note_ota_foreground();
+        handle.handed_off().await.map_err(|error| anyhow!("IKEA group command was not transmitted: {error:?}"))
+    }
+
     /// Sends a cluster-specific ZCL command to a group (one multicast frame); the members
     /// that have the given features get `state` at once
     pub fn send_group_zcl(&self, id: u16, cluster_id: u16, command: u8, payload: &[u8], state: Vec<(&'static str, Json)>) -> Result<()> {
@@ -965,6 +974,14 @@ impl Hub {
                         .as_f64()
                         .filter(|t| t.is_finite() && (0.0..=6553.4).contains(t))
                         .context("transition: seconds, 0 to 6553.4")?;
+                }
+                "hue_native_control" if devices::philips::can_use_native_light(&device) => {
+                    if !value.is_null() && !value.is_boolean() { bail!("hue_native_control: expected a boolean"); }
+                }
+                "effect_color_mode" if devices::philips::can_use_native_light(&device) => {
+                    if !value.is_null() && !matches!(value.as_str(), Some("stop" | "update")) {
+                        bail!("effect_color_mode: expected stop or update");
+                    }
                 }
                 "unfreeze_support" if devices::catalog::supports_ikea_unfreeze(&device) => {
                     if !value.is_null() && !value.is_boolean() {
@@ -2634,6 +2651,9 @@ impl Hub {
                 payload.extend_from_slice(&transition.to_le_bytes());
                 (0x04, payload)
             }
+            Write::ColorTemp if devices::catalog::ikea_via_color(device) => {
+                (0x07, devices::ikea::color_temperature_payload(number(), transition)?)
+            }
             Write::ColorTemp => {
                 let mut payload = (number().clamp(0.0, 65_279.0) as u16).to_le_bytes().to_vec();
                 payload.extend_from_slice(&transition.to_le_bytes());
@@ -2659,6 +2679,17 @@ impl Hub {
             }
         });
         Ok(())
+    }
+
+    pub(crate) async fn send_philips_command(&self, ieee: &str, frame: CommandFrame) -> Result<()> {
+        let device = self.device(ieee).context("device not found")?;
+        self.cluster_command(&device, frame).await
+    }
+
+    pub(crate) async fn read_philips_state(&self, ieee: &str) -> Result<()> {
+        let device = self.device(ieee).context("device not found")?;
+        let ep = device.endpoint_with(0xfc03).context("device has no Philips2 endpoint")?;
+        self.read_attributes(device.nwk, ep, 0xfc03, Some(0x100b), &[2]).await.map(drop)
     }
 
     /// Sends a cluster-specific command and checks the device's Default Response
@@ -3774,6 +3805,8 @@ mod tests {
             firmware: Option<String>,
             initial_off: Option<bool>,
             prior_message: Option<serde_json::Map<String, Json>>,
+            philips_options: Option<BTreeMap<String, Json>>,
+            initial_effect: Option<String>,
             color_range: Option<[u16;2]>,
         }
         let directory = std::path::PathBuf::from(std::env::var("ZHUB_DIFFERENTIAL_DIR")?);
@@ -3798,7 +3831,18 @@ mod tests {
             let features = devices::features(&device);
             let mut frames = Vec::new();
             let result: Result<()> = (|| {
-                if let Some(factors) = fixture.reporting {
+                if let Some(options) = fixture.philips_options {
+                    device.options.extend(options);
+                    if let Some(effect) = fixture.initial_effect {
+                        device.state.insert("effect".into(), json!(effect));
+                    }
+                    let range = fixture.color_range.map_or((None,None), |[min,max]| (Some(min.into()),Some(max.into())));
+                    let native = devices::philips::atomic_light(&fixture.message, &device, range)?;
+                    for frame in native.frames {
+                        frames.push(json!({"endpoint":fixture.endpoint,"frame_type":1,"cluster":frame.cluster,
+                            "command":frame.command,"manufacturer":frame.manufacturer,"payload":frame.payload}));
+                    }
+                } else                 if let Some(factors) = fixture.reporting {
                     let cluster = fixture.reporting_cluster.context("missing fixture reporting cluster")?;
                     for (attr, raw) in factors {
                         device.metering_factors.insert(devices::meter::factor_key(fixture.endpoint, cluster, attr), raw);
@@ -3823,6 +3867,7 @@ mod tests {
                         on: Some(!fixture.initial_off.unwrap_or(false)), brightness: Some(100.0),
                         suppress_off_transition: devices::catalog::suppress_off_transition(&device),
                         ikea_unfreeze: devices::catalog::ikea_unfreeze(&device),
+                        ikea_via_color: devices::catalog::ikea_via_color(&device),
                         has_level: range("level").is_some(),
                         has_color_temp: range("color_temp").is_some(),
                         color: crate::light_color::Capabilities::from_features(&features),
@@ -3830,13 +3875,26 @@ mod tests {
                         turns_off_at_brightness1: range("level").is_some_and(|r| r.0 == Some(2.0)),
                         transition: None,
                     };
-                    let initial = fixture.prior_message.as_ref().map(|message| {
-                        crate::z2m_light::plan(message, &target, &Default::default()).memory
-                    }).unwrap_or_default();
+                    let now = Instant::now();
+                    let mut initial = crate::z2m_light::Memory::default();
+                    if let Some(message) = fixture.prior_message.as_ref() {
+                        let prior = crate::z2m_light::plan(message, &target, &initial);
+                        initial = prior.memory;
+                        for transition in prior.ikea.into_iter().flatten() {
+                            initial.ikea_frozen_until = transition.after_success(now);
+                        }
+                    }
                     let plan = crate::z2m_light::plan(&fixture.message, &target, &initial);
                     anyhow::ensure!(plan.rest.is_empty(), "unexpected non-light fixture properties");
-                    for part in plan.parts {
-                        for step in part?.steps {
+                    for (part, ikea) in plan.parts.into_iter().zip(plan.ikea) {
+                        let mut steps = part?.steps;
+                        if let Some(transition) = ikea {
+                            if transition.needs_stop(initial.ikea_frozen_until, now) {
+                                steps.splice(0..0, crate::z2m_light::ikea_stop().steps);
+                            }
+                            initial.ikea_frozen_until = transition.after_success(now);
+                        }
+                        for step in steps {
                             let record = match step {
                                 crate::z2m_light::Step::Command { cluster, command, payload } =>
                                     json!({"endpoint":device.endpoint_with(cluster).context("missing endpoint")?,

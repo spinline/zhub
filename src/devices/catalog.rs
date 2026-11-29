@@ -83,7 +83,7 @@ impl Compatibility {
         let minimum = version(&self.minimum_zhub_version).context("invalid minimum Zhub version")?;
         ensure!(minimum <= version(env!("CARGO_PKG_VERSION")).expect("numeric Zhub version"),
             "catalog requires Zhub {}", self.minimum_zhub_version);
-        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1" | "standard_color_v1" | "zigbee_ota_v1" | "ikea_light_v1")),
+        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1" | "standard_color_v1" | "zigbee_ota_v1" | "ikea_light_v1" | "ikea_via_color_v1")),
             "catalog requires an unsupported capability");
         Ok(())
     }
@@ -121,6 +121,7 @@ struct LoadedProfile {
     ota: Option<bool>,
     ikea_off_transition: bool,
     ikea_unfreeze: bool,
+    ikea_via_color: bool,
     ikea_restore_on_announce: bool,
     tuya_endpoint: Option<u8>,
     mqtt_on_off: Vec<Shared<str>>,
@@ -147,6 +148,8 @@ struct Profile {
     ikea_off_transition: bool,
     #[serde(default)]
     ikea_unfreeze: bool,
+    #[serde(default)]
+    ikea_via_color: bool,
     #[serde(default)]
     ikea_restore_on_announce: bool,
     tuya_endpoint: Option<u8>,
@@ -414,6 +417,7 @@ impl Profile {
             ota: self.ota,
             ikea_off_transition: self.ikea_off_transition,
             ikea_unfreeze: self.ikea_unfreeze,
+            ikea_via_color: self.ikea_via_color,
             ikea_restore_on_announce: self.ikea_restore_on_announce,
             tuya_endpoint: self.tuya_endpoint,
             mqtt_on_off,
@@ -1090,6 +1094,10 @@ pub(crate) fn suppress_off_transition(device: &Device) -> bool {
 
 pub(crate) fn ikea_restore_on_announce(device: &Device) -> bool {
     profile(device).is_some_and(|profile| profile.ikea_restore_on_announce)
+}
+
+pub(crate) fn ikea_via_color(device: &Device) -> bool {
+    profile(device).is_some_and(|profile| profile.ikea_via_color)
 }
 
 pub(crate) fn supports_ikea_unfreeze(device: &Device) -> bool {

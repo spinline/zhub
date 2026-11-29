@@ -1329,6 +1329,8 @@ fn z2m_networkmap_format(kind: &str) -> bool {
 }
 
 /// Zigbee2MQTT's per-light memory between commands (the level before a fade to off)
+static IKEA_COMMANDS: [tokio::sync::Mutex<()>; 32] = [const { tokio::sync::Mutex::const_new(()) }; 32];
+
 static LIGHT_MEMORY: LazyLock<Mutex<HashMap<String, z2m_light::Memory>>> = LazyLock::new(Default::default);
 
 /// What the light converters know of a device or group; `None` without on/off
@@ -1352,6 +1354,7 @@ fn light_target(views: &[&DeviceView]) -> Option<z2m_light::Target> {
         .unwrap_or_default();
     Some(z2m_light::Target {
         on,
+        ikea_via_color: !views.is_empty() && views.iter().all(|view| crate::devices::catalog::ikea_via_color(&view.device)),
         ikea_unfreeze: views.iter().any(|view| crate::devices::catalog::ikea_unfreeze(&view.device)),
         suppress_off_transition: views.iter().any(|view| crate::devices::catalog::suppress_off_transition(&view.device)),
         color,
@@ -1450,9 +1453,47 @@ pub async fn apply_to(hub: &Arc<Hub>, destination: ControlTarget<'_>, mut comman
             }
         }
     }
+    if let Some(view) = target
+        && view.device.options.get("hue_native_control").and_then(Json::as_bool) == Some(true)
+        && crate::devices::philips::can_use_native_light(&view.device)
+        && command.keys().any(|key| crate::devices::philips::ATOMIC_KEYS.contains(&key.as_str()))
+        && countdown.is_none()
+        && !command.contains_key("on_time")
+        && !command.contains_key("off_wait_time")
+    {
+        anyhow::ensure!(!command.contains_key("color") || crate::light_color::Capabilities::from_features(&view.features).enabled(),
+            "device does not advertise color control");
+        let limits = view.features.iter().find(|feature| feature.key == "color_temp")
+            .map(|feature| feature.range(&view.device)).unwrap_or_default();
+        anyhow::ensure!(!(command.contains_key("color_temp") || command.contains_key("color_temp_percent")) || limits != (None, None),
+            "device does not advertise color temperature control");
+        let native = crate::devices::philips::atomic_light(&command, &view.device, limits)?;
+        if !native.frames.is_empty() {
+            for frame in native.frames {
+                hub.send_philips_command(&view.device.ieee, frame).await?;
+            }
+            hub.set_state_quiet(&view.device.ieee, native.state);
+            hub.republish(&view.device.ieee);
+            command.retain(|key, _| !crate::devices::philips::ATOMIC_KEYS.contains(&key.as_str()));
+            if native.refresh {
+                let hub = hub.clone();
+                let ieee = view.device.ieee.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let _ = hub.read_philips_state(&ieee).await;
+                });
+            }
+        }
+    }
     let light = light_target(&members).filter(|target| command.keys().any(|k| z2m_light::KEYS.contains(&k.as_str()))
         || (target.color.enabled() && target.color.effects && command.contains_key("effect")));
-    let (parts, rest, rest_first) = match &light {
+    let _ikea_guard = if light.as_ref().is_some_and(|target| target.ikea_unfreeze) {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut hash);
+        Some(IKEA_COMMANDS[hash.finish() as usize % IKEA_COMMANDS.len()].lock().await)
+    } else { None };
+    let (parts, ikea, rest, rest_first) = match &light {
         Some(t) => {
             let memory = LIGHT_MEMORY.lock().unwrap().get(&key).cloned().unwrap_or_default();
             let plan = z2m_light::plan(&command, t, &memory);
@@ -1463,9 +1504,9 @@ pub async fn apply_to(hub: &Arc<Hub>, destination: ControlTarget<'_>, mut comman
             {
                 rest.insert("transition".into(), transition.clone());
             }
-            (plan.parts, rest, plan.rest_first)
+            (plan.parts, plan.ikea, rest, plan.rest_first)
         }
-        None => (Vec::new(), command, false),
+        None => (Vec::new(), Vec::new(), command, false),
     };
 
     let mut last_error = None;
@@ -1500,11 +1541,24 @@ pub async fn apply_to(hub: &Arc<Hub>, destination: ControlTarget<'_>, mut comman
     }
     // Zigbee2MQTT runs every converter, logging the ones that fail
     let mut state_sent = !parts.is_empty();
-    for part in parts {
-        let result = match part {
-            Ok(part) => run_light(hub, &target, &group, &members, part).await,
-            Err(e) => Err(e),
-        };
+    for (part, ikea) in parts.into_iter().zip(ikea) {
+        let result = async {
+            let part = part?;
+            if let Some(transition) = ikea {
+                let frozen = LIGHT_MEMORY.lock().unwrap().get(&key).and_then(|memory| memory.ikea_frozen_until);
+                if transition.needs_stop(frozen, std::time::Instant::now()) {
+                    run_light(hub, &target, &group, &members, z2m_light::ikea_stop(), Some(&|| {
+                        LIGHT_MEMORY.lock().unwrap().entry(key.clone()).or_default().ikea_frozen_until = None;
+                    })).await?;
+                }
+                run_light(hub, &target, &group, &members, part, Some(&|| {
+                    LIGHT_MEMORY.lock().unwrap().entry(key.clone()).or_default().ikea_frozen_until =
+                        transition.after_success(std::time::Instant::now());
+                })).await
+            } else {
+                run_light(hub, &target, &group, &members, part, None).await
+            }
+        }.await;
         match result {
             Ok(()) => done_any = true,
             Err(e) => {
@@ -1537,11 +1591,13 @@ pub async fn apply_to(hub: &Arc<Hub>, destination: ControlTarget<'_>, mut comman
 }
 
 /// Sends one light converter's commands and takes its state
-async fn run_light(hub: &Arc<Hub>, target: &Option<&DeviceView>, group: &Option<Group>, members: &[&DeviceView], part: z2m_light::Part) -> anyhow::Result<()> {
-    for step in &part.steps {
+async fn run_light(hub: &Arc<Hub>, target: &Option<&DeviceView>, group: &Option<Group>, members: &[&DeviceView], part: z2m_light::Part, confirmed: Option<&(dyn Fn() + Sync)>) -> anyhow::Result<()> {
+    let last_command = part.steps.iter().rposition(|step| matches!(step, z2m_light::Step::Command { .. }));
+    for (index, step) in part.steps.iter().enumerate() {
         match step {
             z2m_light::Step::Command { cluster, command, payload } => match (target, group) {
                 (Some(d), _) => hub.send_zcl_command(&d.device.ieee, *cluster, *command, payload.clone()).await?,
+                (None, Some(g)) if confirmed.is_some() => hub.send_ikea_group_command(g.id, *cluster, *command, payload).await?,
                 (None, Some(g)) => hub.send_group_zcl(g.id, *cluster, *command, payload, Vec::new())?,
                 (None, None) => {}
             },
@@ -1553,6 +1609,9 @@ async fn run_light(hub: &Arc<Hub>, target: &Option<&DeviceView>, group: &Option<
                     hub.read_attrs(&m.device.ieee, *cluster, attributes).await?;
                 }
             }
+        }
+        if last_command == Some(index) && let Some(confirmed) = confirmed {
+            confirmed();
         }
     }
     for m in members {
@@ -1686,6 +1745,14 @@ async fn get(hub: &Arc<Hub>, name: &str, keys: Vec<String>) -> anyhow::Result<()
     };
     let mut last_error = None;
     for key in keys {
+        if matches!(key.as_str(), "color_temp" | "color_temp_percent" | "color")
+            && target.is_some_and(|view| crate::devices::catalog::ikea_via_color(&view.device))
+        {
+            if let Err(error) = hub.read_attrs(&reader, crate::zcl::cluster::COLOR, &[8, 3, 4]).await {
+                last_error = Some(error);
+            }
+            continue;
+        }
         if matches!(key.as_str(), "gradient" | "gradient_style")
             && target.is_some_and(|view| view.features.iter().any(|feature| feature.key == "gradient"))
         {

@@ -36,30 +36,57 @@ pub(crate) fn suppress_off_transition(firmware: Option<&str>) -> bool {
 
 /// The IKEA wrapper records freezing while color transitions run. A Level
 /// Control stop clears it before the next command, unless that command clears it itself.
-pub(crate) fn track_transition(
-    frozen_until: &mut Option<std::time::Instant>,
-    key: &str,
-    value: Option<&serde_json::Value>,
-    tenths: f64,
-    now: std::time::Instant,
-) -> bool {
-    let needs_stop = frozen_until.is_some_and(|until| now <= until)
-        && !matches!(key, "brightness_move" | "brightness_step");
-    let stopping = value.is_some_and(|value| {
-        value
-            .as_str()
-            .is_some_and(|text| matches!(text, "stop" | "0"))
-            || value.as_f64() == Some(0.0)
-    });
-    let color = key
-        .split('_')
-        .any(|word| matches!(word, "color" | "colortemp" | "hue" | "saturation"));
-    *frozen_until = if color && tenths > 0.0 && !stopping {
-        Some(now + std::time::Duration::from_secs_f64(tenths.min(65535.0) / 10.0))
-    } else {
-        None
-    };
-    needs_stop
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Transition {
+    duration: Option<std::time::Duration>,
+    self_clears: bool,
+}
+
+impl Transition {
+    pub fn new(key: &str, value: Option<&serde_json::Value>, tenths: f64) -> Self {
+        let stopping = value.is_some_and(|value| {
+            value
+                .as_str()
+                .is_some_and(|text| matches!(text, "stop" | "0"))
+                || value.as_f64() == Some(0.0)
+        });
+        let color = key
+            .split('_')
+            .any(|word| matches!(word, "color" | "colortemp" | "hue" | "saturation"));
+        Self {
+            duration: (color && tenths > 0.0 && !stopping)
+                .then(|| std::time::Duration::from_secs_f64(tenths.min(65535.0) / 10.0)),
+            self_clears: matches!(key, "brightness_move" | "brightness_step"),
+        }
+    }
+
+    pub fn needs_stop(
+        self,
+        frozen_until: Option<std::time::Instant>,
+        now: std::time::Instant,
+    ) -> bool {
+        !self.self_clears && frozen_until.is_some_and(|until| now <= until)
+    }
+
+    pub fn after_success(self, now: std::time::Instant) -> Option<std::time::Instant> {
+        self.duration.and_then(|duration| now.checked_add(duration))
+    }
+}
+
+pub(crate) fn color_temperature_payload(mired: f64, transition: u16) -> anyhow::Result<Vec<u8>> {
+    use anyhow::Context;
+    let (x, y) = crate::light_color::temperature_xy(mired)
+        .context("temperature outside the XY conversion table")?;
+    let mut payload = Vec::with_capacity(8);
+    for value in [
+        (x * 65535.0).round() as u16,
+        (y * 65535.0).round() as u16,
+        transition,
+    ] {
+        payload.extend(value.to_le_bytes());
+    }
+    payload.extend([0, 0]);
+    Ok(payload)
 }
 
 pub(crate) fn restore_settings(
@@ -87,6 +114,22 @@ pub(crate) fn restore_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_successful_steps_change_freeze_state() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let color = Transition::new("color_temp", None, 50.0);
+        let brightness = Transition::new("brightness", None, 0.0);
+        let move_level = Transition::new("brightness_move", None, 0.0);
+        let mut memory = None;
+        assert!(!brightness.needs_stop(memory, now)); // color command failed
+        memory = color.after_success(now);
+        assert!(brightness.needs_stop(memory, now)); // failed Stop leaves the deadline intact
+        assert!(!move_level.needs_stop(memory, now));
+        assert!(!brightness.needs_stop(memory, now + Duration::from_secs(6)));
+        assert!(brightness.after_success(now).is_none());
+    }
+
     #[test]
     fn restores_only_the_settings_that_ikea_loses_on_power_cycle() {
         use serde_json::json;
