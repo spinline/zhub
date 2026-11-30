@@ -426,6 +426,7 @@ impl Bridge {
                                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                                     let status=hub.ota_status(&ieee)?;
                                     match status["state"].as_str() {
+                                        Some("waiting_for_device")=>break Ok(json!({"id":id,"state":"waiting_for_device"})),
                                         Some("downloading"|"updating"|"rebooting"|"cancelling")=>{}
                                         Some("idle") if status["latest_version"].is_number()=>break Ok(json!({
                                             "id":id,"from":{"file_version":start["installed_version"]},

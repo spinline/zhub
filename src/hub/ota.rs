@@ -258,6 +258,7 @@ impl Hub {
     ) -> Json {
         let update = json!({"state":if candidate.is_some() {"available"} else {"idle"},
             "installed_version":query.current.version,"latest_version":candidate.as_ref().map(|image|image.file_version),
+            "latest_version_label":candidate.as_ref().and_then(wire::Candidate::version_label),
             "update_available":candidate.is_some(),"source":candidate.as_ref().map(|image|image.url.as_str()),
             "release_notes":candidate.as_ref().and_then(|image|image.release_notes.as_deref())});
         self.set_state_values(ieee, vec![("update", update.clone())]);
@@ -280,8 +281,7 @@ impl Hub {
             if let Some(active) = slot.as_mut() {
                 if incoming.is_none()
                     && active.ieee == ieee
-                    && active.image.is_some()
-                    && !active.offered
+                    && active.waiting_to_transfer()
                     && active
                         .last_notice
                         .is_none_or(|time| time.elapsed() >= Duration::from_secs(60))
@@ -386,6 +386,7 @@ impl Hub {
         let address = parse_eui64(ieee)?.0;
         let cancel = Arc::new(AtomicBool::new(false));
         let now = Instant::now();
+        let watchdog = Arc::new(Notify::new());
         let active = wire::Active {
             ieee: ieee.to_owned(),
             endpoint: dst.ep,
@@ -402,6 +403,11 @@ impl Hub {
             last_notice: None,
             last_publish: now,
             offered: false,
+            sleepy: self
+                .device(ieee)
+                .is_some_and(|device| !device.rx_on_when_idle),
+            transfer_started: false,
+            watchdog: watchdog.clone(),
             ended: false,
         };
         let progress = active.progress();
@@ -439,7 +445,7 @@ impl Hub {
                                 active.last_notice = Some(Instant::now());
                                 let notification =
                                     hub.ota_send(current, hub.next_seq(), 0, &[0, 100]);
-                                if hub.is_sleepy(current.nwk) {
+                                if active.sleepy {
                                     if let Err(error) = notification {
                                         warn!(ieee, %error, "OTA notify could not be queued; waiting for device wake");
                                     }
@@ -471,25 +477,33 @@ impl Hub {
                 }
             }
             loop {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                let mut slot = hub.ota.lock().unwrap();
-                let Some(active) = slot
-                    .as_ref()
-                    .filter(|active| Arc::ptr_eq(&active.cancel, &cancel))
-                else {
-                    return;
+                let deadline = {
+                    let mut slot = hub.ota.lock().unwrap();
+                    let Some(active) = slot
+                        .as_ref()
+                        .filter(|active| Arc::ptr_eq(&active.cancel, &cancel) && !active.ended)
+                    else {
+                        return;
+                    };
+                    let deadline = active.deadline();
+                    if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                        hub.ota_finish_locked(
+                            &ieee,
+                            &mut slot,
+                            "failed",
+                            Some("device timed out during OTA".into()),
+                        );
+                        return;
+                    }
+                    deadline
                 };
-                if active.ended {
-                    return;
-                }
-                if active.expired(Instant::now()) {
-                    hub.ota_finish_locked(
-                        &ieee,
-                        &mut slot,
-                        "failed",
-                        Some("device timed out during OTA".into()),
-                    );
-                    return;
+                if let Some(deadline) = deadline {
+                    tokio::select! {
+                        _ = watchdog.notified() => {},
+                        _ = tokio::time::sleep_until(deadline.into()) => {},
+                    }
+                } else {
+                    watchdog.notified().await;
                 }
             }
         });
@@ -514,6 +528,7 @@ impl Hub {
         error: Option<String>,
     ) {
         let Some(active) = slot.take() else { return };
+        active.watchdog.notify_one();
         if let Some(task) = &active.block_task {
             task.abort();
         }
@@ -551,7 +566,8 @@ impl Hub {
 
     fn ota_cancel_inner(&self, ieee: &str) -> Result<Json> {
         let mut ota = self.ota.lock().unwrap();
-        if self.ota_waiting(ieee).is_some() {
+        if ota.as_ref().is_none_or(|active| active.ieee != ieee) && self.ota_waiting(ieee).is_some()
+        {
             let status = json!({"state":"cancelled"});
             self.set_state_values(ieee, vec![("update", status.clone())]);
             return Ok(status);
@@ -574,6 +590,7 @@ impl Hub {
     pub fn interrupt_ota_on_shutdown(&self) {
         let mut slot = self.ota.lock().unwrap();
         let Some(active) = slot.take() else { return };
+        active.watchdog.notify_one();
         active.cancel.store(true, AtomicOrdering::Relaxed);
         if let Some(task) = active.block_task {
             task.abort();
@@ -710,11 +727,15 @@ impl Hub {
                     let _ = self.ota_send(dst, seq, 5, &[wire::ABORT]);
                     return;
                 };
+                let was_waiting = active.waiting_to_transfer();
                 let Some(size) = active.accept_block(response, Instant::now()) else {
                     warn!(ieee, seq, offset = response.offset, image = ?response.image, last_successful_offset = active.acknowledged, "OTA block request rejected");
                     let _ = self.ota_send(dst, seq, 5, &[wire::ABORT]);
                     return;
                 };
+                if was_waiting {
+                    self.set_state_values(ieee, vec![("update", active.progress())]);
+                }
                 if response.offset == active.sent {
                     // A request for the next byte also proves receipt when an ACK was lost.
                     active.acknowledged = active.acknowledged.max(response.offset);
@@ -799,6 +820,7 @@ impl Hub {
                     return;
                 };
                 let token = active.cancel.clone();
+                active.watchdog.notify_one();
                 if !complete {
                     self.ota_finish_locked(
                         ieee,

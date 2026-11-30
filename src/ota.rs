@@ -142,6 +142,7 @@ pub struct Candidate {
     hardware_version_min: Option<u16>,
     hardware_version_max: Option<u16>,
     pub release_notes: Option<String>,
+    file_name: Option<String>,
 }
 
 impl Candidate {
@@ -151,6 +152,33 @@ impl Candidate {
             image_type: self.image_type,
             version: self.file_version,
         }
+    }
+
+    pub fn version_label(&self) -> Option<&str> {
+        fn dotted_version(label: &str) -> Option<&str> {
+            let label = label.trim();
+            let label = label.strip_prefix('v').unwrap_or(label);
+            (label.len() <= 24
+                && label.contains('.')
+                && label
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())))
+            .then_some(label)
+        }
+
+        if let Some(version) = self.release_notes.as_deref().and_then(|notes| {
+            notes
+                .lines()
+                .find_map(|line| dotted_version(line.trim().strip_prefix("Version:")?))
+        }) {
+            return Some(version);
+        }
+        if self.manufacturer_code == 4742 {
+            let name = self.file_name.as_deref()?.strip_suffix(".ota")?;
+            let (_, label) = name.rsplit_once("_v").or_else(|| name.rsplit_once("-v"))?;
+            return dotted_version(label);
+        }
+        None
     }
 
     fn applies(&self, query: Query, model: Option<&str>, manufacturer: Option<&str>) -> bool {
@@ -503,13 +531,20 @@ pub struct Active {
     pub last_notice: Option<Instant>,
     pub last_publish: Instant,
     pub offered: bool,
+    pub sleepy: bool,
+    pub transfer_started: bool,
+    pub watchdog: std::sync::Arc<tokio::sync::Notify>,
     pub ended: bool,
 }
 
 impl Active {
-    pub fn expired(&self, now: Instant) -> bool {
-        now.duration_since(self.last_request) >= IDLE_TIMEOUT
-            || now.duration_since(self.started) >= MAX_SESSION
+    pub fn waiting_to_transfer(&self) -> bool {
+        self.sleepy && self.image.is_some() && !self.transfer_started
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        (!self.waiting_to_transfer())
+            .then(|| (self.last_request + IDLE_TIMEOUT).min(self.started + MAX_SESSION))
     }
 
     pub fn offer_for(&mut self, query: Query, now: Instant) -> Option<Vec<u8>> {
@@ -538,6 +573,13 @@ impl Active {
         if let Some(task) = self.block_task.take() {
             task.abort();
         }
+        if !self.transfer_started {
+            self.transfer_started = true;
+            if self.sleepy {
+                self.started = now;
+                self.watchdog.notify_one();
+            }
+        }
         self.page_id = self.page_id.wrapping_add(1);
         self.last_request = now;
         Some(image.size)
@@ -560,6 +602,11 @@ impl Active {
     pub fn progress(&self) -> serde_json::Value {
         let size = self.image.as_ref().map_or(0, |v| v.size);
         let speed = f64::from(self.acknowledged) / self.started.elapsed().as_secs_f64().max(1.0);
+        if self.waiting_to_transfer() {
+            return serde_json::json!({"state":"waiting_for_device", "operation":"start",
+                "installed_version":self.query.current.version,
+                "latest_version":self.image.as_ref().map(|image| image.identity.version)});
+        }
         serde_json::json!({"state":if size==0 {"downloading"} else {"updating"},
             "installed_version":self.query.current.version,"latest_version":self.image.as_ref().map(|v|v.identity.version),
             "progress":if size==0 {0.0} else {f64::from(self.acknowledged)*100.0/f64::from(size)},
@@ -617,6 +664,22 @@ mod tests {
     fn candidate(query: Query, bytes: &[u8]) -> Candidate {
         serde_json::from_value(serde_json::json!({"manufacturerCode":query.current.manufacturer,"imageType":query.current.image_type,
           "fileVersion":query.current.version+1,"fileSize":bytes.len(),"url":format!("{IMAGE_ROOT}test.ota"),"sha512":digest(bytes)})).unwrap()
+    }
+
+    #[test]
+    fn readable_versions_use_explicit_release_metadata() {
+        let mut image = candidate(query(), &[]);
+        image.release_notes = Some("Version: 43.0".into());
+        assert_eq!(image.version_label(), Some("43.0"));
+
+        image.release_notes = Some("Compatible with version 1.4.4.".into());
+        image.file_name = Some("trvzb_v1.4.9.ota".into());
+        assert_eq!(image.version_label(), None);
+
+        image.manufacturer_code = 4742;
+        assert_eq!(image.version_label(), Some("1.4.9"));
+        image.file_name = Some("standalone.ota".into());
+        assert_eq!(image.version_label(), None);
     }
 
     fn query() -> Query {
@@ -757,8 +820,60 @@ mod tests {
             last_notice: None,
             last_publish: now,
             offered: false,
+            sleepy: false,
+            transfer_started: false,
+            watchdog: Default::default(),
             ended: false,
         }
+    }
+
+    #[test]
+    fn sleepy_ota_waits_for_the_first_valid_block_before_starting_the_clock() {
+        let now = Instant::now();
+        let late = now + MAX_SESSION + IDLE_TIMEOUT;
+        let query = query();
+        let bytes = sample(query, 134, false);
+        let image = Image::open(
+            test_file(&bytes),
+            &candidate(query, &bytes),
+            query,
+            [0; 8],
+            bytes.len() as u64,
+        )
+        .unwrap();
+        let request = Block {
+            image: image.identity,
+            offset: 0,
+            max: 50,
+            page: None,
+            address: None,
+        };
+        let mut active = session(now, query, Some(image));
+        assert_eq!(active.deadline(), Some(now + IDLE_TIMEOUT));
+
+        active.sleepy = true;
+        assert_eq!(active.progress()["state"], "waiting_for_device");
+        assert_eq!(active.progress()["operation"], "start");
+        assert_eq!(active.deadline(), None);
+        assert!(active.offer_for(query, late).is_some());
+        assert_eq!(active.deadline(), None);
+        assert!(
+            active
+                .accept_block(
+                    Block {
+                        offset: 134,
+                        ..request
+                    },
+                    late
+                )
+                .is_none()
+        );
+        assert_eq!(active.deadline(), None);
+
+        assert_eq!(active.accept_block(request, late), Some(134));
+        assert_eq!(active.progress()["state"], "updating");
+        assert_eq!(active.started, late);
+        assert_eq!(active.deadline(), Some(late + IDLE_TIMEOUT));
     }
 
     #[test]
@@ -834,9 +949,7 @@ mod tests {
     fn timeout_and_malformed_block_handling() {
         let now = Instant::now();
         let session = session(now, query(), None);
-        assert!(!session.expired(now + Duration::from_secs(1)));
-        assert!(!session.expired(now + Duration::from_secs(599)));
-        assert!(session.expired(now + Duration::from_secs(600)));
+        assert_eq!(session.deadline(), Some(now + Duration::from_secs(600)));
         let mut body = vec![0];
         query().current.append(&mut body);
         body.extend(0u32.to_le_bytes());

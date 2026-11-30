@@ -1174,8 +1174,11 @@ function otaControls(d) {
     bar.hidden = state !== "updating";
     bar.value = current.progress ?? 0;
     const version = current.latest_version;
+    const versionLabel = current.latest_version_label;
+    status.title = state === "available" && Number.isInteger(version)
+      ? `OTA file version: ${hex(version, 8)}` : "";
     const messages = {
-      available: Number.isInteger(version) ? `Firmware available: ${hex(version, 8)}` : "Firmware update available.",
+      available: versionLabel ? `Firmware available: ${versionLabel}` : "Firmware update available.",
       waiting_for_device: "Waiting for device to wake up",
       downloading: "Downloading and verifying firmware…",
       updating: `${Math.round(bar.value)}% · ${Math.round(current.bytes_per_second ?? 0)} B/s${current.remaining == null ? "" : ` · ${Math.ceil(current.remaining / 60)} min remaining`}`,
