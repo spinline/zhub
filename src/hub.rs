@@ -106,6 +106,7 @@ pub struct Options {
     pub sniff: bool,
     pub flow_control: crate::radio::Flow,
     pub logging: Arc<crate::logging::Logging>,
+    pub ota: crate::config::Ota,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -218,6 +219,7 @@ pub struct Hub {
     web_scan: Mutex<Option<WebScan>>,
     scene_lock: tokio::sync::Mutex<()>,
     ota: Mutex<Option<crate::ota::Active>>,
+    ota_config: crate::config::Ota,
     ota_control: Arc<tokio::sync::Mutex<()>>,
     ota_foreground: Mutex<Option<Instant>>,
     ota_wake_attempts: Mutex<HashMap<String, Instant>>,
@@ -259,6 +261,7 @@ pub struct HubInfo {
     pub network_key: Option<String>,
     pub log_level: String,
     pub settings: Json,
+    pub ota: crate::config::Ota,
     pub mqtt_status: String,
     pub matter: Json,
 }
@@ -790,6 +793,7 @@ impl Hub {
             matter_command_rx: Mutex::new(Some(matter_command_rx)),
             mqtt_status: Mutex::new("disabled".into()),
             ota: Mutex::new(None),
+            ota_config: opts.ota,
             ota_control: Arc::new(tokio::sync::Mutex::new(())),
             ota_foreground: Mutex::new(None),
             ota_wake_attempts: Mutex::new(HashMap::new()),
@@ -851,6 +855,7 @@ impl Hub {
             },
             log_level: self.logging.level(),
             settings: data.settings.public(),
+            ota: self.ota_config,
             mqtt_status: self.mqtt_status.lock().unwrap().clone(),
             matter: self.matter_status.lock().unwrap().clone(),
         }
@@ -4572,6 +4577,7 @@ mod tests {
             device: "mock".into(), baudrate: 460_800, state_path: dir.join("state.json"),
             channel: 11, tx_power: 0, sniff: false, flow_control: crate::radio::Flow::None,
             logging: crate::logging::Logging::init("off", false, None).unwrap(),
+            ota: Default::default(),
         };
         let hub = Hub::start(opts, saved, crate::radio::Radio { phy, ieee }).await.unwrap();
 

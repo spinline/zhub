@@ -2,6 +2,7 @@ mod backup;
 mod devices;
 mod catalog_release;
 mod catalog_update;
+mod config;
 mod firmware;
 mod hub;
 mod hue_reset;
@@ -27,13 +28,17 @@ use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser, parser::ValueSource};
 use tokio::signal::unix::{SignalKind, signal};
 use tracing::info;
 
 #[derive(Debug, Parser)]
 #[command(version, about = "A lightweight Zigbee hub on top of Ziggurat")]
 struct Args {
+    /// Optional TOML configuration (default: /opt/etc/zhub.toml when present)
+    #[arg(long)]
+    config: Option<PathBuf>,
+
     /// Validate a packed device catalog without opening the radio
     #[arg(long)]
     catalog_validate: Option<PathBuf>,
@@ -85,8 +90,33 @@ struct Args {
     log_file: Option<PathBuf>,
 }
 
+impl Args {
+    fn apply_config(&mut self, config: config::FileConfig, matches: &clap::ArgMatches) {
+        let from_file = |name| matches.value_source(name) != Some(ValueSource::CommandLine);
+        if from_file("device") && let Some(device) = config.device {
+            self.device = device;
+        }
+        if from_file("baudrate") && let Some(baudrate) = config.baudrate {
+            self.baudrate = baudrate;
+        }
+        if from_file("flow_control") && let Some(flow_control) = config.flow_control {
+            self.flow_control = flow_control;
+        }
+        if from_file("listen") && let Some(listen) = config.listen {
+            self.listen = listen;
+        }
+        if from_file("state") && let Some(state) = config.state {
+            self.state = state;
+        }
+        if from_file("log_file") && let Some(log_file) = config.log.file {
+            self.log_file = Some(log_file);
+        }
+    }
+}
+
 fn main() -> Result<()> {
-    let args = Args::parse();
+    let matches = Args::command().get_matches();
+    let mut args = Args::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     if let Some(path) = args.catalog_validate.as_deref() {
         println!("{} profiles validated", devices::catalog::validate_packed(path)?);
         return Ok(());
@@ -95,6 +125,10 @@ fn main() -> Result<()> {
         println!("{}", devices::catalog::benchmark(path)?);
         return Ok(());
     }
+
+    let file = config::FileConfig::load(args.config.as_deref())?;
+    let ota = file.ota;
+    args.apply_config(file, &matches);
 
     let level = std::env::var("RUST_LOG").unwrap_or_else(|_| args.log_level.clone());
     // The service logs to a file, where color codes are just noise
@@ -106,10 +140,10 @@ fn main() -> Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
-    runtime.block_on(run(args, logging))
+    runtime.block_on(run(args, ota, logging))
 }
 
-async fn run(args: Args, logging: std::sync::Arc<logging::Logging>) -> Result<()> {
+async fn run(args: Args, ota: config::Ota, logging: std::sync::Arc<logging::Logging>) -> Result<()> {
     backup::apply_pending(&args.state).context("cannot complete backup restore")?;
     let data_dir = args.state.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
     match devices::catalog::load_local(data_dir) {
@@ -177,6 +211,7 @@ async fn run(args: Args, logging: std::sync::Arc<logging::Logging>) -> Result<()
             channel: args.channel,
             tx_power: args.tx_power,
             sniff: args.sniff,
+            ota,
             logging,
         },
         saved,
@@ -209,4 +244,36 @@ async fn run(args: Args, logging: std::sync::Arc<logging::Logging>) -> Result<()
     hub.save_now().await?;
     info!("State saved");
     Ok(())
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_arguments_override_file_even_when_they_equal_defaults() {
+        let matches = Args::command()
+            .try_get_matches_from([
+                "zhub", "--baudrate", "921600",
+                "--log-file", "/opt/var/log/zhub.log",
+            ])
+            .unwrap();
+        let mut args = Args::from_arg_matches(&matches).unwrap();
+        args.apply_config(
+            config::FileConfig {
+                baudrate: Some(460_800),
+                device: Some("/dev/ttyACM0".into()),
+                flow_control: Some(radio::Flow::Hardware),
+                state: Some("/srv/zhub/state.json".into()),
+                log: config::Log { file: Some("/srv/zhub/zhub.log".into()) },
+                ..Default::default()
+            },
+            &matches,
+        );
+        assert_eq!(args.baudrate, 921_600);
+        assert_eq!(args.device, "/dev/ttyACM0");
+        assert_eq!(args.flow_control, radio::Flow::Hardware);
+        assert_eq!(args.state, Path::new("/srv/zhub/state.json"));
+        assert_eq!(args.log_file.as_deref(), Some(Path::new("/opt/var/log/zhub.log")));
+    }
 }

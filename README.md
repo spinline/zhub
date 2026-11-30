@@ -264,6 +264,41 @@ Matter bridge. Run `target/release/zhub` with the serial port, baud rate and flo
 control for your OpenThread RCP firmware. Use `--state` to choose a writable location
 for the network state file.
 
+### Startup configuration
+
+Zhub loads `/opt/etc/zhub.toml` if it exists. Use `--config /path/to/zhub.toml`
+to select a different file. All fields are optional. The file is read at startup.
+Only include serial settings that match your adapter.
+
+```toml
+# device = "/dev/ttyUSB0"
+# baudrate = 460800
+# flow_control = "software"  # none, software, or hardware
+# listen = "0.0.0.0:8099"
+# state = "/opt/var/lib/zhub/state.json"
+[log]
+# file = "/opt/var/log/zhub.log"
+
+[ota]
+block_delay_ms = 250
+busy_block_delay_ms = 350
+max_block_size = 50
+idle_timeout_seconds = 600
+```
+
+Explicit startup arguments such as `--baudrate` take precedence over the file,
+including arguments supplied by the service script. On Keenetic, the stock
+service supplies `--log-file`. To set `log.file` through TOML, remove that
+argument from the service invocation. MQTT, Matter and other web
+settings are saved through the UI. The **Device firmware updates** card shows
+the effective OTA settings.
+
+Each block interval accepts 50–5000 ms. The effective busy interval is at
+least as long as the normal interval. The default block size limit accepts
+10–64 bytes, with device requests and manufacturer-specific limits still
+applied. The inactivity timeout accepts 10–3600 seconds. The OTA transfer
+timer starts with the first valid block request for sleepy devices.
+
 ### Keenetic and Entware (MIPS)
 
 `./build.sh` builds in Docker. `./build-native.sh` builds on the host instead (Rust nightly

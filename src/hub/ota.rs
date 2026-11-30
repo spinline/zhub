@@ -29,13 +29,18 @@ fn block_delay(
     last_block: Option<Instant>,
     foreground: Option<Instant>,
     requested: Duration,
+    config: crate::config::Ota,
 ) -> Duration {
     let Some(last_block) = last_block else {
         return Duration::ZERO;
     };
     let busy = foreground
         .is_some_and(|time| now.saturating_duration_since(time) < Duration::from_millis(500));
-    let minimum = Duration::from_millis(if busy { 350 } else { 250 });
+    let minimum = Duration::from_millis(if busy {
+        config.busy_block_delay_ms
+    } else {
+        config.block_delay_ms
+    });
     requested
         .max(minimum)
         .saturating_sub(now.saturating_duration_since(last_block))
@@ -485,7 +490,8 @@ impl Hub {
                     else {
                         return;
                     };
-                    let deadline = active.deadline();
+                    let deadline =
+                        active.deadline(Duration::from_secs(hub.ota_config.idle_timeout_seconds));
                     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                         hub.ota_finish_locked(
                             &ieee,
@@ -920,22 +926,32 @@ impl Hub {
                             && !active.cancel.load(AtomicOrdering::Relaxed)
                     })?;
                     let foreground = *self.ota_foreground.lock().unwrap();
-                    let delay = block_delay(Instant::now(), active.last_block, foreground, spacing);
+                    let delay = block_delay(
+                        Instant::now(),
+                        active.last_block,
+                        foreground,
+                        spacing,
+                        self.ota_config,
+                    );
                     if delay.is_zero() {
-                        let (payload, next) =
-                            match active.image.as_ref()?.block(request, offset, max) {
-                                Ok(data) => data,
-                                Err(error) => {
-                                    let _ = self.ota_send(dst, seq, 5, &[wire::ABORT]);
-                                    self.ota_finish_locked(
-                                        ieee,
-                                        &mut slot,
-                                        "failed",
-                                        Some(error.to_string()),
-                                    );
-                                    return None;
-                                }
-                            };
+                        let (payload, next) = match active.image.as_ref()?.block(
+                            request,
+                            offset,
+                            max,
+                            self.ota_config.max_block_size,
+                        ) {
+                            Ok(data) => data,
+                            Err(error) => {
+                                let _ = self.ota_send(dst, seq, 5, &[wire::ABORT]);
+                                self.ota_finish_locked(
+                                    ieee,
+                                    &mut slot,
+                                    "failed",
+                                    Some(error.to_string()),
+                                );
+                                return None;
+                            }
+                        };
                         active.last_block = Some(Instant::now());
                         match self.ota_enqueue(dst, seq, 5, &payload) {
                             Ok(handle) => {
@@ -1002,20 +1018,39 @@ mod tests {
         let last = Some(now - Duration::from_millis(50));
         let quiet = Some(now - Duration::from_secs(1));
         assert_eq!(
-            block_delay(now, last, quiet, Duration::ZERO),
+            block_delay(now, last, quiet, Duration::ZERO, Default::default()),
             Duration::from_millis(200)
         );
         assert_eq!(
-            block_delay(now, last, Some(now), Duration::ZERO),
+            block_delay(now, last, Some(now), Duration::ZERO, Default::default()),
             Duration::from_millis(300)
         );
         assert_eq!(
-            block_delay(now, last, Some(now), Duration::from_millis(450)),
+            block_delay(
+                now,
+                last,
+                Some(now),
+                Duration::from_millis(450),
+                Default::default()
+            ),
             Duration::from_millis(400)
         );
         assert_eq!(
-            block_delay(now, None, Some(now), Duration::ZERO),
+            block_delay(now, None, Some(now), Duration::ZERO, Default::default()),
             Duration::ZERO
+        );
+        let custom = crate::config::Ota {
+            block_delay_ms: 100,
+            busy_block_delay_ms: 175,
+            ..Default::default()
+        };
+        assert_eq!(
+            block_delay(now, last, quiet, Duration::ZERO, custom),
+            Duration::from_millis(50)
+        );
+        assert_eq!(
+            block_delay(now, last, Some(now), Duration::ZERO, custom),
+            Duration::from_millis(125)
         );
     }
 

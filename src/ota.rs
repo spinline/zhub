@@ -18,8 +18,6 @@ const INDEX: &str = "https://raw.githubusercontent.com/Koenkk/zigbee-OTA/master/
 const IMAGE_ROOT: &str = "https://raw.githubusercontent.com/Koenkk/zigbee-OTA/master/images/";
 const INDEX_LIMIT: u64 = 4 * 1024 * 1024;
 pub const MAX_IMAGE: u64 = 16 * 1024 * 1024;
-pub const BLOCK_SIZE: usize = 50;
-pub const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 pub const MAX_SESSION: Duration = Duration::from_secs(4 * 3600);
 pub const ABORT: u8 = 0x95;
 pub const NO_IMAGE: u8 = 0x98;
@@ -428,7 +426,13 @@ impl Image {
         data
     }
 
-    pub fn block(&self, request: Block, offset: u32, max: usize) -> Result<(Vec<u8>, u32)> {
+    pub fn block(
+        &self,
+        request: Block,
+        offset: u32,
+        max: usize,
+        max_block_size: u8,
+    ) -> Result<(Vec<u8>, u32)> {
         ensure!(
             request.image == self.identity && offset < self.size && max > 0,
             "invalid OTA image block"
@@ -436,7 +440,7 @@ impl Image {
         let limit = match self.identity.manufacturer {
             4474 | 4405 => 40,
             4129 => 64,
-            _ => BLOCK_SIZE,
+            _ => usize::from(max_block_size),
         };
         let count = usize::from(request.max)
             .min(limit)
@@ -542,9 +546,9 @@ impl Active {
         self.sleepy && self.image.is_some() && !self.transfer_started
     }
 
-    pub fn deadline(&self) -> Option<Instant> {
+    pub fn deadline(&self, idle_timeout: Duration) -> Option<Instant> {
         (!self.waiting_to_transfer())
-            .then(|| (self.last_request + IDLE_TIMEOUT).min(self.started + MAX_SESSION))
+            .then(|| (self.last_request + idle_timeout).min(self.started + MAX_SESSION))
     }
 
     pub fn offer_for(&mut self, query: Query, now: Instant) -> Option<Vec<u8>> {
@@ -830,7 +834,8 @@ mod tests {
     #[test]
     fn sleepy_ota_waits_for_the_first_valid_block_before_starting_the_clock() {
         let now = Instant::now();
-        let late = now + MAX_SESSION + IDLE_TIMEOUT;
+        let idle_timeout = Duration::from_secs(600);
+        let late = now + MAX_SESSION + idle_timeout;
         let query = query();
         let bytes = sample(query, 134, false);
         let image = Image::open(
@@ -849,14 +854,14 @@ mod tests {
             address: None,
         };
         let mut active = session(now, query, Some(image));
-        assert_eq!(active.deadline(), Some(now + IDLE_TIMEOUT));
+        assert_eq!(active.deadline(idle_timeout), Some(now + idle_timeout));
 
         active.sleepy = true;
         assert_eq!(active.progress()["state"], "waiting_for_device");
         assert_eq!(active.progress()["operation"], "start");
-        assert_eq!(active.deadline(), None);
+        assert_eq!(active.deadline(idle_timeout), None);
         assert!(active.offer_for(query, late).is_some());
-        assert_eq!(active.deadline(), None);
+        assert_eq!(active.deadline(idle_timeout), None);
         assert!(
             active
                 .accept_block(
@@ -868,12 +873,12 @@ mod tests {
                 )
                 .is_none()
         );
-        assert_eq!(active.deadline(), None);
+        assert_eq!(active.deadline(idle_timeout), None);
 
         assert_eq!(active.accept_block(request, late), Some(134));
         assert_eq!(active.progress()["state"], "updating");
         assert_eq!(active.started, late);
-        assert_eq!(active.deadline(), Some(late + IDLE_TIMEOUT));
+        assert_eq!(active.deadline(idle_timeout), Some(late + idle_timeout));
     }
 
     #[test]
@@ -909,6 +914,9 @@ mod tests {
         assert_eq!(active.offer_for(query, now).unwrap()[0], 0);
         assert_eq!(active.progress()["state"], "updating");
 
+        let image = active.image.as_ref().unwrap();
+        assert_eq!(image.block(request, 0, 64, 32).unwrap().1, 32);
+        assert_eq!(image.block(request, 0, 64, 64).unwrap().1, 50);
         request.offset = 134;
         assert!(active.accept_block(request, now).is_none());
         request.offset = 50;
@@ -922,7 +930,7 @@ mod tests {
                 .image
                 .as_ref()
                 .unwrap()
-                .block(request, offset, 64)
+                .block(request, offset, 64, 50)
                 .unwrap();
             assert_eq!(next, expected);
             active.sent = active.sent.max(next);
@@ -949,7 +957,10 @@ mod tests {
     fn timeout_and_malformed_block_handling() {
         let now = Instant::now();
         let session = session(now, query(), None);
-        assert_eq!(session.deadline(), Some(now + Duration::from_secs(600)));
+        assert_eq!(
+            session.deadline(Duration::from_secs(120)),
+            Some(now + Duration::from_secs(120))
+        );
         let mut body = vec![0];
         query().current.append(&mut body);
         body.extend(0u32.to_le_bytes());
@@ -1020,7 +1031,7 @@ mod tests {
             }
             let request =
                 Block::parse(&raw, limit < 50).context("invalid synthetic block request")?;
-            let (payload, next) = image.block(request, offset, limit)?;
+            let (payload, next) = image.block(request, offset, limit, 50)?;
             result.push(json!({"offset":offset,"limit":limit,"max":max,"request":raw,"response":payload,"next":next}));
         }
         let invalid = Block {
@@ -1030,12 +1041,12 @@ mod tests {
             page: None,
             address: None,
         };
-        assert!(image.block(invalid, 0, 50).is_err());
+        assert!(image.block(invalid, 0, 50, 50).is_err());
         let valid = Block {
             image: image.identity,
             ..invalid
         };
-        assert!(image.block(valid, data.len() as u32, 50).is_err());
+        assert!(image.block(valid, data.len() as u32, 50, 50).is_err());
         std::fs::write(directory.join("image.ota"), data)?;
         serde_json::to_writer(
             File::create(directory.join("results.json"))?,
@@ -1073,7 +1084,7 @@ mod tests {
             page: None,
             address: None,
         };
-        let (bytes, end) = image.block(request, 0, 50)?;
+        let (bytes, end) = image.block(request, 0, 50, 50)?;
         assert_eq!(&bytes[14..18], &[0x1e, 0xf1, 0xee, 0x0b]);
         println!(
             "verified {} ({} bytes); first block {} bytes",

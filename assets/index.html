@@ -20,6 +20,7 @@
   * { box-sizing: border-box; }
   /* display rules must not override the hidden attribute */
   [hidden] { display: none !important; }
+  .ota-progress { display: block; width: 100%; }
   body {
     margin: 0; background: var(--bg); color: var(--text);
     font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -352,6 +353,7 @@
     <div class="card"><h3>Web UI password</h3><div id="setPassword"></div></div>
     <div class="card"><h3>Network</h3><dl class="info" id="setNetwork"></dl><div id="setTxPower"></div></div>
     <div class="card"><h3>Adapter</h3><dl class="info" id="setAdapter"></dl></div>
+    <div class="card"><h3>Device firmware updates</h3><dl class="info" id="setOta"></dl></div>
     <div class="card"><h3>Availability and joining</h3><div id="setGeneral"></div></div>
     <div class="card">
       <h3>Backup &amp; Restore</h3>
@@ -1157,7 +1159,7 @@ function otaControls(d) {
   if (!d.ota_supported) return { node, update() {} };
   const root = `/api/devices/${encodeURIComponent(d.ieee)}/ota`;
   const status = el("p", { className: "desc", textContent: "Firmware update" });
-  const bar = el("progress", { max: 100, value: 0, hidden: true });
+  const bar = el("progress", { className: "ota-progress", max: 100, value: 0, hidden: true });
   const check = el("button", { textContent: "Check for update" });
   const start = el("button", { textContent: "Update firmware", hidden: true });
   const cancel = el("button", { textContent: "Cancel update", hidden: true });
@@ -2406,6 +2408,12 @@ async function loadSettings() {
     ["Serial port", info.serial_port],
     ["Baud rate", String(info.baudrate)],
     ["Flow control", info.flow_control ?? "None"],
+  ]);
+  infoRows($("#setOta"), [
+    ["Block interval", `${info.ota.block_delay_ms} ms`],
+    ["Block interval when busy", `${info.ota.busy_block_delay_ms} ms`],
+    ["Default block size limit", `${info.ota.max_block_size} bytes`],
+    ["Transfer inactivity timeout", `${info.ota.idle_timeout_seconds} s`],
   ]);
   $("#setGeneral").replaceChildren(
     numberSetting("Mains-powered devices offline after", "min", hubSettings.availability_mains_minutes, { min: 1, max: 1440 },
