@@ -21,6 +21,7 @@ use ziggurat_driver::zigbee_stack::{
 };
 use ziggurat_driver::ziggurat_ieee_802154::{Psdu, types::{Eui64, Nwk, PanId}};
 use ziggurat_driver::ziggurat_zigbee::constants::WELL_KNOWN_LINK_KEY;
+use ziggurat_driver::ziggurat_zigbee::zcl::application::Application;
 use ziggurat_phy::{ExclusiveRadio, RadioPhy, TxFrame};
 use ziggurat_protocol as proto;
 
@@ -741,6 +742,8 @@ impl Hub {
         let stack = ZigbeeStack::new(
             phy.clone(),
             network_config(&network)?,
+            // The hub handles coordinator ZCL and ZDO in its existing handlers.
+            Application::default(),
             Tunables::default(),
             TokioSpawner::default(),
         );

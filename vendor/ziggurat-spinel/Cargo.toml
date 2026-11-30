@@ -8,8 +8,8 @@ license = "Apache-2.0"
 repository = "https://github.com/zigpy/ziggurat"
 
 [dependencies]
-ziggurat-ieee-802154 = { git = "https://github.com/zigpy/ziggurat", rev = "81ec8c0519149bd52f7cd114a78ba5c726f23636" }
-ziggurat-runtime = { git = "https://github.com/zigpy/ziggurat", rev = "81ec8c0519149bd52f7cd114a78ba5c726f23636", default-features = false }
+ziggurat-ieee-802154 = { git = "https://github.com/zigpy/ziggurat", rev = "7dbd47e492f06a19fa4ff1016c14cdff05563043" }
+ziggurat-runtime = { git = "https://github.com/zigpy/ziggurat", rev = "7dbd47e492f06a19fa4ff1016c14cdff05563043", default-features = false }
 
 crc_all = "0.2.2"
 embedded-io-async = "0.7"
