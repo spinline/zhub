@@ -416,9 +416,12 @@ impl Bridge {
                                 data["id"]=json!(id);
                                 Ok(data)
                             }
-                            "update/abort"=>{hub.ota_cancel(&ieee)?;Ok(json!({"id":id}))}
+                            "update/abort"=>{hub.ota_cancel(&ieee).await?;Ok(json!({"id":id}))}
                             "update"=>{
                                 let start=hub.ota_start(&ieee).await?;
+                                if start["state"] == "waiting_for_device" {
+                                    return Ok(json!({"id":id,"state":"waiting_for_device"}));
+                                }
                                 loop {
                                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                                     let status=hub.ota_status(&ieee)?;

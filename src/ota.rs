@@ -19,7 +19,7 @@ const IMAGE_ROOT: &str = "https://raw.githubusercontent.com/Koenkk/zigbee-OTA/ma
 const INDEX_LIMIT: u64 = 4 * 1024 * 1024;
 pub const MAX_IMAGE: u64 = 16 * 1024 * 1024;
 pub const BLOCK_SIZE: usize = 50;
-pub const IDLE_TIMEOUT: Duration = Duration::from_secs(150);
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 pub const MAX_SESSION: Duration = Duration::from_secs(4 * 3600);
 pub const ABORT: u8 = 0x95;
 pub const NO_IMAGE: u8 = 0x98;
@@ -496,9 +496,11 @@ pub struct Active {
     pub last_request: Instant,
     pub image: Option<Image>,
     pub sent: u32,
+    pub acknowledged: u32,
     pub page_id: u64,
     pub block_task: Option<tokio::task::AbortHandle>,
     pub last_block: Option<Instant>,
+    pub last_notice: Option<Instant>,
     pub last_publish: Instant,
     pub offered: bool,
     pub ended: bool,
@@ -529,7 +531,6 @@ impl Active {
             || self.ended
             || self.cancel.load(std::sync::atomic::Ordering::Relaxed)
             || request.image != image.identity
-            || request.offset > self.sent
             || request.offset >= image.size
         {
             return None;
@@ -558,11 +559,11 @@ impl Active {
 
     pub fn progress(&self) -> serde_json::Value {
         let size = self.image.as_ref().map_or(0, |v| v.size);
-        let speed = f64::from(self.sent) / self.started.elapsed().as_secs_f64().max(1.0);
+        let speed = f64::from(self.acknowledged) / self.started.elapsed().as_secs_f64().max(1.0);
         serde_json::json!({"state":if size==0 {"downloading"} else {"updating"},
             "installed_version":self.query.current.version,"latest_version":self.image.as_ref().map(|v|v.identity.version),
-            "progress":if size==0 {0.0} else {f64::from(self.sent)*100.0/f64::from(size)},
-            "bytes_per_second":speed,"remaining":(speed>0.0).then(|| (f64::from(size-self.sent)/speed).ceil() as u64)})
+            "progress":if size==0 {0.0} else {f64::from(self.acknowledged)*100.0/f64::from(size)},
+            "bytes_per_second":speed,"remaining":(speed>0.0).then(|| (f64::from(size-self.acknowledged)/speed).ceil() as u64)})
     }
 }
 
@@ -749,9 +750,11 @@ mod tests {
             last_request: now,
             image,
             sent: 0,
+            acknowledged: 0,
             page_id: 0,
             block_task: None,
             last_block: None,
+            last_notice: None,
             last_publish: now,
             offered: false,
             ended: false,
@@ -791,8 +794,10 @@ mod tests {
         assert_eq!(active.offer_for(query, now).unwrap()[0], 0);
         assert_eq!(active.progress()["state"], "updating");
 
-        request.offset = 50;
+        request.offset = 134;
         assert!(active.accept_block(request, now).is_none());
+        request.offset = 50;
+        assert_eq!(active.accept_block(request, now), Some(134));
         request.offset = 0;
         for (offset, expected) in [(0, 50), (0, 50), (50, 100), (100, 134)] {
             request.offset = offset;
@@ -806,6 +811,7 @@ mod tests {
                 .unwrap();
             assert_eq!(next, expected);
             active.sent = active.sent.max(next);
+            active.acknowledged = active.acknowledged.max(next);
         }
         assert_eq!(active.progress()["progress"], 100.0);
         assert_eq!(active.received_end(query.current, 0), None);
@@ -829,7 +835,8 @@ mod tests {
         let now = Instant::now();
         let session = session(now, query(), None);
         assert!(!session.expired(now + Duration::from_secs(1)));
-        assert!(session.expired(now + IDLE_TIMEOUT));
+        assert!(!session.expired(now + Duration::from_secs(599)));
+        assert!(session.expired(now + Duration::from_secs(600)));
         let mut body = vec![0];
         query().current.append(&mut body);
         body.extend(0u32.to_le_bytes());

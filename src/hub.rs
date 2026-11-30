@@ -218,8 +218,9 @@ pub struct Hub {
     web_scan: Mutex<Option<WebScan>>,
     scene_lock: tokio::sync::Mutex<()>,
     ota: Mutex<Option<crate::ota::Active>>,
-    ota_control: tokio::sync::Mutex<()>,
+    ota_control: Arc<tokio::sync::Mutex<()>>,
     ota_foreground: Mutex<Option<Instant>>,
+    ota_wake_attempts: Mutex<HashMap<String, Instant>>,
     mqtt_status: Mutex<String>,
 }
 
@@ -399,6 +400,20 @@ fn apply_default_names(data: &mut Persisted) {
     }
 }
 
+const FIRMWARE_REFRESH: &str = "@firmware-refresh";
+
+fn invalidate_legacy_ota_firmware(device: &mut Device) -> Option<u32> {
+    let version = device.ota_file_version?;
+    let update = device.state.get("update")?;
+    if update["state"] != "idle" || update["installed_version"] != version
+        || update["latest_version"] != version || device.firmware_read_at_ota_version == Some(version)
+    {
+        return None;
+    }
+    device.firmware = None;
+    Some(version)
+}
+
 fn has_firmware_version(records: &[zcl::AttributeRecord]) -> bool {
     records.iter().any(|record| {
         record.id == 0x4000 && record.value.as_ref().and_then(Value::as_str).is_some_and(|s| !s.is_empty())
@@ -417,6 +432,7 @@ fn apply_zcl_records(device: &mut Device, endpoint: Option<u8>, cluster_id: u16,
                 0x4000 if manufacturer.is_none() => {
                     if let Some(version) = text {
                         device.firmware = Some(version.to_owned());
+                        device.firmware_read_at_ota_version = device.ota_file_version;
                     }
                 }
                 _ => {}
@@ -729,8 +745,13 @@ impl Hub {
             info!("{} device(s) have pending requests from before the restart", pending_writes.len());
         }
         let mut reporting_reads_added = false;
-        for device in data.devices.values() {
+        for device in data.devices.values_mut() {
             reporting_reads_added |= reporting::queue_missing_reporting_reads(device, &mut pending_writes);
+            if let Some(version) = invalidate_legacy_ota_firmware(device) {
+                pending_writes.entry(device.ieee.clone()).or_default()
+                    .insert(FIRMWARE_REFRESH.to_owned(), json!(version));
+                reporting_reads_added = true;
+            }
         }
 
         let (events, _) = broadcast::channel(256);
@@ -769,8 +790,9 @@ impl Hub {
             matter_command_rx: Mutex::new(Some(matter_command_rx)),
             mqtt_status: Mutex::new("disabled".into()),
             ota: Mutex::new(None),
-            ota_control: tokio::sync::Mutex::new(()),
+            ota_control: Arc::new(tokio::sync::Mutex::new(())),
             ota_foreground: Mutex::new(None),
+            ota_wake_attempts: Mutex::new(HashMap::new()),
             offline: Mutex::new(HashSet::new()),
             scanning: tokio::sync::Mutex::new(()),
             web_scan: Mutex::new(None),
@@ -1407,6 +1429,9 @@ impl Hub {
                 ..
             } => {
                 self.touch(source.0, lqi, rssi);
+                if cluster_id != cluster::OTA && let Some(ieee) = self.ieee_for_nwk(source.0) {
+                    self.ota_wake(&ieee, None);
+                }
                 self.flush_pending_writes(source.0);
                 self.start_wake_interview(source.0);
                 if profile_id == ZDO_PROFILE {
@@ -2937,7 +2962,9 @@ impl Hub {
         let features = devices::features(device);
         let mut failures = Vec::new();
         for (key, value) in pending {
-            let result = if let Some(attribute) = key.strip_prefix(reporting::REPORTING_WRITE_PREFIX) {
+            let result = if key == FIRMWARE_REFRESH {
+                self.refresh_ota_firmware(&device.ieee, &value).await
+            } else if let Some(attribute) = key.strip_prefix(reporting::REPORTING_WRITE_PREFIX) {
                 self.write_pending_reporting(&device.ieee, attribute, &value, wait).await
             } else if let Some(attribute) = key.strip_prefix(reporting::REPORTING_READ_PREFIX) {
                 self.read_pending_reporting(&device.ieee, attribute, wait).await
@@ -4029,6 +4056,28 @@ mod tests {
             out_clusters: vec![],
         });
         device
+    }
+
+    #[test]
+    fn completed_ota_refreshes_only_the_stale_firmware_label() {
+        let mut device = Device::new("00:00:00:00:00:00:00:01".into(), 1);
+        device.firmware = Some("1.4.4".into());
+        device.ota_file_version = Some(5124);
+        assert_eq!(invalidate_legacy_ota_firmware(&mut device), None);
+        assert_eq!(device.firmware.as_deref(), Some("1.4.4"));
+
+        device.ota_file_version = Some(5129);
+        device.state.insert("update".into(), json!({
+            "state": "idle", "installed_version": 5129, "latest_version": 5129,
+        }));
+        assert_eq!(invalidate_legacy_ota_firmware(&mut device), Some(5129));
+        assert!(device.firmware.is_none());
+
+        apply_zcl_records(&mut device, Some(1), cluster::BASIC, None, &[
+            record(0x4000, Value::Str("1.4.9".into())),
+        ]);
+        assert_eq!(device.firmware.as_deref(), Some("1.4.9"));
+        assert_eq!(invalidate_legacy_ota_firmware(&mut device), None);
     }
 
     fn record(id: u16, value: Value) -> zcl::AttributeRecord {

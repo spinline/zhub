@@ -35,17 +35,31 @@ fn block_delay(
     };
     let busy = foreground
         .is_some_and(|time| now.saturating_duration_since(time) < Duration::from_millis(500));
-    let minimum = Duration::from_millis(if busy { 180 } else { 60 });
+    let minimum = Duration::from_millis(if busy { 350 } else { 250 });
     requested
         .max(minimum)
         .saturating_sub(now.saturating_duration_since(last_block))
 }
 
 #[derive(Clone, Copy)]
-struct Destination {
+pub(super) struct Destination {
     nwk: u16,
     profile: u16,
     ep: u8,
+}
+
+// Aborting the page task alone only detaches the driver's SendHandle.
+struct BlockSend<'a> {
+    hub: &'a Hub,
+    handle: ziggurat_driver::zigbee_stack::SendHandle,
+}
+
+impl Drop for BlockSend<'_> {
+    fn drop(&mut self) {
+        if self.handle.status().delivered.is_none() {
+            self.hub.stack.cancel_send(self.handle.id());
+        }
+    }
 }
 
 impl Hub {
@@ -101,28 +115,46 @@ impl Hub {
             .or_else(|| self.ieee_for_nwk(nwk))
     }
 
+    fn ota_enqueue(
+        &self,
+        dst: Destination,
+        seq: u8,
+        command: u8,
+        body: &[u8],
+    ) -> Result<ziggurat_driver::zigbee_stack::SendHandle> {
+        self.stack
+            .send_aps_unicast(
+                Nwk(dst.nwk),
+                dst.profile,
+                cluster::OTA,
+                HUB_ENDPOINT,
+                dst.ep,
+                ApsAck::Request,
+                None,
+                RADIUS,
+                zcl::frame(
+                    zcl::FC_CLUSTER_SPECIFIC
+                        | zcl::FC_SERVER_TO_CLIENT
+                        | zcl::FC_DISABLE_DEFAULT_RESPONSE,
+                    seq,
+                    command,
+                    body,
+                ),
+                None,
+                self.is_sleepy(dst.nwk),
+                if command == 5 && body.first() == Some(&0) {
+                    TxPriority::UserLow
+                } else {
+                    TxPriority::UserNormal
+                },
+                RouteDirective::StackDecides,
+            )
+            .map(|(handle, _)| handle)
+            .map_err(|e| anyhow!("cannot queue OTA command {command:#04x}: {e:?}"))
+    }
+
     fn ota_send(&self, dst: Destination, seq: u8, command: u8, body: &[u8]) -> Result<()> {
-        self.send_with_priority(
-            dst.nwk,
-            dst.profile,
-            cluster::OTA,
-            HUB_ENDPOINT,
-            dst.ep,
-            zcl::frame(
-                zcl::FC_CLUSTER_SPECIFIC
-                    | zcl::FC_SERVER_TO_CLIENT
-                    | zcl::FC_DISABLE_DEFAULT_RESPONSE,
-                seq,
-                command,
-                body,
-            ),
-            true,
-            if command == 5 && body.first() == Some(&0) {
-                TxPriority::UserLow
-            } else {
-                TxPriority::UserNormal
-            },
-        )
+        self.ota_enqueue(dst, seq, command, body).map(|_| ())
     }
 
     async fn ota_probe(&self, ieee: &str, dst: Destination, wait: Duration) -> Result<wire::Query> {
@@ -150,20 +182,13 @@ impl Hub {
         wire::Query::parse(&result).context("device returned an invalid OTA query")
     }
 
-    async fn ota_lookup(
-        &self,
-        ieee: &str,
-    ) -> Result<(Device, Destination, wire::Query, Option<wire::Candidate>)> {
-        let device = self.device(ieee).context("device not found")?;
-        let dst = self.ota_destination(&device)?;
-        let query = self.ota_probe(ieee, dst, SYNC_WAIT).await?;
+    async fn ota_candidate(device: &Device, query: wire::Query) -> Result<Option<wire::Candidate>> {
         let model = device.model.clone();
         let manufacturer = device.manufacturer.clone();
-        let candidate = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             wire::find(query, model.as_deref(), manufacturer.as_deref())
         })
-        .await??;
-        Ok((device, dst, query, candidate))
+        .await?
     }
 
     pub fn ota_status(&self, ieee: &str) -> Result<Json> {
@@ -175,7 +200,15 @@ impl Hub {
             .unwrap_or_else(|| json!({"state":"idle","installed_version":device.ota_file_version})))
     }
 
-    pub async fn ota_check(&self, ieee: &str) -> Result<Json> {
+    pub async fn ota_check(self: &Arc<Self>, ieee: &str) -> Result<Json> {
+        self.ota_request(ieee, false).await
+    }
+
+    pub async fn ota_start(self: &Arc<Self>, ieee: &str) -> Result<Json> {
+        self.ota_request(ieee, true).await
+    }
+
+    async fn ota_request(self: &Arc<Self>, ieee: &str, start: bool) -> Result<Json> {
         let _guard = self
             .ota_control
             .try_lock()
@@ -184,27 +217,173 @@ impl Hub {
             self.ota.lock().unwrap().is_none(),
             "an OTA update is active"
         );
-        let (_, _, query, candidate) = self.ota_lookup(ieee).await?;
+        anyhow::ensure!(
+            self.ota_waiting(ieee).is_none(),
+            "device already has a pending OTA request"
+        );
+        let device = self.device(ieee).context("device not found")?;
+        let dst = self.ota_destination(&device)?;
+        let query = match self.ota_probe(ieee, dst, SYNC_WAIT).await {
+            Ok(query) => query,
+            Err(error) if !device.rx_on_when_idle && error.is::<NoReply>() => {
+                let update = json!({
+                    "state":"waiting_for_device",
+                    "operation": if start {"start"} else {"check"},
+                    "installed_version":device.ota_file_version,
+                });
+                self.set_state_values(ieee, vec![("update", update.clone())]);
+                self.save_now().await?;
+                return Ok(update);
+            }
+            Err(error) => return Err(error),
+        };
+        let candidate = Self::ota_candidate(&device, query).await?;
+        if start {
+            self.ota_begin(
+                ieee,
+                dst,
+                query,
+                candidate.context("no compatible newer firmware")?,
+            )
+        } else {
+            Ok(self.ota_checked(ieee, query, candidate))
+        }
+    }
+
+    fn ota_checked(
+        &self,
+        ieee: &str,
+        query: wire::Query,
+        candidate: Option<wire::Candidate>,
+    ) -> Json {
         let update = json!({"state":if candidate.is_some() {"available"} else {"idle"},
             "installed_version":query.current.version,"latest_version":candidate.as_ref().map(|image|image.file_version),
             "update_available":candidate.is_some(),"source":candidate.as_ref().map(|image|image.url.as_str()),
             "release_notes":candidate.as_ref().and_then(|image|image.release_notes.as_deref())});
         self.set_state_values(ieee, vec![("update", update.clone())]);
-        Ok(update)
+        update
     }
 
-    pub async fn ota_start(self: &Arc<Self>, ieee: &str) -> Result<Json> {
-        let guard = self
-            .ota_control
-            .try_lock()
-            .context("another OTA operation is in progress")?;
-        anyhow::ensure!(
-            self.ota.lock().unwrap().is_none(),
-            "an OTA update is active"
-        );
-        let (device, dst, query, candidate) = self.ota_lookup(ieee).await?;
-        let candidate = candidate.context("no compatible newer firmware")?;
-        let address = parse_eui64(&device.ieee)?.0;
+    fn ota_waiting(&self, ieee: &str) -> Option<bool> {
+        let data = self.data.lock().unwrap();
+        let update = data.devices.get(ieee)?.state.get("update")?;
+        (update["state"] == "waiting_for_device").then(|| update["operation"] == "start")
+    }
+
+    pub(super) fn ota_wake(
+        self: &Arc<Self>,
+        ieee: &str,
+        incoming: Option<(Destination, wire::Query)>,
+    ) {
+        {
+            let mut slot = self.ota.lock().unwrap();
+            if let Some(active) = slot.as_mut() {
+                if incoming.is_none()
+                    && active.ieee == ieee
+                    && active.image.is_some()
+                    && !active.offered
+                    && active
+                        .last_notice
+                        .is_none_or(|time| time.elapsed() >= Duration::from_secs(60))
+                    && let Some(device) = self.device(ieee).filter(|device| !device.rx_on_when_idle)
+                    && let Ok(dst) = self.ota_destination(&device)
+                {
+                    active.last_notice = Some(Instant::now());
+                    if let Err(error) = self.ota_send(dst, self.next_seq(), 0, &[0, 100]) {
+                        warn!(ieee, %error, "cannot notify awake OTA client");
+                    }
+                }
+                return;
+            }
+        }
+        let Some(start) = self.ota_waiting(ieee) else {
+            return;
+        };
+        let Ok(guard) = self.ota_control.clone().try_lock_owned() else {
+            return;
+        };
+        if incoming.is_none() {
+            let mut last = self.ota_wake_attempts.lock().unwrap();
+            if last
+                .get(ieee)
+                .is_some_and(|time| time.elapsed() < Duration::from_secs(60))
+            {
+                return;
+            }
+            last.retain(|_, time| time.elapsed() < Duration::from_secs(60));
+            last.insert(ieee.to_owned(), Instant::now());
+        }
+        let hub = self.clone();
+        let ieee = ieee.to_owned();
+        tokio::spawn(async move {
+            let _guard = guard;
+            if hub.ota_waiting(&ieee) != Some(start) || hub.ota.lock().unwrap().is_some() {
+                return;
+            }
+            let Some(device) = hub.device(&ieee) else {
+                return;
+            };
+            if Self::ota_endpoint(&device).is_err() {
+                return;
+            }
+            let (dst, query) = match incoming {
+                Some(pair) => pair,
+                None => {
+                    let Ok(dst) = hub.ota_destination(&device) else {
+                        return;
+                    };
+                    match hub.ota_probe(&ieee, dst, SYNC_WAIT).await {
+                        Ok(query) => (dst, query),
+                        Err(error) => {
+                            debug!(ieee, %error, "scheduled OTA probe will wait for the next wake");
+                            return;
+                        }
+                    }
+                }
+            };
+            let candidate = Self::ota_candidate(&device, query).await;
+            // The session lock serializes this transition with cancellation.
+            let mut slot = hub.ota.lock().unwrap();
+            if hub.ota_waiting(&ieee) != Some(start) {
+                return;
+            }
+            match candidate {
+                Ok(Some(candidate)) if start => {
+                    if let Err(error) =
+                        hub.ota_begin_locked(&ieee, dst, query, candidate, &mut slot)
+                    {
+                        warn!(ieee, %error, "cannot start scheduled OTA");
+                    }
+                }
+                Ok(candidate) => {
+                    hub.ota_checked(&ieee, query, candidate);
+                }
+                Err(error) => {
+                    warn!(ieee, %error, "scheduled OTA lookup failed; request remains pending")
+                }
+            }
+        });
+    }
+
+    fn ota_begin(
+        self: &Arc<Self>,
+        ieee: &str,
+        dst: Destination,
+        query: wire::Query,
+        candidate: wire::Candidate,
+    ) -> Result<Json> {
+        self.ota_begin_locked(ieee, dst, query, candidate, &mut self.ota.lock().unwrap())
+    }
+
+    fn ota_begin_locked(
+        self: &Arc<Self>,
+        ieee: &str,
+        dst: Destination,
+        query: wire::Query,
+        candidate: wire::Candidate,
+        slot: &mut Option<wire::Active>,
+    ) -> Result<Json> {
+        let address = parse_eui64(ieee)?.0;
         let cancel = Arc::new(AtomicBool::new(false));
         let now = Instant::now();
         let active = wire::Active {
@@ -216,20 +395,18 @@ impl Hub {
             last_request: now,
             image: None,
             sent: 0,
+            acknowledged: 0,
             page_id: 0,
             block_task: None,
             last_block: None,
+            last_notice: None,
             last_publish: now,
             offered: false,
             ended: false,
         };
         let progress = active.progress();
-        {
-            let mut slot = self.ota.lock().unwrap();
-            *slot = Some(active);
-            self.set_state_values(ieee, vec![("update", progress.clone())]);
-        }
-        drop(guard);
+        *slot = Some(active);
+        self.set_state_values(ieee, vec![("update", progress.clone())]);
         let hub = self.clone();
         let ieee = ieee.to_owned();
         let directory = self.data_dir();
@@ -259,7 +436,17 @@ impl Hub {
                                 .and_then(|device| hub.ota_destination(&device))
                             {
                                 active.endpoint = current.ep;
-                                hub.ota_send(current, hub.next_seq(), 0, &[0, 100])
+                                active.last_notice = Some(Instant::now());
+                                let notification =
+                                    hub.ota_send(current, hub.next_seq(), 0, &[0, 100]);
+                                if hub.is_sleepy(current.nwk) {
+                                    if let Err(error) = notification {
+                                        warn!(ieee, %error, "OTA notify could not be queued; waiting for device wake");
+                                    }
+                                    Ok(())
+                                } else {
+                                    notification
+                                }
                             } else {
                                 Err(anyhow!("OTA target unavailable"))
                             }
@@ -335,6 +522,16 @@ impl Hub {
         } else {
             (state, error)
         };
+        if state == "failed" {
+            warn!(
+                ieee,
+                ?error,
+                submitted = active.sent,
+                last_successful_offset = active.acknowledged,
+                idle_seconds = active.last_request.elapsed().as_secs(),
+                "OTA session failed"
+            );
+        }
         let latest_version = active.image.as_ref().map(|image| image.identity.version);
         let installed_version = if state == "idle" {
             latest_version.unwrap_or(active.query.current.version)
@@ -346,8 +543,19 @@ impl Hub {
         }))]);
     }
 
-    pub fn ota_cancel(&self, ieee: &str) -> Result<Json> {
+    pub async fn ota_cancel(self: &Arc<Self>, ieee: &str) -> Result<Json> {
+        let status = self.ota_cancel_inner(ieee)?;
+        self.save_now().await?;
+        Ok(status)
+    }
+
+    fn ota_cancel_inner(&self, ieee: &str) -> Result<Json> {
         let mut ota = self.ota.lock().unwrap();
+        if self.ota_waiting(ieee).is_some() {
+            let status = json!({"state":"cancelled"});
+            self.set_state_values(ieee, vec![("update", status.clone())]);
+            return Ok(status);
+        }
         let active = ota
             .as_mut()
             .filter(|active| active.ieee == ieee && !active.ended)
@@ -417,8 +625,17 @@ impl Hub {
                     let _ = self.ota_send(dst, seq, 2, &[wire::INVALID_FIELD]);
                     return;
                 };
+                let version = query.current.version;
+                let mut refresh = false;
                 self.update_device(ieee, |device| {
-                    device.ota_file_version = Some(query.current.version)
+                    refresh = device
+                        .ota_file_version
+                        .is_some_and(|previous| previous != version);
+                    if refresh {
+                        device.firmware = None;
+                        device.firmware_read_at_ota_version = None;
+                    }
+                    device.ota_file_version = Some(version);
                 });
                 if let Ok(address) = parse_eui64(ieee) {
                     self.complete(
@@ -429,6 +646,7 @@ impl Hub {
                         body.to_vec(),
                     );
                 }
+                self.ota_wake(ieee, Some((dst, query)));
                 let mut token_to_complete = None;
                 let offer = {
                     let mut ota = self.ota.lock().unwrap();
@@ -452,6 +670,16 @@ impl Hub {
                 if let Some(token) = token_to_complete {
                     self.ota_finish(ieee, &token, "idle", None);
                 }
+                if refresh {
+                    self.pending_writes
+                        .lock()
+                        .unwrap()
+                        .entry(ieee.to_owned())
+                        .or_default()
+                        .insert(FIRMWARE_REFRESH.to_owned(), json!(version));
+                    self.dirty.notify_one();
+                    self.flush_pending_writes(nwk);
+                }
             }
             0x03 | 0x04 => {
                 let response = match wire::Block::parse(body, header.command == 0x04) {
@@ -463,6 +691,7 @@ impl Hub {
                         block
                     }
                     _ => {
+                        warn!(ieee, seq, "invalid OTA block/page request");
                         let _ = self.ota_send(dst, seq, 5, &[wire::INVALID_FIELD]);
                         return;
                     }
@@ -472,13 +701,39 @@ impl Hub {
                     .as_mut()
                     .filter(|active| active.ieee == ieee && active.endpoint == ep)
                 else {
+                    debug!(
+                        ieee,
+                        seq,
+                        offset = response.offset,
+                        "OTA request has no matching session"
+                    );
                     let _ = self.ota_send(dst, seq, 5, &[wire::ABORT]);
                     return;
                 };
                 let Some(size) = active.accept_block(response, Instant::now()) else {
+                    warn!(ieee, seq, offset = response.offset, image = ?response.image, last_successful_offset = active.acknowledged, "OTA block request rejected");
                     let _ = self.ota_send(dst, seq, 5, &[wire::ABORT]);
                     return;
                 };
+                if response.offset == active.sent {
+                    // A request for the next byte also proves receipt when an ACK was lost.
+                    active.acknowledged = active.acknowledged.max(response.offset);
+                } else if response.offset < active.sent {
+                    debug!(
+                        ieee,
+                        seq,
+                        offset = response.offset,
+                        submitted = active.sent,
+                        last_successful_offset = active.acknowledged,
+                        "OTA block requested again"
+                    );
+                } else if response.offset > active.sent {
+                    info!(
+                        ieee,
+                        offset = response.offset,
+                        "OTA client requested a resume offset"
+                    );
+                }
                 let hub = self.clone();
                 let ieee = ieee.to_owned();
                 let job = active.page_id;
@@ -596,6 +851,26 @@ impl Hub {
         }
     }
 
+    pub(super) async fn refresh_ota_firmware(&self, ieee: &str, version: &Json) -> Result<()> {
+        let device = self.device(ieee).context("device not found")?;
+        if device.ota_file_version.map(u64::from) != version.as_u64() {
+            return Ok(());
+        }
+        let Some(ep) = device.endpoint_with(cluster::BASIC) else {
+            return Ok(());
+        };
+        let dst = self.ota_destination(&device)?;
+        // An unsupported build attribute leaves the verified OTA number as the fallback.
+        self.read_attributes(dst.nwk, ep, cluster::BASIC, None, &[0x4000])
+            .await?;
+        self.update_device(ieee, |device| {
+            if device.ota_file_version.map(u64::from) == version.as_u64() {
+                device.firmware_read_at_ota_version = device.ota_file_version;
+            }
+        });
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn ota_block(
         &self,
@@ -609,45 +884,88 @@ impl Hub {
         max: usize,
         spacing: Duration,
     ) -> Option<u32> {
-        loop {
-            let delay = {
-                let mut slot = self.ota.lock().unwrap();
-                let active = slot.as_mut().filter(|active| {
-                    Arc::ptr_eq(&active.cancel, token)
-                        && active.page_id == job
-                        && !active.ended
-                        && !active.cancel.load(AtomicOrdering::Relaxed)
-                })?;
-                let foreground = *self.ota_foreground.lock().unwrap();
-                let delay = block_delay(Instant::now(), active.last_block, foreground, spacing);
-                if delay.is_zero() {
-                    let (payload, next) = match active.image.as_ref()?.block(request, offset, max) {
-                        Ok(data) => data,
-                        Err(error) => {
-                            let _ = self.ota_send(dst, seq, 5, &[wire::ABORT]);
-                            self.ota_finish_locked(
-                                ieee,
-                                &mut slot,
-                                "failed",
-                                Some(error.to_string()),
-                            );
-                            return None;
+        // A page request can cover multiple blocks. Retry the same offset a
+        // bounded number of times before yielding to the client's next request.
+        let attempts = if request.page.is_some() { 3 } else { 1 };
+        'retry: for attempt in 1..=attempts {
+            let (handle, next) = loop {
+                let delay = {
+                    let mut slot = self.ota.lock().unwrap();
+                    let active = slot.as_mut().filter(|active| {
+                        Arc::ptr_eq(&active.cancel, token)
+                            && active.page_id == job
+                            && !active.ended
+                            && !active.cancel.load(AtomicOrdering::Relaxed)
+                    })?;
+                    let foreground = *self.ota_foreground.lock().unwrap();
+                    let delay = block_delay(Instant::now(), active.last_block, foreground, spacing);
+                    if delay.is_zero() {
+                        let (payload, next) =
+                            match active.image.as_ref()?.block(request, offset, max) {
+                                Ok(data) => data,
+                                Err(error) => {
+                                    let _ = self.ota_send(dst, seq, 5, &[wire::ABORT]);
+                                    self.ota_finish_locked(
+                                        ieee,
+                                        &mut slot,
+                                        "failed",
+                                        Some(error.to_string()),
+                                    );
+                                    return None;
+                                }
+                            };
+                        active.last_block = Some(Instant::now());
+                        match self.ota_enqueue(dst, seq, 5, &payload) {
+                            Ok(handle) => {
+                                active.sent = active.sent.max(next);
+                                break (BlockSend { hub: self, handle }, next);
+                            }
+                            Err(error) => {
+                                warn!(ieee, seq, offset, attempt, last_successful_offset = active.acknowledged,
+                                %error, "OTA block queue rejected send");
+                                continue 'retry;
+                            }
                         }
-                    };
-                    self.ota_send(dst, seq, 5, &payload).ok()?;
-                    let now = Instant::now();
-                    active.last_block = Some(now);
-                    active.sent = active.sent.max(next);
-                    if now.duration_since(active.last_publish) >= PROGRESS_INTERVAL {
-                        active.last_publish = now;
-                        self.set_state_values(ieee, vec![("update", active.progress())]);
                     }
-                    return Some(next);
-                }
-                delay
+                    delay
+                };
+                tokio::time::sleep(delay).await;
             };
-            tokio::time::sleep(delay).await;
+
+            // Wait outside the session lock. A newer request may supersede this page.
+            let result = handle.handle.delivered().await;
+            let handed_off = if result.is_err() {
+                handle.handle.status().handed_off
+            } else {
+                None
+            };
+            let mut slot = self.ota.lock().unwrap();
+            let active = slot.as_mut().filter(|active| {
+                Arc::ptr_eq(&active.cancel, token) && active.page_id == job && !active.ended
+            })?;
+            if let Err(error) = result {
+                warn!(
+                    ieee,
+                    seq,
+                    offset,
+                    attempt,
+                    last_successful_offset = active.acknowledged,
+                    ?handed_off,
+                    ?error,
+                    "OTA block delivery failed"
+                );
+                continue;
+            }
+            active.acknowledged = active.acknowledged.max(next);
+            let now = Instant::now();
+            active.last_request = now;
+            if now.duration_since(active.last_publish) >= PROGRESS_INTERVAL {
+                active.last_publish = now;
+                self.set_state_values(ieee, vec![("update", active.progress())]);
+            }
+            return Some(next);
         }
+        None
     }
 }
 
@@ -663,15 +981,15 @@ mod tests {
         let quiet = Some(now - Duration::from_secs(1));
         assert_eq!(
             block_delay(now, last, quiet, Duration::ZERO),
-            Duration::from_millis(10)
+            Duration::from_millis(200)
         );
         assert_eq!(
             block_delay(now, last, Some(now), Duration::ZERO),
-            Duration::from_millis(130)
+            Duration::from_millis(300)
         );
         assert_eq!(
-            block_delay(now, last, Some(now), Duration::from_millis(250)),
-            Duration::from_millis(200)
+            block_delay(now, last, Some(now), Duration::from_millis(450)),
+            Duration::from_millis(400)
         );
         assert_eq!(
             block_delay(now, None, Some(now), Duration::ZERO),

@@ -298,6 +298,8 @@ pub struct Device {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ota_file_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firmware_read_at_ota_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub application_version: Option<u8>,
     #[serde(skip)]
     pub health: DeviceHealth,
@@ -365,6 +367,7 @@ impl Device {
             state: BTreeMap::new(),
             firmware: None,
             ota_file_version: None,
+            firmware_read_at_ota_version: None,
             application_version: None,
             health: DeviceHealth::default(),
             zone_type: None,
@@ -657,6 +660,11 @@ mod tests {
             }));
             data.devices.insert(state.to_owned(), device);
         }
+        let mut waiting = Device::new("waiting".to_owned(), 1);
+        waiting.state.insert("update".into(), serde_json::json!({
+            "state": "waiting_for_device", "operation": "start"
+        }));
+        data.devices.insert(waiting.ieee.clone(), waiting);
         let bytes = serde_json::to_vec(&data).unwrap();
         let mut restored: Persisted = serde_json::from_slice(&bytes).unwrap();
         assert!(restored.recover_interrupted_ota());
@@ -668,7 +676,7 @@ mod tests {
             assert!(update.get("progress").is_none());
             assert!(update["error"].is_string());
         }
-        for status in ["idle", "available", "failed"] {
+        for status in ["idle", "available", "failed", "waiting"] {
             assert_eq!(data.devices[status].state, restored.devices[status].state);
         }
         assert!(!restored.recover_interrupted_ota());

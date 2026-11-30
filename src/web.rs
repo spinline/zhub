@@ -319,7 +319,7 @@ async fn ota_operation(State(hub): State<Arc<Hub>>, Path((ieee,operation)): Path
     let result=match operation.as_str() {
         "check"=>hub.ota_check(&ieee).await?,
         "start"=>hub.ota_start(&ieee).await?,
-        "cancel"=>hub.ota_cancel(&ieee)?,
+        "cancel"=>hub.ota_cancel(&ieee).await?,
         _=>return Err(anyhow::anyhow!("unknown OTA operation").into()),
     };
     Ok(Json(result))
