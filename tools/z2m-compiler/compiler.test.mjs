@@ -2,6 +2,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { catalogChanges, compile } from "./compiler.mjs";
 import { pack, hashFingerprint } from "./pack.mjs";
+import { catalogAudit } from "./audit.mjs";
+import { profileDigests, verifyRegression } from "./regression.mjs";
 
 const definitions = text => [{path: "fixture.ts", text}];
 const standard = `import * as m from "./modernExtend";
@@ -203,4 +205,63 @@ test("imports Philips plugs and withholds incomplete vendor-specific light wrapp
   assert.deepEqual(result.profiles.map(profile=>[profile.model,profile.ota]), [["PLUG",true],["HUE-GRADIENT",true],["HUE-PLAIN",true]]);
   assert.match(result.definitions[3].reason, /Philips gradient wrapper/);
   assert.match(result.definitions[4].reason, /invalid IKEA viaColor configuration/);
+});
+
+
+test("audits later blockers without admitting a partial profile", () => {
+  const source = definitions(`
+    import * as m from "./modernExtend";
+    const definitions = [
+      {zigbeeModel:["A","A-variant"], model:"A", vendor:"Test", description:"Test",
+       extend:[m.commandsLevelCtrl(),m.windowCovering({controls:["lift"]})]},
+      {zigbeeModel:["B"], model:"B", vendor:"Test", description:"Test",
+       extend:[m.commandsLevelCtrl()]},
+      {zigbeeModel:["C"], model:"C", vendor:"Test", description:"Test", extend:[m.temperature()]},
+    ];
+  `);
+  const normal = compile(source, []);
+  const diagnostic = compile(source, [], {audit:true});
+  assert.deepEqual(diagnostic.profiles, normal.profiles);
+  const report = catalogAudit(diagnostic, "test", 0);
+  assert.equal(report.blocked_fingerprints, 3);
+  const level = report.blockers.find(issue => issue.component === "commandsLevelCtrl");
+  assert.equal(level.blocked_fingerprints, 3);
+  assert.equal(level.sole_converter_blocker, 1);
+  assert.equal(report.blockers.find(issue => issue.component === "windowCovering").blocked_fingerprints, 2);
+});
+
+test("profile regression guard detects missing and changed fingerprints", () => {
+  const first = {model:"A", features:[{key:"on", writable:true}]};
+  const second = {model:"A", manufacturer:"vendor", features:[{key:"temperature"}]};
+  const catalog = {version:1, profiles:[first,second]};
+  const baseline = {version:1, upstream:"a".repeat(40), count:2, profiles:profileDigests(catalog)};
+  const reordered = {features:[{writable:true,key:"on"}],model:"A"};
+  assert.deepEqual(verifyRegression(baseline, {version:1,profiles:[second,reordered,{model:"B"}]}),
+    {protected:2,removed:[],changed:[]});
+  assert.deepEqual(verifyRegression(baseline, {version:1,profiles:[{...first,features:[]}]}),
+    {protected:2,removed:['["A","vendor"]'],changed:['["A",null]']});
+});
+
+test("compiles legacy IAS converters only with verified imports and supported setup", () => {
+  const source = `
+    import {ias_contact_alarm_1 as contact, battery} from "../converters/fromZigbee";
+    import * as fz from "../converters/fromZigbee";
+    import * as exposes from "../lib/exposes";
+    const e = exposes.presets;
+    const definitions = [
+      {zigbeeModel:["DOOR"],model:"D",vendor:"V",description:"Contact",fromZigbee:[contact,battery],toZigbee:[],
+        exposes:[e.contact(),e.battery()]},
+      {zigbeeModel:["SMOKE"],model:"S",vendor:"V",description:"Smoke",fromZigbee:[fz.ias_smoke_alarm_1],
+        exposes:[e.smoke()]},
+      {zigbeeModel:["SETUP"],model:"C",vendor:"V",description:"Setup",fromZigbee:[contact],exposes:[e.contact()],configure(){}},
+      {zigbeeModel:["WRITES"],model:"W",vendor:"V",description:"Writes",fromZigbee:[contact],exposes:[e.contact()],toZigbee:[custom]},
+      {zigbeeModel:["CUSTOM"],model:"X",vendor:"V",description:"Other",fromZigbee:[custom.ias_contact_alarm_1],exposes:[e.contact()]},
+      {zigbeeModel:["EXPOSE"],model:"E",vendor:"V",description:"Expose",fromZigbee:[contact],exposes:[e.contact(),e.temperature()]},
+    ];`;
+  const {profiles} = compile(definitions(source), []);
+  assert.deepEqual(profiles.map(p=>p.model), ["DOOR","SMOKE"]);
+  assert.deepEqual(profiles[0].extends[0], {type:"ias_zone",zone_type:"contact",flags:["alarm_1","tamper","battery_low"],
+    hidden_flags:["tamper","battery_low"],notification_only:true,legacy_battery:{percentage:true,voltage:false}});
+  assert.equal(profiles[1].extends[0].notification_only, undefined);
+  assert(profiles[1].extends[0].flags.includes("battery_defect"));
 });

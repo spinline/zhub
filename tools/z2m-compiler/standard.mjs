@@ -226,48 +226,140 @@ function electricityExtend(args) {
   return {type:"electricity_meter",measurements};
 }
 
-export function standardProfile(definition, aliases, constants) {
+const legacyIasConverters = new Map([
+  ["ias_contact_alarm_1", "contact"],
+  ["ias_occupancy_alarm_1", "occupancy"],
+  ["ias_water_leak_alarm_1", "water_leak"],
+  ["ias_smoke_alarm_1", "smoke"],
+]);
+
+export function legacyIasProfile(definition, aliases, constants) {
+  const from = property(definition, "fromZigbee");
+  check(constants && from && ts.isArrayLiteralExpression(from), "unsupported legacy converter list");
+  const imported = (node, kind) => ts.isIdentifier(node) && !constants.has(node.text) && aliases.get(node.text) === kind;
+  const converterName = node => {
+    if (ts.isPropertyAccessExpression(node) && imported(node.expression, "legacy:fromZigbee"))
+      return node.name.text;
+    const named = ts.isIdentifier(node) && !constants.has(node.text) && aliases.get(node.text);
+    return named && named.startsWith("legacy:fromZigbee:") ? named.split(":").at(-1) : undefined;
+  };
+  const converters = from.elements.map(converterName);
+  const zones = converters.filter(name => legacyIasConverters.has(name));
+  const withBattery = converters.includes("battery");
+  check(zones.length === 1 && converters.length === 1 + Number(withBattery),
+    "legacy converter combination requires native review");
+  const zone = legacyIasConverters.get(zones[0]);
+  check(!withBattery || zone !== "smoke", "legacy smoke with a separate battery converter requires review");
+  const allowed = new Set(["model", "vendor", "description", "fingerprint", "zigbeeModel", "fromZigbee", "toZigbee", "exposes", "whiteLabel", "ota"]);
+  check(definition.properties.every(field => ts.isPropertyAssignment(field) && allowed.delete(field.name.text)),
+    "custom IAS setup or definition field requires review");
+  const to = property(definition, "toZigbee");
+  check(!to || ts.isArrayLiteralExpression(to) && !to.elements.length, "legacy IAS writes require review");
+  const expose = property(definition, "exposes");
+  check(expose && ts.isArrayLiteralExpression(expose), "custom IAS exposes require review");
+  function isPresets(node) {
+    if (imported(node, "legacy:presets")) return true;
+    const initializer = ts.isIdentifier(node) ? constants.get(node.text)?.node : node;
+    return initializer && ts.isPropertyAccessExpression(initializer) && initializer.name.text === "presets" &&
+      imported(initializer.expression, "legacy:exposes");
+  }
+  const byKey = new Map([[zone,"alarm_1"], ["tamper","tamper"], ["battery_low","battery_low"]]);
+  if (zone === "smoke") {
+    for (const name of ["supervision_reports","restore_reports","trouble","ac_status","test","battery_defect"])
+      byKey.set(name,name);
+  }
+  const shown = new Set();
+  for (const node of expose.elements) {
+    check(ts.isCallExpression(node) && !node.arguments.length && ts.isPropertyAccessExpression(node.expression) &&
+      isPresets(node.expression.expression) &&
+      (byKey.has(node.expression.name.text) || withBattery && ["battery","voltage"].includes(node.expression.name.text)) &&
+      !shown.has(node.expression.name.text),
+      "custom IAS expose requires review");
+    shown.add(node.expression.name.text);
+  }
+  check(shown.has(zone), "IAS alarm is not exposed");
+  const ota = staticResolver(constants).value(property(definition, "ota"));
+  check(ota === undefined || typeof ota === "boolean", "custom OTA source or policy requires review");
+  const extension = {type:"ias_zone",zone_type:zone,flags:[...byKey.values()],
+    hidden_flags:[...byKey].filter(([name])=>!shown.has(name)).map(([,flag])=>flag),
+    ...(zone !== "smoke" && {notification_only:true}),
+    ...(withBattery && {legacy_battery:{percentage:shown.has("battery"),voltage:shown.has("voltage")}})};
+  return {card:"sensor", features:[], extends:[extension], ...(ota !== undefined && {ota})};
+}
+
+export function standardProfile(definition, aliases, constants, issues) {
+  const attempt = (stage, component, action, fallback) => {
+    try { return action(); }
+    catch (error) {
+      if (!issues) throw error;
+      issues.push({stage, component, reason: error.message});
+      return fallback;
+    }
+  };
   const extensions = property(definition, "extend");
   const allowed = new Set(["model", "vendor", "description", "fingerprint", "zigbeeModel", "extend", "whiteLabel", "ota"]);
-  check(definition.properties.every(p => ts.isPropertyAssignment(p) && allowed.delete(p.name.text)), "custom definition field needs native review");
+  for (const field of definition.properties) {
+    const name = field.name?.text ?? field.name?.getText() ?? "(spread)";
+    attempt("definition", name, () => {
+      check(ts.isPropertyAssignment(field) && allowed.delete(field.name.text), "custom definition field needs native review");
+    });
+  }
   const resolver = staticResolver(constants);
-  let ota = resolver.value(property(definition,"ota"));
-  check(ota === undefined || typeof ota === "boolean", "custom OTA source or policy requires review");
+  let ota = attempt("definition", "ota", () => {
+    const value = resolver.value(property(definition,"ota"));
+    check(value === undefined || typeof value === "boolean", "custom OTA source or policy requires review");
+    return value;
+  });
   let identify = false, skipDefaultResponse = false, card = "sensor", ikeaRestore = false, ikeaUnfreeze = false, ikeaViaColor = false;
   const native = [];
-  const parsed = resolver.extensions(extensions).map(({node:extension, scope}) => {
-    check(ts.isCallExpression(extension) && extension.arguments.length <= 1, "unsupported Modern Extend expression");
-    const {expression} = extension;
-    const binding = ts.isPropertyAccessExpression(expression) ? expression.expression : expression;
-    const root = ts.isPropertyAccessExpression(binding) ? binding.expression : binding;
-    check(!ts.isIdentifier(root) || !scope.has(root.text), "shadowed Modern Extend import");
-    const philips = ts.isPropertyAccessExpression(binding) && binding.name.text === "m" &&
-      aliases.get(binding.expression.getText()) === "philips:namespace";
-    let extensionName = philips && ts.isPropertyAccessExpression(expression) ? `philips:${expression.name.text}`
-      : ts.isPropertyAccessExpression(expression) && aliases.get(binding.getText()) === "*"
-      ? expression.name.text : ts.isIdentifier(expression) ? aliases.get(expression.text) : undefined;
-    check(extensionName && extensionName !== "*", "unsupported Modern Extend expression");
-    let input = extension.arguments.length ? resolver.value(extension.arguments[0], scope) : {};
-    if (extensionName === "philips:onOff") {
-      // The upstream wrapper registers a custom cluster in the JS stack and defaults OTA to true.
-      // The wire behavior is the standard On/Off extension; Zhub needs no cluster registration.
-      extensionName = "onOff";
-      input = {ota:true, ...input};
-    }
-    return [extensionName,input];
+  const declarations = attempt("resolution", "extend", () => resolver.extensions(extensions), []);
+  const parsed = declarations.flatMap(({node:extension, scope}) => {
+    const expressionName = ts.isCallExpression(extension) ? extension.expression.getText() : "(expression)";
+    return attempt("resolution", expressionName, () => {
+      check(ts.isCallExpression(extension) && extension.arguments.length <= 1, "unsupported Modern Extend expression");
+      const {expression} = extension;
+      const binding = ts.isPropertyAccessExpression(expression) ? expression.expression : expression;
+      const root = ts.isPropertyAccessExpression(binding) ? binding.expression : binding;
+      check(!ts.isIdentifier(root) || !scope.has(root.text), "shadowed Modern Extend import");
+      const philips = ts.isPropertyAccessExpression(binding) && binding.name.text === "m" &&
+        aliases.get(binding.expression.getText()) === "philips:namespace";
+      let extensionName = philips && ts.isPropertyAccessExpression(expression) ? `philips:${expression.name.text}`
+        : ts.isPropertyAccessExpression(expression) && aliases.get(binding.getText()) === "*"
+        ? expression.name.text : ts.isIdentifier(expression) ? aliases.get(expression.text) : undefined;
+      check(extensionName && extensionName !== "*", "unsupported Modern Extend expression");
+      let input = extension.arguments.length ? resolver.value(extension.arguments[0], scope) : {};
+      if (extensionName === "philips:onOff") {
+        // The upstream wrapper registers a custom cluster in the JS stack and defaults OTA to true.
+        // The wire behavior is the standard On/Off extension; Zhub needs no cluster registration.
+        extensionName = "onOff";
+        input = {ota:true, ...input};
+      }
+      return [[extensionName, input]];
+    }, []);
   });
   const endpointSettings = parsed.filter(([name])=>name === "deviceEndpoints");
-  check(endpointSettings.length <= 1, "duplicate endpoint map");
+  attempt("composition", "deviceEndpoints", () => check(endpointSettings.length <= 1, "duplicate endpoint map"));
   const endpoints = endpointSettings[0]?.[1];
   if (endpoints) {
-    check(Object.keys(endpoints).length === 1 && endpoints.endpoints && typeof endpoints.endpoints === "object" &&
-      !Array.isArray(endpoints.endpoints) && Object.keys(endpoints.endpoints).length > 0, "unsupported endpoint map");
-    const entries = Object.entries(endpoints.endpoints);
-    check(entries.every(([name,id]) => /^[a-z0-9][a-z0-9_]*$/.test(name) &&
-      Number.isInteger(id) && id >= 1 && id <= 240) &&
-      new Set(entries.map(([,id])=>id)).size === entries.length, "invalid endpoint map");
+    attempt("composition", "deviceEndpoints", () => {
+      check(Object.keys(endpoints).length === 1 && endpoints.endpoints && typeof endpoints.endpoints === "object" &&
+        !Array.isArray(endpoints.endpoints) && Object.keys(endpoints.endpoints).length > 0, "unsupported endpoint map");
+      const entries = Object.entries(endpoints.endpoints);
+      check(entries.every(([name,id]) => /^[a-z0-9][a-z0-9_]*$/.test(name) &&
+        Number.isInteger(id) && id >= 1 && id <= 240) &&
+        new Set(entries.map(([,id])=>id)).size === entries.length, "invalid endpoint map");
+    });
   }
-  const features = parsed.flatMap(([extensionName,rawOptions]) => {
+  const features = parsed.flatMap(args => {
+    const [name, options] = args;
+    const size = issues?.length;
+    const result = attempt("converter", name, () => convertExtension(args), []);
+    if (issues && issues.length > size && options && typeof options === "object") {
+      issues.at(-1).options = Object.keys(options).sort();
+    }
+    return result;
+  });
+  function convertExtension([extensionName,rawOptions]) {
     let input = rawOptions;
     if (["light","onOff"].includes(extensionName) && rawOptions && Object.hasOwn(rawOptions,"ota")) {
       const {ota: option,...remaining} = rawOptions;
@@ -412,9 +504,11 @@ export function standardProfile(definition, aliases, constants) {
       "multi-endpoint attribute needs explicit known names");
     return names.map(name=>({...field,key:`${field.key}_${name}`,label:`${field.label} (${name})`,
       zcl:{...zcl,endpoint:endpoints.endpoints[name]}}));
-  });
-  check(!endpoints || native.every(extension=>["relay_bank","remote_on_off"].includes(extension.type)), "native commands with endpoints need an explicit mapping");
-  check((features.length || native.length) && new Set(features.map(feature => feature.key)).size === features.length,
-    "missing or duplicate feature names");
+  }
+  attempt("composition", "native endpoints", () => check(!endpoints || native.every(extension=>["relay_bank","remote_on_off"].includes(extension.type)), "native commands with endpoints need an explicit mapping"));
+  attempt("composition", "feature names", () => check(
+    (issues?.length || features.length || native.length) && new Set(features.map(feature => feature.key)).size === features.length,
+    "missing or duplicate feature names"));
+  if (issues) return; // Diagnostic runs never return a usable profile.
   return {card, features, ...(ota !== undefined && {ota}), ...(native.length && {extends:native}), ...(skipDefaultResponse && {skip_default_response:true}), ...(ikeaRestore && {ikea_restore_on_announce:true,ikea_off_transition:true}), ...(ikeaUnfreeze && {ikea_unfreeze:true}), ...(ikeaViaColor && {ikea_via_color:true})};
 }

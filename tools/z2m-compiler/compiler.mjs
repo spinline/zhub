@@ -6,9 +6,11 @@ import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { convertTuyaDefinition, importProfiles, ts } from "../tuya-catalog/import.mjs";
-import { property, standardProfile } from "./standard.mjs";
+import { legacyIasProfile, property, standardProfile } from "./standard.mjs";
 import { sourceConstants, staticResolver } from "./static.mjs";
 import { pack } from "./pack.mjs";
+import { catalogAudit } from "./audit.mjs";
+import { profileDigests } from "./regression.mjs";
 
 const key = ({model, manufacturer}) => JSON.stringify([model, manufacturer ?? null]);
 const scalar = value => typeof value === "string" && value.length > 0;
@@ -75,7 +77,30 @@ function displayIdentity(node, row, value) {
     description:selected.description ?? base.description} : base;
 }
 
-export function compile(sources, manual) {
+function converterReferences(node) {
+  const references = new Set();
+  for (const field of ["extend", "fromZigbee", "toZigbee"]) {
+    const value = property(node, field);
+    if (!value) continue;
+    function visit(item) {
+      if (ts.isCallExpression(item) && field === "extend") references.add(item.expression.getText());
+      if (ts.isPropertyAccessExpression(item) && field !== "extend") references.add(item.getText());
+      ts.forEachChild(item, visit);
+    }
+    visit(value);
+  }
+  const datapoints = property(property(node, "meta"), "tuyaDatapoints");
+  if (datapoints && ts.isArrayLiteralExpression(datapoints)) {
+    for (const item of datapoints.elements) {
+      if (!ts.isArrayLiteralExpression(item) || !item.elements[2]) continue;
+      const converter = item.elements[2];
+      references.add(ts.isCallExpression(converter) ? converter.expression.getText() : converter.getText().slice(0, 100));
+    }
+  }
+  return [...references].sort();
+}
+
+export function compile(sources, manual, { audit = false } = {}) {
   const reserved = new Set(manual.map(key));
   const rows = [], candidates = new Map(), ambiguousModels = new Set();
   let definitionCount = 0;
@@ -96,6 +121,16 @@ export function compile(sources, manual) {
           if (name === "addCustomClusterManuSpecificIkeaUnknown") return [[entry.name.text, "ikea:emptyCluster"]];
           return [];
         });
+      }
+      if (module === "../converters/fromZigbee" && !statement.importClause?.isTypeOnly) {
+        if (bindings && ts.isNamespaceImport(bindings)) return [[bindings.name.text, "legacy:fromZigbee"]];
+        if (bindings && ts.isNamedImports(bindings)) return bindings.elements.filter(entry => !entry.isTypeOnly)
+          .map(entry => [entry.name.text, `legacy:fromZigbee:${(entry.propertyName ?? entry.name).text}`]);
+      }
+      if (module === "../lib/exposes" && bindings && !statement.importClause?.isTypeOnly) {
+        if (ts.isNamespaceImport(bindings)) return [[bindings.name.text, "legacy:exposes"]];
+        return bindings.elements.filter(entry => !entry.isTypeOnly && (entry.propertyName ?? entry.name).text === "presets")
+          .map(entry => [entry.name.text, "legacy:presets"]);
       }
       if (!/modernExtend$/.test(module)) return [];
       if (bindings && ts.isNamespaceImport(bindings)) return [[bindings.name.text, "*"]];
@@ -126,11 +161,14 @@ export function compile(sources, manual) {
               if (model && ts.isStringLiteral(model)) ambiguousModels.add(model.text);
             }
           }
-          rows.push({ path, label, vendor, status: "Unsupported", reason: error.message });
+          rows.push({ path, label, vendor, status: "Unsupported", reason: error.message,
+            ...(audit && {issues:[{stage:"identity",component:"fingerprints",reason:error.message}],
+              references:converterReferences(node)}) });
           return;
         }
         for (const identity of selected) {
-          const row = { path, label, vendor, ...identity };
+          const row = { path, label, vendor, ...identity,
+            ...(audit && {references:converterReferences(node)}) };
           rows.push(row);
           const id = key(identity);
           if (reserved.has(id)) {
@@ -148,22 +186,25 @@ export function compile(sources, manual) {
     visit(parsed);
   }
   const profiles = [];
+  const audited = new WeakMap();
   for (const group of candidates.values()) {
     if (group.length !== 1) {
       for (const {row} of group) Object.assign(row, {status: "Unsupported", reason: "Duplicate fingerprint in upstream definitions"});
       continue;
     }
     const [{row, node, modernAliases, constants}] = group;
+    const f = property(node, "fingerprint");
+    const tuya = f && ts.isCallExpression(f) && f.expression.getText() === "tuya.fingerprint";
     try {
-      const f = property(node, "fingerprint");
-      const tuya = f && ts.isCallExpression(f) && f.expression.getText() === "tuya.fingerprint";
       const value = staticResolver(constants).value;
       const profile = tuya
         ? convertTuyaDefinition(node, row.manufacturer, row.model)
         : {
             model: row.model, manufacturer: row.manufacturer,
             ...displayIdentity(node,row,value),
-            ...standardProfile(node, modernAliases, constants),
+            ...(property(node, "fromZigbee") && !property(node, "extend")
+              ? legacyIasProfile(node, modernAliases, constants)
+              : standardProfile(node, modernAliases, constants)),
           };
       if (![profile.vendor ?? "Tuya", profile.name, profile.description].every(scalar)) throw new Error("invalid profile metadata");
       profiles.push(profile);
@@ -177,6 +218,20 @@ export function compile(sources, manual) {
       const hasData = property(node, "exposes") || property(node, "extend") || property(node, "meta");
       row.status = custom ? "Requires native Rust implementation" : hasData ? "Partially supported" : "Unsupported";
       row.reason = error.message;
+      if (audit && !tuya) {
+        if (!audited.has(node)) {
+          const issues = [];
+          standardProfile(node, modernAliases, constants, issues);
+          audited.set(node, issues);
+        }
+        row.issues = [...audited.get(node)];
+      }
+      if (audit && !(row.issues ?? []).some(issue => issue.reason === error.message)) {
+        const component = /^unsupported conversion ([^(]+)/.exec(error.message)?.[1]
+          ?? /^unsupported Tuya setup option (.+)/.exec(error.message)?.[1]
+          ?? (tuya ? "Tuya definition" : "profile metadata");
+        (row.issues ??= []).unshift({stage:tuya ? "tuya" : "metadata",component,reason:error.message});
+      }
     }
   }
   for (const row of rows) {
@@ -205,6 +260,9 @@ export function verifyReference(source) {
   }
   assert.equal(catalog.profiles.length, 92);
   assert.deepEqual(catalog, read("profiles/catalog.json"));
+  const legacyDigests = new Set(readFileSync(new URL("profiles/legacy-tuya-digests.txt", here), "utf8").trim().split("\n"));
+  for (const digest of Object.values(profileDigests(catalog))) assert(legacyDigests.has(digest),
+    "Missing migration digest for a maintained Tuya profile");
 }
 
 function sourceFiles(dir) {
@@ -243,7 +301,9 @@ function catalogVersion(revision) {
 function main([action, ...args]) {
   if (action === "version" && args.length === 1) return console.log(catalogVersion(args[0]));
   if (action === "verify-reference" && args[0]) return verifyReference(readFileSync(args[0], "utf8"));
-  if (action !== "build" || args.length < 2 || args.length > 3) throw new Error("usage: compiler.mjs build <upstream checkout> <output directory> [previous catalog.json] | verify-reference <pinned tuya.ts>");
+  if (!["build","audit"].includes(action) || args.length < 2 || args.length > (action === "audit" ? 2 : 3)) {
+    throw new Error("usage: compiler.mjs build <upstream checkout> <output directory> [previous catalog.json] | audit <upstream checkout> <report.json> | verify-reference <pinned tuya.ts>");
+  }
   const [checkout, output, previousPath] = args;
   const revision = execFileSync("git", ["-C", checkout, "rev-parse", "HEAD"], {encoding: "utf8"}).trim();
   const {license} = JSON.parse(readFileSync(join(checkout, "package.json"), "utf8"));
@@ -255,7 +315,12 @@ function main([action, ...args]) {
     JSON.parse(readFileSync(new URL(`../../profiles/${name}.json`, import.meta.url), "utf8")).profiles);
   const sources = sourceFiles(join(checkout, "src/devices")).map(path =>
     ({path: relative(checkout, path), text: readFileSync(path, "utf8")}));
-  const result = compile(sources, manual.flat());
+  const result = compile(sources, manual.flat(), {audit:action === "audit"});
+  if (action === "audit") {
+    const report = catalogAudit(result, revision, manual[0].length);
+    writeFileSync(output, JSON.stringify(report, null, 2) + "\n");
+    return;
+  }
   const profiles = [...manual[0], ...result.profiles];
   if (profiles.some(profile => profile.extends?.some(extension =>
     extension.type === "light" && extension.color_temp && extension.color_temp.min === undefined))) {
@@ -263,6 +328,10 @@ function main([action, ...args]) {
   }
   if (profiles.some(profile => profile.features?.some(feature => feature.zcl?.data_type === 0x39))) {
     metadata.compatibility.required_capabilities.push("float_measurements_v1");
+  }
+  if (profiles.some(profile => profile.extends?.some(extension =>
+    extension.type === "ias_zone" && (extension.notification_only || extension.hidden_flags)))) {
+    metadata.compatibility.required_capabilities.push("legacy_ias_zone_v1");
   }
   const binary = pack(profiles, metadata);
   mkdirSync(output, {recursive: true});

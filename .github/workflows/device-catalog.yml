@@ -67,6 +67,8 @@ jobs:
             previous+=("$RUNNER_TEMP/previous-catalog/catalog.json")
           fi
           node tools/z2m-compiler/compiler.mjs build "$RUNNER_TEMP/herdsman" catalog-artifacts "${previous[@]}"
+          node tools/z2m-compiler/compiler.mjs audit "$RUNNER_TEMP/herdsman" catalog-artifacts/blocker-audit.json
+          node tools/z2m-compiler/regression.mjs verify tools/z2m-compiler/regression-baseline.json catalog-artifacts/catalog.json
       - if: steps.upstream.outputs.build == 'true'
         run: |
           rustup toolchain install nightly-2026-10-16 --profile minimal

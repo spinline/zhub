@@ -147,7 +147,7 @@ async fn run(args: Args, ota: config::Ota, logging: std::sync::Arc<logging::Logg
     backup::apply_pending(&args.state).context("cannot complete backup restore")?;
     let data_dir = args.state.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
     match devices::catalog::load_local(data_dir) {
-        Ok(Some(count)) => info!("Loaded {count} local device profiles"),
+        Ok(Some(count)) => info!("Indexed {count} profiles from the legacy JSON file"),
         Ok(None) => {}
         Err(error) => tracing::warn!("Using bundled device profiles: {error:#}"),
     }

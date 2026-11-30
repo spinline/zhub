@@ -37,8 +37,11 @@ events may keep an active shared definition alive after its cache entry expires.
 
 The legacy JSON file retains its existing 1 MiB limit. It is indexed a profile at
 a time on startup and preserved on disk. Use a packed file for a large catalog.
-Selection order is legacy local, bundled, native Rust, generated and generic.
-The existing Zigbee state and Matter pairing data have the same format.
+Selection order is custom local, bundled, native Rust, generated and generic.
+Unchanged entries from the old Tuya pack follow the installed catalog when
+it contains their exact fingerprint. Otherwise the legacy copy supplies the
+profile. Stock copies are excluded from the custom override count. The
+existing Zigbee state and Matter pairing data have the same format.
 
 The authenticated uploader accepts packages up to 64 MiB. It stages the upload
 beside the active file, verifies its SHA-256 and validates all records before

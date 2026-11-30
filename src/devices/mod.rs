@@ -169,6 +169,7 @@ pub enum Conv {
     /// A single bit (read-only)
     Bit(u32),
     InvertedBit(u32),
+    IasNotificationBit { bit: u32, inverted: bool, power_config_alarm: bool },
     /// Raw value ↔ name; several raw values may map to one name, writes use the first
     Enum(&'static [(i64, &'static str)]),
     CatalogEnum(std::sync::Arc<[(i64, Shared<str>)]>),
@@ -195,6 +196,7 @@ impl Conv {
             Self::Bool { on, .. } => Some(Json::Bool(raw == on)),
             Self::Bit(bit) => Some(Json::Bool(raw >> bit & 1 == 1)),
             Self::InvertedBit(bit) => Some(Json::Bool(raw >> bit & 1 == 0)),
+            Self::IasNotificationBit { bit, inverted, .. } => Some(Json::Bool((raw >> bit & 1 != 0) ^ inverted)),
             Self::Enum(map) => map
                 .iter()
                 .find(|(value, _)| *value == raw)
@@ -242,7 +244,7 @@ impl Conv {
             }
             Self::Transform { encode: Some(ref operations), .. } =>
                 transform::encode(operations, value.as_f64().context("expected a number")?),
-            Self::Meter { .. } | Self::Bit(_) | Self::InvertedBit(_) | Self::BatteryHalfPercent | Self::Illuminance | Self::Transform { encode: None, .. } | Self::Text => bail!("this feature is read-only"),
+            Self::Meter { .. } | Self::Bit(_) | Self::InvertedBit(_) | Self::IasNotificationBit { .. } | Self::BatteryHalfPercent | Self::Illuminance | Self::Transform { encode: None, .. } | Self::Text => bail!("this feature is read-only"),
         }
     }
 }

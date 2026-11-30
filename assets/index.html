@@ -1236,7 +1236,7 @@ function aboutTab(d) {
       const interview = d.interviewing ? "In progress" : d.waiting_for_wake ? "On next wake-up" : d.interviewed ? "Completed" : "Failed";
       const rows = [
         ["Description", d.definition?.description],
-        ["Profile source", ({local: "Local catalog", bundled: "Bundled catalog", native: "Native definition", generated: "Generated catalog"})[d.definition?.source] ?? "Generic clusters"],
+        ["Profile source", ({local: "Custom override", legacy_tuya: "Legacy Tuya fallback", bundled: "Bundled catalog", native: "Native definition", generated: "Device catalog"})[d.definition?.source] ?? "Generic clusters"],
         ["Vendor", d.definition?.vendor ?? d.manufacturer],
         ["Model", d.model],
         ["Manufacturer", d.manufacturer],
@@ -2517,10 +2517,10 @@ async function loadCatalog() {
   const catalog = await api("/api/catalog", null, "GET");
   installedCatalogVersion = catalog.metadata?.version ?? null;
   infoRows($("#catalogInfo"), [
-    ["Version", catalog.metadata?.version ?? "No generated catalog installed"],
+    ["Version", catalog.metadata?.version ?? "No device catalog installed"],
     ["Source revision", catalog.metadata?.source_commit?.slice(0, 12)],
-    ["Generated profiles", String(catalog.generated_profiles)],
-    ["Local profiles", String(catalog.local_profiles)],
+    ["Catalog profiles", String(catalog.generated_profiles)],
+    ["Custom overrides", catalog.local_profiles ? String(catalog.local_profiles) : null],
     ["Profiles in cache", String(catalog.loaded_profiles)],
     ["Paired devices with a profile", String(catalog.supported_paired_devices)],
   ]);

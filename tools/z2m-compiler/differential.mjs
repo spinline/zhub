@@ -103,6 +103,40 @@ const endpointProfile = {model:endpointModel,vendor:"Test",card:"sensor",descrip
 attribute(endpointModel,0x0402,0x0210,0x21,[35,51],undefined,{endpoint:11});
 
 const entries = JSON.parse(readFileSync(join(dirname(packagePath),"catalog.json"),"utf8")).profiles;
+for (const profile of entries) {
+  const zone = profile.extends?.find(extension => extension.type === "ias_zone" && extension.hidden_flags);
+  if (!zone) continue;
+  const {model, manufacturer} = profile;
+  for (const status of [0, 1, 2, 4, 8, 13, 0x03f0, 0xffff]) {
+    fixtures.push({name:`${model}/IAS notification/${status}`,model,manufacturer,cluster:0x0500,
+      generated:true,legacyIas:true,data:[0x19,0,0,status & 0xff,status >> 8,0,0,0,0]});
+  }
+  for (const status of [0, 13, 0x03f0]) {
+    const extra = {generated:true,legacyIas:true,expectNoConverter:zone.notification_only};
+    attribute(model,0x0500,2,0x19,[status],manufacturer,extra);
+    fixtures.push({name:`${model}/IAS read response/${status}`,model,manufacturer,cluster:0x0500,
+      ...extra,data:[0x18,0,1,2,0,0,0x19,status & 0xff,status >> 8]});
+  }
+  if (zone.legacy_battery) {
+    const series = {series:`ias:${model}/${manufacturer ?? ""}`,generated:true,legacyIas:true};
+    fixtures.push({name:`${model}/IAS sequence/alarm`,model,manufacturer,cluster:0x0500,
+      ...series,data:[0x19,0,0,9,0,0,0,0,0]});
+    attribute(model,0x0500,2,0x19,[0],manufacturer,{...series,expectNoConverter:true});
+    fixtures.push({name:`${model}/IAS sequence/clear battery alarm`,model,manufacturer,cluster:1,
+      ...series,data:[0x18,0,0x0a,0x3e,0,0x1b,0,0,0,0]});
+    attribute(model,1,0x21,0x20,[119,255],manufacturer,series);
+    const extra = {generated:true,legacyIas:true};
+    attribute(model,1,0x21,0x20,[0,1,198,200,254,255],manufacturer,extra);
+    attribute(model,1,0x20,0x20,[0,29,254,255],manufacturer,extra);
+    for (const status of [0,1,1 << 4,1 << 10,1 << 15,1 << 23,1 << 24,0xffffffff]) {
+      const data = Buffer.from([0x18,0,0x0a,0x3e,0,0x1b,0,0,0,0]);
+      data.writeUInt32LE(status,6);
+      fixtures.push({name:`${model}/battery alarm/${status}`,model,manufacturer,cluster:1,
+        ...extra,data:[...data]});
+    }
+  }
+}
+
 const covered = new Set();
 for (const profile of entries) {
   if (covered.size >= 12) break;
@@ -252,7 +286,7 @@ const endpointReference = () => reference.prepareDefinition({model:endpointModel
     endpointNames:["remote"],valueMin:1,valueMax:100,access:"ALL",
   })]});
 for (const [index, fixture] of fixtures.entries()) {
-  fixture.data[fixture.cluster === 0xfc03 ? 3 : 1] = index + 1;
+  fixture.data[fixture.cluster === 0xfc03 ? 3 : 1] = (index + 1) & 0xff;
 }
 reference.setLogger({debug() {}, info() {}, warning() {}, error() {}});
 
@@ -280,9 +314,11 @@ async function runReference(fixture) {
   if (!mapped) throw new Error(`No Zigbee2MQTT definition for ${fixture.name}`);
   const wire = Buffer.from(fixture.data);
   const frame = Zcl.Frame.fromBuffer(fixture.cluster, Zcl.Header.fromBuffer(wire), wire, {});
-  const type = frame.command.name === "report" ? "attributeReport" : fixture.cluster === 0xef00 ?
+  const type = frame.command.name === "report" ? "attributeReport" : frame.command.name === "readRsp" ? "readResponse" :
+    fixture.cluster === 0xef00 ?
     "commandDataResponse" : `command${frame.command.name[0].toUpperCase()}${frame.command.name.slice(1)}`;
-  const data = type === "attributeReport" ? Object.fromEntries(frame.payload.map(item =>
+  const data = ["attributeReport","readResponse"].includes(type) ? Object.fromEntries(frame.payload
+    .filter(item => item.status === undefined || item.status === 0).map(item =>
     [Object.values(frame.cluster.attributes).find(attr => attr.ID === item.attrId)?.name ?? item.attrId, item.attrData])) : frame.payload;
   if (fixture.series && type === "attributeReport") {
     Object.assign(attributes, data);
@@ -292,7 +328,8 @@ async function runReference(fixture) {
     meta: { zclTransactionSequenceNumber: frame.header.transactionSequenceNumber, rawData: wire } };
   const state = fixture.series ? {...seriesState.get(fixture.series)} : {};
   const converters = mapped.fromZigbee.filter(item => item.cluster === msg.cluster && item.type.includes(type));
-  if (!converters.length) throw new Error(`No converter for ${fixture.name}`);
+  if (!converters.length && !fixture.expectNoConverter) throw new Error(`No converter for ${fixture.name}`);
+  if (converters.length && fixture.expectNoConverter) throw new Error(`Unexpected converter for ${fixture.name}`);
   for (const converter of converters) {
     Object.assign(state, await converter.convert(mapped, msg,
       value => Object.assign(state, value), {}, { device, state: colorModels.has(fixture.model) ? {...state} : {}, mapped }));

@@ -72,7 +72,7 @@ support; zhub trades that for a footprint that fits on a router.
 | Zigbee stack | [Ziggurat](https://github.com/zigpy/ziggurat) on the host; the dongle is only a radio | [zigbee-herdsman](https://github.com/Koenkk/zigbee-herdsman); the stack runs on the adapter |
 | Adapter firmware | OpenThread RCP (Spinel) on Silicon Labs EFR32, e.g. SONOFF ZBDongle-E | EmberZNet (Silicon Labs), Z-Stack (Texas Instruments), deCONZ (Dresden Elektronik); ZiGate, ZBOSS |
 | Network data | Kept by the host (`state.json`): reflashing or replacing the dongle needs no re-pairing | Kept on the adapter; backup and restore when changing adapters |
-| Supported devices | **2,142 profiles** in the [generated catalog build](#generated-device-catalogs), including 2,050 automatically converted profiles and 92 maintained Tuya profiles. Zhub also includes built-in definitions and generic support for standard Zigbee clusters. | [Current Zigbee2MQTT device list](https://www.zigbee2mqtt.io/supported-devices/) |
+| Supported devices | **2,202 profiles** in the [generated catalog build](#generated-device-catalogs), including 2,110 automatically converted profiles and 92 maintained Tuya profiles. Zhub also includes built-in definitions and generic support for standard Zigbee clusters. | [Current Zigbee2MQTT device list](https://www.zigbee2mqtt.io/supported-devices/) |
 | Web UI | Built in | Built in (separate frontend package) |
 | MQTT | Optional; Zigbee2MQTT topics, payloads and Home Assistant discovery | Required; the main interface |
 | Matter | Built-in bridge (optional build feature) | Not built in |
@@ -368,19 +368,12 @@ The catalog lists the exact identifiers and features for each profile.
 Relay profiles include per-channel countdowns and power-on behavior where
 the device exposes these settings.
 
-On the Zhub host, copy the catalog beside `state.json` as
-`device-profiles.json` and restart Zhub. If you maintain a custom catalog,
-merge profiles by model and manufacturer before copying. On Keenetic, the
-default data directory is `/opt/var/lib/zhub`.
-
-```sh
-cp profiles/catalog.json /opt/var/lib/zhub/device-profiles.json
-/opt/etc/init.d/S99zhub restart
-```
-
-Local entries take precedence over built-in definitions with the same
-identifiers. Carry the catalog alongside your backup when moving to another
-hub.
+The downloadable device catalog includes these 92 profiles. Existing stock
+copies in `device-profiles.json` defer to the exact fingerprint in the
+installed catalog and remain available when that fingerprint is missing,
+including offline use and rollback. Edited profiles and other local
+entries continue to take priority as custom overrides. Zhub preserves the
+legacy file on disk.
 
 Catalog mappings are derived from
 [Zigbee2MQTT definitions](https://github.com/Koenkk/zigbee-herdsman-converters/blob/1cfe81de2659a0dffdef61a2f0f584c6757ea050/src/devices/tuya.ts).
@@ -389,7 +382,7 @@ coverage varies by model.
 
 ## Generated device catalogs
 
-The compiler produces **2,142 profiles**, including 2,050 automatically
+The compiler produces **2,202 profiles**, including 2,110 automatically
 converted Zigbee2MQTT profiles and 92 maintained Tuya profiles. Catalogs with
 device-reported color temperature ranges require a Zhub build that advertises
 the `physical_color_temp_range_v1` capability. The generated CO₂ profiles use
@@ -398,7 +391,7 @@ floating-point reporting thresholds. Standard color profiles retain the active c
 mode and merge split X/Y reports. Matching white-label fingerprints can change
 the display model and vendor while keeping the original Zigbee identity.
 
-The build passed 214 incoming and 279 outgoing comparisons against the
+The build passed 1,468 incoming and 279 outgoing comparisons against the
 [upstream converters](https://github.com/Koenkk/zigbee-herdsman-converters/tree/0d298966f58bc0701657e3b369582c948f9ea6f3).
 These tests cover selected behavior using simulated Zigbee frames. Automatic
 conversion includes Philips On/Off plugs, Hue light wrappers with supported
@@ -435,8 +428,8 @@ The built-in SONOFF and Philips profiles ship inside the Zhub binary and
 remain available offline. The Philips catalog includes Hue White and White
 Ambiance bulbs and Hue wall switches.
 
-Local `device-profiles.json` overrides, built-in profiles and native Rust
-definitions take precedence. The compiler enables upstream definitions only
+Custom `device-profiles.json` overrides, built-in profiles and native Rust
+definitions retain their priority. The compiler enables upstream definitions only
 when it can translate their behavior. The release report lists partial matches
 and custom converters that need a Rust implementation. The development and
 benchmark commands are in the [catalog architecture notes](docs/catalog-architecture.md).

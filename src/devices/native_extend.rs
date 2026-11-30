@@ -58,6 +58,11 @@ pub(super) enum NativeExtend {
         endpoint: Option<u8>,
         #[serde(default)]
         invert_alarm: bool,
+        #[serde(default)]
+        notification_only: bool,
+        #[serde(default)]
+        hidden_flags: Vec<ZoneFlag>,
+        legacy_battery: Option<LegacyIasBattery>,
         report: Option<Report>,
     },
     ElectricityMeter {
@@ -79,6 +84,13 @@ pub(super) enum NativeExtend {
     Identify,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LegacyIasBattery {
+    percentage: bool,
+    voltage: bool,
+}
+
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum ZoneFlag {
@@ -88,6 +100,12 @@ pub(super) enum ZoneFlag {
     Alarm2,
     Tamper,
     BatteryLow,
+    SupervisionReports,
+    RestoreReports,
+    Trouble,
+    AcStatus,
+    Test,
+    BatteryDefect,
 }
 
 impl ZoneFlag {
@@ -97,6 +115,12 @@ impl ZoneFlag {
             Self::Alarm2 => 1,
             Self::Tamper => 2,
             Self::BatteryLow => 3,
+            Self::SupervisionReports => 4,
+            Self::RestoreReports => 5,
+            Self::Trouble => 6,
+            Self::AcStatus => 7,
+            Self::Test => 8,
+            Self::BatteryDefect => 9,
         }
     }
     fn key(self) -> &'static str {
@@ -105,6 +129,12 @@ impl ZoneFlag {
             Self::Alarm2 => "alarm_2",
             Self::Tamper => "tamper",
             Self::BatteryLow => "battery_low",
+            Self::SupervisionReports => "supervision_reports",
+            Self::RestoreReports => "restore_reports",
+            Self::Trouble => "trouble",
+            Self::AcStatus => "ac_status",
+            Self::Test => "test",
+            Self::BatteryDefect => "battery_defect",
         }
     }
 }
@@ -289,6 +319,9 @@ impl NativeExtend {
                 flags,
                 endpoint,
                 invert_alarm,
+                notification_only,
+                hidden_flags,
+                legacy_battery,
                 report,
             } => {
                 let both = flags.contains(&ZoneFlag::Alarm1) && flags.contains(&ZoneFlag::Alarm2);
@@ -299,7 +332,9 @@ impl NativeExtend {
                         flag.key(),
                         flag.key(),
                         Kind::Binary,
-                        if alarm {
+                        if hidden_flags.contains(flag) {
+                            Place::Hidden
+                        } else if alarm {
                             Place::Card
                         } else {
                             Place::Diagnostic
@@ -308,7 +343,13 @@ impl NativeExtend {
                             crate::zcl::cluster::IAS_ZONE,
                             2,
                             types::BITMAP16,
-                            if alarm && invert {
+                            if *notification_only {
+                                Conv::IasNotificationBit {
+                                    bit: flag.bit(),
+                                    inverted: alarm && invert,
+                                    power_config_alarm: *flag == ZoneFlag::BatteryLow && legacy_battery.is_some(),
+                                }
+                            } else if alarm && invert {
                                 Conv::InvertedBit(flag.bit())
                             } else {
                                 Conv::Bit(flag.bit())
@@ -327,6 +368,17 @@ impl NativeExtend {
                     }
                     feature.endpoint = *endpoint;
                     features.push(feature);
+                }
+                if let Some(battery) = legacy_battery {
+                    for (key, label, unit, attr, divisor, visible) in [
+                        ("battery", "Battery", "%", 0x21, 2.0, battery.percentage),
+                        ("voltage", "Voltage", "mV", 0x20, 0.01, battery.voltage),
+                    ] {
+                        features.push(Feature::new(key, label, common::numeric(unit, None, None, None),
+                            if visible { Place::Diagnostic } else { Place::Hidden },
+                            common::attr(crate::zcl::cluster::POWER_CONFIG, attr, types::UINT8,
+                                common::number(divisor, Some(255)), Write::No, None)));
+                    }
                 }
             }
             Self::ElectricityMeter { measurements } => {
@@ -376,6 +428,10 @@ impl NativeExtend {
             zone_type,
             flags,
             endpoint,
+            notification_only,
+            hidden_flags,
+            legacy_battery,
+            report,
             ..
         } = self
         {
@@ -393,8 +449,8 @@ impl NativeExtend {
                 "unsupported IAS zone type"
             );
             ensure!(
-                !flags.is_empty() && flags.len() <= 4,
-                "IAS zone requires one to four flags"
+                !flags.is_empty() && flags.len() <= 10,
+                "IAS zone requires one to ten flags"
             );
             ensure!(
                 flags
@@ -403,6 +459,13 @@ impl NativeExtend {
                     .all(|(i, flag)| !flags[..i].contains(flag)),
                 "duplicate IAS flag"
             );
+            ensure!(flags.iter().all(|flag| flag.bit() < 4 || zone_type == "smoke"),
+                "extended IAS status flags require a smoke zone");
+            ensure!(hidden_flags.iter().enumerate().all(|(i, flag)| flags.contains(flag) && !hidden_flags[..i].contains(flag)),
+                "unknown or duplicate hidden IAS flag");
+            ensure!(!notification_only || report.is_none(), "notification-only IAS zone cannot configure attribute reporting");
+            ensure!(legacy_battery.is_none() || (*notification_only && endpoint.is_none() && flags.contains(&ZoneFlag::BatteryLow)),
+                "legacy IAS battery requires a notification-only battery-low flag without an endpoint filter");
             ensure!(
                 endpoint.is_none_or(|id| (1..=240).contains(&id)),
                 "invalid IAS endpoint"

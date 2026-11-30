@@ -425,6 +425,22 @@ fn has_firmware_version(records: &[zcl::AttributeRecord]) -> bool {
 
 /// Applies ZCL attribute records to the device state through its definition's features
 fn apply_zcl_records(device: &mut Device, endpoint: Option<u8>, cluster_id: u16, manufacturer: Option<u16>, records: &[zcl::AttributeRecord]) {
+    apply_zcl_records_from(device, endpoint, cluster_id, manufacturer, records, false);
+}
+
+fn apply_ias_notification(device: &mut Device, endpoint: u8, payload: &[u8]) {
+    let Some(bytes) = payload.get(..2) else { return; };
+    let status = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let record = zcl::AttributeRecord {
+        id: 0x0002,
+        status: zcl::STATUS_SUCCESS,
+        value: Some(Value::Uint(u64::from(status))),
+    };
+    apply_zcl_records_from(device, Some(endpoint), cluster::IAS_ZONE, None, &[record], true);
+}
+
+fn apply_zcl_records_from(device: &mut Device, endpoint: Option<u8>, cluster_id: u16, manufacturer: Option<u16>,
+    records: &[zcl::AttributeRecord], ias_notification: bool) {
     if cluster_id == cluster::BASIC {
         for record in records {
             let text = record.value.as_ref().and_then(Value::as_str).filter(|s| !s.is_empty());
@@ -471,9 +487,22 @@ fn apply_zcl_records(device: &mut Device, endpoint: Option<u8>, cluster_id: u16,
         else {
             continue;
         };
+        if cluster_id == cluster::POWER_CONFIG && manufacturer.is_none()
+            && matches!(conv, devices::Conv::IasNotificationBit { power_config_alarm: true, .. })
+        {
+            for record in records.iter().filter(|record| record.id == 0x003e) {
+                if let Some(raw) = record.value.as_ref().and_then(Value::as_i64) {
+                    // The four low-voltage alarm bits of each of the three battery banks.
+                    device.state.insert(feature.key.to_string(), json!(raw & 0x00f0_3c0f != 0));
+                }
+            }
+        }
         // A manufacturer-specific attribute id only means that attribute with the code
         if cluster != cluster_id || code.is_some_and(|code| manufacturer != Some(code))
             || feature.endpoint.is_some_and(|id| Some(id) != endpoint) {
+            continue;
+        }
+        if matches!(conv, devices::Conv::IasNotificationBit { .. }) && !ias_notification {
             continue;
         }
         if cluster == cluster::COLOR && crate::light_color::is_color_internal(feature.key.as_str()) {
@@ -1713,16 +1742,10 @@ impl Hub {
 
         if cluster_id == cluster::IAS_ZONE && header.server_to_client() {
             match header.command {
-                // Zone Status Change Notification: handled like a report of the status attribute
+                // Zone Status Change Notification
                 0x00 => {
-                    if let (Some(ieee), Some(bytes)) = (&ieee, payload.get(..2)) {
-                        let status = u16::from_le_bytes([bytes[0], bytes[1]]);
-                        let record = zcl::AttributeRecord {
-                            id: 0x0002,
-                            status: zcl::STATUS_SUCCESS,
-                            value: Some(Value::Uint(u64::from(status))),
-                        };
-                        self.apply_records(ieee, src_ep, cluster::IAS_ZONE, None, &[record]);
+                    if let Some(ieee) = &ieee && payload.len() >= 2 {
+                        self.update_device(ieee, |d| apply_ias_notification(d, src_ep, payload));
                     }
                     self.default_response(source, src_ep, cluster_id, &header, ieee.as_deref());
                 }
@@ -3839,6 +3862,10 @@ mod tests {
                 apply_tuya_datapoints(&mut device, &tuya::parse_datapoints(body));
             } else if header.command == zcl::cmd::REPORT_ATTRIBUTES {
                 apply_zcl_records(&mut device, Some(fixture.endpoint.unwrap_or(1)), fixture.cluster, header.manufacturer, &zcl::parse_report(body));
+            } else if header.command == zcl::cmd::READ_ATTRIBUTES_RSP && !header.cluster_specific() {
+                apply_zcl_records(&mut device, Some(fixture.endpoint.unwrap_or(1)), fixture.cluster, header.manufacturer, &zcl::parse_read_response(body));
+            } else if fixture.cluster == cluster::IAS_ZONE && header.cluster_specific() && header.server_to_client() && header.command == 0 {
+                apply_ias_notification(&mut device, fixture.endpoint.unwrap_or(1), body);
             } else if header.cluster_specific() {
                 let (_, action, action_group) = decode_action(&device, fixture.endpoint.unwrap_or(1), fixture.cluster, &header, body, fixture.group)
                     .with_context(|| format!("unknown remote command: {}", fixture.name))?;
