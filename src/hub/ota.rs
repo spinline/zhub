@@ -839,6 +839,16 @@ impl Hub {
                     );
                     return;
                 }
+                if let Some(image) = &active.image
+                    && active.sent < image.size
+                {
+                    info!(
+                        ieee,
+                        submitted = active.sent,
+                        image_size = image.size,
+                        "OTA client accepted the image; firmware will be verified after reboot"
+                    );
+                }
                 if let Err(error) = self.ota_send(dst, seq, 7, &wire::upgrade(identity)) {
                     self.ota_finish_locked(ieee, &mut slot, "failed", Some(error.to_string()));
                     return;

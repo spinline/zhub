@@ -598,7 +598,9 @@ impl Active {
         {
             return None;
         }
-        let complete = status == 0 && self.sent == image.size;
+        // Some clients request only the required portions of the image. The
+        // post-reboot version check, rather than the served offset, confirms installation.
+        let complete = status == 0;
         self.ended = complete;
         Some(complete)
     }
@@ -945,7 +947,10 @@ mod tests {
 
         active.ended = false;
         active.sent = 50;
-        assert_eq!(active.received_end(identity, 0), Some(false));
+        assert_eq!(active.received_end(identity, ABORT), Some(false));
+        assert!(!active.ended);
+        assert_eq!(active.received_end(identity, 0), Some(true));
+        active.ended = false;
         active
             .cancel
             .store(true, std::sync::atomic::Ordering::Relaxed);
