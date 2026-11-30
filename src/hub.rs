@@ -465,6 +465,7 @@ fn apply_zcl_records(device: &mut Device, endpoint: Option<u8>, cluster_id: u16,
             attr,
             conv,
             manufacturer: code,
+            ty,
             ..
         } = feature.source.clone()
         else {
@@ -486,6 +487,16 @@ fn apply_zcl_records(device: &mut Device, endpoint: Option<u8>, cluster_id: u16,
         for record in records.iter().filter(|r| r.id == attr) {
             let decoded = match &record.value {
                 Some(Value::Str(text)) => conv.decode_text(text),
+                Some(Value::Float(raw)) if ty == types::FLOAT32 => {
+                    match conv {
+                        devices::Conv::Number { divisor, .. } => {
+                            let value = raw / divisor;
+                            value.is_finite().then(|| json!(value))
+                        }
+                        _ => None,
+                    }
+                }
+                _ if ty == types::FLOAT32 => None,
                 Some(value) => value.as_i64().and_then(|raw| match conv {
                     devices::Conv::Meter { scale, .. } => scale.decode(device, endpoint?, cluster, raw).map(|value| json!(value)),
                     _ => feature.decode_int(raw),
@@ -3934,14 +3945,14 @@ mod tests {
                     let mut configs = Vec::new();
                     for feature in features.iter() {
                         if let Source::Attr { cluster: attr_cluster, attr, ty, ref conv, report: Some(report), .. } = feature.source
-                            && attr_cluster == cluster && let devices::Conv::Meter { .. } = conv
+                            && attr_cluster == cluster && (ty == types::FLOAT32 || matches!(conv, devices::Conv::Meter { .. }))
                         {
                             let change = devices::meter::report_change(&device, fixture.endpoint, cluster, ty, conv, report.change)
                                 .context("unable to encode scaled reporting threshold")?;
                             configs.push(ReportConfig { attribute:attr, ty, min_interval:report.min, max_interval:report.max, reportable_change:change });
                         }
                     }
-                    anyhow::ensure!(!configs.is_empty(), "missing meter reporting configuration");
+                    anyhow::ensure!(!configs.is_empty(), "missing reporting configuration");
                     frames.push(json!({"endpoint":fixture.endpoint,"frame_type":0,"cluster":cluster,
                         "command":zcl::cmd::CONFIGURE_REPORTING,"manufacturer":null,"payload":zcl::configure_reporting_payload(&configs)}));
                 } else if fixture.light {

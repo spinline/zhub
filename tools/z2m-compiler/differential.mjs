@@ -45,11 +45,12 @@ if (built.converter !== provenance.converter || built.herdsman !== provenance.he
 const fixtures = [];
 function attribute(model, cluster, attr, type, values, manufacturer, extra={}) {
   for (const value of values) {
-    const wire = Buffer.alloc([0x19,0x21,0x29].includes(type) ? 8 : 7);
+    const wire = Buffer.alloc(type === 0x39 ? 10 : [0x19,0x21,0x29].includes(type) ? 8 : 7);
     wire.set([0x18, 1, 0x0a]);
     wire.writeUInt16LE(attr, 3);
     wire[5] = type;
-    if (type === 0x29) wire.writeInt16LE(value, 6);
+    if (type === 0x39) wire.writeFloatLE(value, 6);
+    else if (type === 0x29) wire.writeInt16LE(value, 6);
     else if (type === 0x21 || type === 0x19) wire.writeUInt16LE(value, 6);
     else wire[6] = value;
     fixtures.push({ name: `${model}/${cluster}/${attr}/${value}`, model, manufacturer, cluster, data: [...wire], ...extra });
@@ -224,6 +225,25 @@ for (const profile of catalogColors) {
   }
 }
 
+const physicalRangeVendors = new Set();
+const physicalRangeProfiles = entries.filter(profile => {
+  if (!profile.extends?.some(item => item.type === "light" && item.color_temp && item.color_temp.min === undefined)
+      || physicalRangeVendors.has(profile.vendor)) return false;
+  physicalRangeVendors.add(profile.vendor);
+  return true;
+}).slice(0, 5);
+for (const {model, manufacturer} of physicalRangeProfiles) {
+  attribute(model,0x0300,7,0x21,[250,370],manufacturer,{feature:"color_temp",generated:true});
+}
+
+const floatProfiles = entries.filter(profile => profile.features?.some(feature => feature.zcl?.data_type === 0x39));
+for (const {model, manufacturer, features} of floatProfiles) {
+  for (const {key, zcl} of features.filter(feature => feature.zcl?.data_type === 0x39)) {
+    attribute(model,zcl.cluster,zcl.attribute,0x39,[0,0.00042,0.0012345],manufacturer,
+      {feature:key,endpoint:zcl.endpoint,generated:true});
+  }
+}
+
 const seriesAttrs = new Map();
 const seriesState = new Map();
 const endpointReference = () => reference.prepareDefinition({model:endpointModel,vendor:"Test",description:"Endpoint fixture",
@@ -342,6 +362,15 @@ for (const {model,manufacturer,extends:extensions} of generatedMeters) {
   }
 }
 
+for (const {model, manufacturer, features} of floatProfiles) {
+  const clusters = [...new Set([0,1,3,...features.flatMap(feature => feature.zcl ? [feature.zcl.cluster] : [])])];
+  for (const feature of features.filter(feature => feature.zcl?.data_type === 0x39 && feature.zcl.report)) {
+    outbound.push({name:`${model}/float-reporting/${feature.key}`,model,manufacturer,
+      endpoint:feature.zcl.endpoint ?? 1,clusters,message:{},light:false,generated:true,
+      reporting:{},reporting_cluster:feature.zcl.cluster});
+  }
+}
+
 for (const cap of colorCases) {
   const {model, hs, apply_red_fix}=cap;
   commandCases(model,[6,8,0x0300],[
@@ -440,7 +469,14 @@ if (generatedHue) {
 for (const fixture of outbound) {
   const profile = catalogColors.find(profile=>profile.model===fixture.model && profile.manufacturer===fixture.manufacturer);
   const config = profile?.extends.find(item=>item.type==="light")?.color_temp;
-  if (config) fixture.color_range=[config.min,config.max];
+  if (config?.min !== undefined) fixture.color_range=[config.min,config.max];
+}
+
+for (const {model, manufacturer} of physicalRangeProfiles) {
+  for (const message of [{color_temp:120},{color_temp:535,transition:1.2},{color_temp:575},{color_temp_percent:100}]) {
+    outbound.push({name:`${model}/physical-range/${JSON.stringify(message)}`,model,manufacturer,clusters:[6,8,0x0300],
+      message,light:true,generated:true,endpoint:11,color_range:[140,550]});
+  }
 }
 
 function framesOnly(result) {

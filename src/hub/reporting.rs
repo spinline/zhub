@@ -112,7 +112,7 @@ pub(super) fn reporting_fields(
             _ => Some(1.0),
         }).flatten();
         Some(json!({
-            "key": feature.key, "label": feature.label, "endpoint": endpoint, "scale": scale, "kind": feature.kind,
+            "key": feature.key, "label": feature.label, "endpoint": endpoint, "scale": scale, "kind": feature.kind, "float_change": ty == types::FLOAT32,
             "configuration": device.active_reporting.get(feature.key.as_str()),
             "initial": device.initial_reporting.get(feature.key.as_str()),
             "pending": pending.and_then(|entries| entries.get(&format!("{REPORTING_WRITE_PREFIX}{}", feature.key)))
@@ -404,7 +404,7 @@ impl Hub {
         {
             bail!("maximum interval must be at least the minimum interval");
         }
-        if config.reportable_change > zcl::max_reportable_change(ty) {
+        if !zcl::valid_reportable_change(ty, config.reportable_change) {
             bail!("reportable change is out of range for this attribute");
         }
         let write = ReportingWrite {

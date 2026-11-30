@@ -99,6 +99,14 @@ pub const fn color_temp_startup(min: f64, max: f64, presets: &'static [Preset]) 
     .presets(presets)
 }
 
+/// An omitted catalog range uses the lamp's physical limits.
+pub(super) fn use_reported_color_temp_range(feature: &mut Feature) {
+    let Kind::Numeric { min, max, range_keys, .. } = &mut feature.kind else { return };
+    *min = None;
+    *max = None;
+    *range_keys = Some((Shared::Static("color_temp_min"), Shared::Static("color_temp_max")));
+}
+
 pub const COLOR_TEMP_MIN: Feature = Feature::new(
     "color_temp_min",
     "Coldest color temperature",

@@ -550,6 +550,12 @@ impl Feature {
             return (*min, *max);
         };
         let reported = |key| device.state.get(key).and_then(Json::as_f64);
+        if min.is_none() && max.is_none() && min_key.as_str() == "color_temp_min" {
+            let valid = |key| reported(key).filter(|value| (1.0..=65_279.0).contains(value));
+            let low = valid(min_key.as_str()).unwrap_or(150.0);
+            let high = valid(max_key.as_str()).unwrap_or(500.0);
+            return if low <= high { (Some(low), Some(high)) } else { (Some(150.0), Some(500.0)) };
+        }
         let narrowed_min = match (*min, reported(min_key.as_str())) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (a, b) => a.or(b),

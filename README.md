@@ -72,7 +72,7 @@ support; zhub trades that for a footprint that fits on a router.
 | Zigbee stack | [Ziggurat](https://github.com/zigpy/ziggurat) on the host; the dongle is only a radio | [zigbee-herdsman](https://github.com/Koenkk/zigbee-herdsman); the stack runs on the adapter |
 | Adapter firmware | OpenThread RCP (Spinel) on Silicon Labs EFR32, e.g. SONOFF ZBDongle-E | EmberZNet (Silicon Labs), Z-Stack (Texas Instruments), deCONZ (Dresden Elektronik); ZiGate, ZBOSS |
 | Network data | Kept by the host (`state.json`): reflashing or replacing the dongle needs no re-pairing | Kept on the adapter; backup and restore when changing adapters |
-| Supported devices | **1,961 profiles** in the [installable catalog](#generated-device-catalogs), including 1,869 automatically converted profiles and 92 maintained Tuya profiles. Zhub also includes built-in definitions and generic support for standard Zigbee clusters. | [Current Zigbee2MQTT device list](https://www.zigbee2mqtt.io/supported-devices/) |
+| Supported devices | **2,142 profiles** in the [generated catalog build](#generated-device-catalogs), including 2,050 automatically converted profiles and 92 maintained Tuya profiles. Zhub also includes built-in definitions and generic support for standard Zigbee clusters. | [Current Zigbee2MQTT device list](https://www.zigbee2mqtt.io/supported-devices/) |
 | Web UI | Built in | Built in (separate frontend package) |
 | MQTT | Optional; Zigbee2MQTT topics, payloads and Home Assistant discovery | Required; the main interface |
 | Matter | Built-in bridge (optional build feature) | Not built in |
@@ -389,13 +389,16 @@ coverage varies by model.
 
 ## Generated device catalogs
 
-The current catalog build contains **1,961 profiles**, including 1,869 automatically
-converted Zigbee2MQTT profiles and 92 maintained Tuya profiles. This package
-requires Zhub **0.1.7** or later. Standard color profiles retain the active color
+The compiler produces **2,142 profiles**, including 2,050 automatically
+converted Zigbee2MQTT profiles and 92 maintained Tuya profiles. Catalogs with
+device-reported color temperature ranges require a Zhub build that advertises
+the `physical_color_temp_range_v1` capability. The generated CO₂ profiles use
+the `float_measurements_v1` capability to convert reports to ppm and preserve
+floating-point reporting thresholds. Standard color profiles retain the active color
 mode and merge split X/Y reports. Matching white-label fingerprints can change
 the display model and vendor while keeping the original Zigbee identity.
 
-The build passed 186 incoming and 245 outgoing comparisons against the
+The build passed 214 incoming and 279 outgoing comparisons against the
 [upstream converters](https://github.com/Koenkk/zigbee-herdsman-converters/tree/0d298966f58bc0701657e3b369582c948f9ea6f3).
 These tests cover selected behavior using simulated Zigbee frames. Automatic
 conversion includes Philips On/Off plugs, Hue light wrappers with supported
@@ -406,7 +409,9 @@ can leave the light frozen. It also supports IKEA temperature-via-XY variants.
 Philips2 atomic control can be opted into for directly addressed Hue lights
 that advertise the Philips2 cluster. The Philips extension supports Gradient
 colors, styles, fades, named scenes and vendor-specific startup commands.
-Definitions with unresolved temperature bounds or custom converter behavior
+Standard lights without a fixed color-temperature range read their physical
+limits from the Color Control cluster. Until valid limits are available, Zhub
+uses the 150–500 mired fallback. Definitions with unresolved converter logic
 remain outside the generated catalog.
 
 Zhub starts with the catalog already on disk. On a fresh installation it

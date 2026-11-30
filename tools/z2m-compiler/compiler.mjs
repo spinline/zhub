@@ -257,6 +257,13 @@ function main([action, ...args]) {
     ({path: relative(checkout, path), text: readFileSync(path, "utf8")}));
   const result = compile(sources, manual.flat());
   const profiles = [...manual[0], ...result.profiles];
+  if (profiles.some(profile => profile.extends?.some(extension =>
+    extension.type === "light" && extension.color_temp && extension.color_temp.min === undefined))) {
+    metadata.compatibility.required_capabilities.push("physical_color_temp_range_v1");
+  }
+  if (profiles.some(profile => profile.features?.some(feature => feature.zcl?.data_type === 0x39))) {
+    metadata.compatibility.required_capabilities.push("float_measurements_v1");
+  }
   const binary = pack(profiles, metadata);
   mkdirSync(output, {recursive: true});
   writeFileSync(join(output, "device-catalog.zpc"), binary);

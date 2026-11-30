@@ -13,7 +13,7 @@ function check(ok, reason) {
 }
 
 const clusters = {
-  msCO2: [0x040d, {}],
+  msCO2: [0x040d, { measuredValue: [0, 0x39] }],
   genAnalogInput: [0x000c, {}],
   msIlluminanceMeasurement: [0x0400, { measuredValue: [0, 0x21] }],
   msTemperatureMeasurement: [0x0402, { measuredValue: [0, 0x29] }],
@@ -26,6 +26,8 @@ const clusters = {
 };
 const measurementReport = { min: 10, max: 3600, change: 100 };
 const presets = {
+  co2: { name: "co2", label: "CO2", cluster: "msCO2", attribute: "measuredValue", description: "Measured value",
+    unit: "ppm", scale: 0.000001, reporting: { min: 10, max: 3600, change: 0.00005 } },
   temperature: { name: "temperature", cluster: "msTemperatureMeasurement", attribute: "measuredValue", description: "Measured temperature value", unit: "°C", scale: 100, reporting: measurementReport },
   humidity: { name: "humidity", cluster: "msRelativeHumidity", attribute: "measuredValue", description: "Measured relative humidity", unit: "%", scale: 100, reporting: measurementReport },
   pressure: { name: "pressure", cluster: "msPressureMeasurement", attribute: "measuredValue", description: "The measured atmospheric pressure", unit: "hPa", reporting: { ...measurementReport, change: 5 } },
@@ -37,14 +39,21 @@ const reportTimes = {
   "1_HOUR": 3600, "4_HOURS": 14400,
 };
 
-function reporting(report) {
+function reporting(report, float = false) {
   if (!report) return undefined;
   const seconds = value => typeof value === "number" ? value : reportTimes[value];
   const min = seconds(report.min), max = seconds(report.max);
   check(Number.isInteger(min) && Number.isInteger(max) && min >= 0 && max >= min &&
-    max <= 65535 && Number.isSafeInteger(report.change) && report.change >= 0 &&
+    max <= 65535 && (float ? Number.isFinite(Math.fround(report.change)) : Number.isSafeInteger(report.change)) &&
+    typeof report.change === "number" && report.change >= 0 &&
     Object.keys(report).every(key => ["min", "max", "change"].includes(key)), "unsupported reporting parameters");
-  return { min, max, change: report.change };
+  let change = report.change;
+  if (float) {
+    const bytes = Buffer.alloc(4);
+    bytes.writeFloatLE(change);
+    change = bytes.readUInt32LE();
+  }
+  return { min, max, change };
 }
 
 function batteryFeatures(args) {
@@ -145,12 +154,18 @@ function lightExtend(args) {
     if (configureReporting) result.color_report={min:10,max:65000,change:1};
   }
   if (colorTemp !== undefined) {
-    check(colorTemp && Object.keys(colorTemp).every(key => ["range","startup"].includes(key))
-      && (colorTemp.startup === undefined || typeof colorTemp.startup === "boolean") && Array.isArray(colorTemp.range) && colorTemp.range.length === 2,
-      "light color temperature needs a literal bounded range");
-    const [min,max] = colorTemp.range;
-    check(Number.isInteger(min) && Number.isInteger(max) && min > 0 && min <= max && max <= 0xfeff,
-      "invalid color temperature range");
+    check(colorTemp && typeof colorTemp === "object" && !Array.isArray(colorTemp) &&
+      Object.keys(colorTemp).every(key => ["range","startup"].includes(key)) &&
+      (colorTemp.startup === undefined || typeof colorTemp.startup === "boolean"),
+      "unsupported color temperature options");
+    const range = colorTemp.range;
+    let min, max;
+    if (range !== undefined) {
+      check(Array.isArray(range) && range.length === 2, "light color temperature needs a literal bounded range");
+      [min,max] = range;
+      check(Number.isInteger(min) && Number.isInteger(max) && min > 0 && min <= max && max <= 0xfeff,
+        "invalid color temperature range");
+    }
     result.color_temp = {min,max,startup:colorTemp.startup ?? true,report:configureReporting ? {min:10,max:65000,change:1} : undefined};
   }
   return result;
@@ -287,6 +302,7 @@ export function standardProfile(definition, aliases, constants) {
         "IKEA light wrapper requires custom level configuration");
       const {viaColor, ...colorTempOptions} = typeof colorTemp === "object" && colorTemp !== null ? colorTemp : {};
       check(viaColor === undefined || (viaColor === true && rest.color === true), "invalid IKEA viaColor configuration");
+      check(!viaColor || Array.isArray(colorTempOptions.range), "IKEA viaColor requires a literal color temperature range");
       ikeaViaColor = viaColor === true;
       check(ota === undefined || ota === true, "conflicting IKEA OTA policy");
       check(!ikeaRestore, "duplicate IKEA light wrapper");
@@ -360,7 +376,10 @@ export function standardProfile(definition, aliases, constants) {
     const access = args.access ?? "ALL";
     check(["STATE", "STATE_GET", "STATE_SET", "ALL"].includes(access), "unsupported access flags");
     const writable = ["STATE_SET", "ALL"].includes(access);
-    const zcl = { cluster: cluster[0], attribute: attribute[0], data_type: attribute[1], manufacturer, report: reporting(args.reporting) };
+    const float = attribute[1] === 0x39;
+    check(!float || (!writable && extensionName !== "enumLookup" && extensionName !== "binary"),
+      "float attributes must be read-only numeric measurements");
+    const zcl = { cluster: cluster[0], attribute: attribute[0], data_type: attribute[1], manufacturer, report: reporting(args.reporting, float) };
     const place = args.entityCategory ?? (writable ? "config" : "card");
     check(["card", "config", "diagnostic"].includes(place), "unsupported entity category");
     let kind, mqtt_on_off;

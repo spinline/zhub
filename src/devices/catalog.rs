@@ -83,7 +83,7 @@ impl Compatibility {
         let minimum = version(&self.minimum_zhub_version).context("invalid minimum Zhub version")?;
         ensure!(minimum <= version(env!("CARGO_PKG_VERSION")).expect("numeric Zhub version"),
             "catalog requires Zhub {}", self.minimum_zhub_version);
-        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1" | "standard_color_v1" | "zigbee_ota_v1" | "ikea_light_v1" | "ikea_via_color_v1" | "philips_light_v1")),
+        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1" | "standard_color_v1" | "zigbee_ota_v1" | "ikea_light_v1" | "ikea_via_color_v1" | "philips_light_v1" | "physical_color_temp_range_v1" | "float_measurements_v1")),
             "catalog requires an unsupported capability");
         Ok(())
     }
@@ -460,9 +460,16 @@ impl Field {
                         | types::ENUM8
                         | types::BITMAP8
                         | types::BITMAP16
+                        | types::FLOAT32
                 ),
                 "unsupported ZCL field type"
             );
+            if zcl.data_type == types::FLOAT32 {
+                ensure!(!self.writable && matches!(self.kind, FieldKind::Number { invalid: None, .. }),
+                    "float cluster attributes must be read-only numeric measurements");
+                ensure!(zcl.report.is_none_or(|report| crate::zcl::valid_reportable_change(zcl.data_type, report.change)),
+                    "invalid float reporting threshold");
+            }
             ensure!(
                 !zcl.on_off_command || (self.writable && self.key == "on" && zcl.cluster == 6 && zcl.attribute == 0
                     && zcl.data_type == types::BOOL && zcl.manufacturer.is_none()
@@ -1164,8 +1171,11 @@ impl Profile {
             if feature.access != super::Access::ReadWrite { continue; }
             let samples = match &feature.kind {
                 Kind::Binary => vec![serde_json::json!(false), serde_json::json!(true)],
-                Kind::Numeric { min, max, .. } => vec![serde_json::json!(min.or(*max).unwrap_or(0.0)),
-                    serde_json::json!(max.or(*min).unwrap_or(0.0))],
+                Kind::Numeric { .. } => {
+                    let (min, max) = feature.range(&device);
+                    vec![serde_json::json!(min.or(max).unwrap_or(0.0)),
+                        serde_json::json!(max.or(min).unwrap_or(0.0))]
+                }
                 Kind::Enum { values } => values.iter().map(|v| serde_json::json!(v)).collect(),
                 _ => continue,
             };

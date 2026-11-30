@@ -53,6 +53,7 @@ pub mod types {
     pub const INT16: u8 = 0x29;
     pub const INT32: u8 = 0x2B;
     pub const ENUM8: u8 = 0x30;
+    pub const FLOAT32: u8 = 0x39;
     pub const ENUM16: u8 = 0x31;
     pub const UTC_TIME: u8 = 0xE2;
     pub const EUI64: u8 = 0xF0;
@@ -336,6 +337,17 @@ pub fn max_reportable_change(ty: u8) -> u64 {
     u64::MAX.checked_shr((64 - bits) as u32).unwrap_or(0)
 }
 
+/// Reporting stores the raw wire bytes; reject non-finite and negative float thresholds.
+pub fn valid_reportable_change(ty: u8, raw: u64) -> bool {
+    if ty == types::FLOAT32 {
+        return u32::try_from(raw).is_ok_and(|bits| {
+            let value = f32::from_bits(bits);
+            value.is_finite() && value >= 0.0
+        });
+    }
+    raw <= max_reportable_change(ty)
+}
+
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReportingResponse {
@@ -437,6 +449,17 @@ pub fn all_success(payload: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn float_reporting_threshold_accepts_only_finite_nonnegative_wire_values() {
+        let valid = |bits| valid_reportable_change(types::FLOAT32, bits);
+        assert!(valid(0));
+        assert!(valid(u64::from(0.00005_f32.to_bits())));
+        assert!(!valid(u64::from(f32::NAN.to_bits())));
+        assert!(!valid(u64::from(f32::INFINITY.to_bits())));
+        assert!(!valid(u64::from((-0.01_f32).to_bits())));
+        assert!(!valid(u64::from(u32::MAX) + 1));
+    }
 
     #[test]
     fn reads_reporting_intervals_and_attribute_status() {

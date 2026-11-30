@@ -84,6 +84,22 @@ test("combines literal light option spreads without guessing RGB behavior", () =
   assert.match(result.definitions[1].reason, /unsupported color option/);
 });
 
+test("imports missing physical color limits while rejecting invalid explicit limits", () => {
+  const result = compile(definitions(`
+    import * as m from "./modernExtend";
+    const definitions = [
+      {zigbeeModel:["DYNAMIC"], model:"Dynamic", vendor:"Test", description:"Light",
+        extend:[m.light({colorTemp:{range:undefined,startup:false}})]},
+      {zigbeeModel:["BAD-RANGE"], model:"Bad", vendor:"Test", description:"Light",
+        extend:[m.light({colorTemp:{range:[500,150]}})]},
+    ];
+  `), []);
+  assert.equal(result.profiles.length, 1);
+  const {min,max,startup} = result.profiles[0].extends[0].color_temp;
+  assert.deepEqual([min,max,startup], [undefined,undefined,false]);
+  assert.match(result.definitions.find(row=>row.model==="BAD-RANGE").reason, /invalid color temperature range/);
+});
+
 test("resolves nested static helpers and constants while rejecting dynamic mutation", () => {
   const source = `
     import * as m from "./modernExtend";

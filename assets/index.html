@@ -643,6 +643,12 @@ function range(f, d) {
   let min = k.min, max = k.max;
   if (k.range_keys) {
     const [lo, hi] = k.range_keys;
+    if (min == null && max == null && lo === "color_temp_min") {
+      const valid = (v, fallback) => typeof v === "number" && v >= 1 && v <= 65279 ? v : fallback;
+      min = valid(d.state[lo], 150);
+      max = valid(d.state[hi], 500);
+      return min <= max ? [min, max, k.step ?? 1] : [150, 500, k.step ?? 1];
+    }
     if (d.state[lo] != null) min = min == null ? d.state[lo] : Math.max(min, d.state[lo]);
     if (d.state[hi] != null) max = max == null ? d.state[hi] : Math.min(max, d.state[hi]);
   }
@@ -1423,7 +1429,8 @@ function reportingTab(d) {
     const show = () => {
       const field = { ...fields.find(f => f.key === select.value), ...current.reporting_fields?.find(f => f.key === select.value) };
       const min = number(0, 65535), max = number(0, 65535);
-      const change = field.scale == null ? null : number(0, Number.MAX_SAFE_INTEGER, 1 / field.scale);
+      const change = field.scale == null ? null : number(0, Number.MAX_SAFE_INTEGER, field.float_change ? "any" : 1 / field.scale);
+      const changeBytes = field.float_change ? new DataView(new ArrayBuffer(4)) : null;
       const unit = field.kind.unit;
       const save = el("button", { type: "submit", className: "primary", textContent: "Save" });
       const reset = el("button", { type: "button", textContent: field.initial ? "Restore initial settings" : "Restore defaults" });
@@ -1437,7 +1444,14 @@ function reportingTab(d) {
       const setValues = config => {
         min.value = config.minimum_report_interval;
         max.value = config.maximum_report_interval;
-        if (change) change.value = config.reportable_change / field.scale;
+        if (change) {
+          let raw = config.reportable_change;
+          if (changeBytes) {
+            changeBytes.setUint32(0, raw);
+            raw = changeBytes.getFloat32(0);
+          }
+          change.value = Number.isFinite(raw) ? (changeBytes ? Number((raw / field.scale).toPrecision(7)) : raw / field.scale) : "";
+        }
       };
       const pendingText = "Waiting for the device to wake up…";
       let waitingForRead = false, sawPendingRead = false, edited = false;
@@ -1499,10 +1513,17 @@ function reportingTab(d) {
       reset.onclick = () => perform(() => api(path, { key: field.key, configuration: null }), "Restoring…", "Settings restored");
       form.onsubmit = event => {
         event.preventDefault();
+        let threshold = change ? change.valueAsNumber * field.scale : 0;
+        if (changeBytes) {
+          changeBytes.setFloat32(0, threshold);
+          threshold = changeBytes.getUint32(0);
+        } else {
+          threshold = Math.round(threshold);
+        }
         const configuration = {
           minimum_report_interval: min.valueAsNumber,
           maximum_report_interval: max.valueAsNumber,
-          reportable_change: change ? Math.round(change.valueAsNumber * field.scale) : 0,
+          reportable_change: threshold,
         };
         perform(() => api(path, { key: field.key, configuration }), "Saving…", "Settings saved");
       };

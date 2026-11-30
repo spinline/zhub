@@ -114,8 +114,8 @@ impl ZoneFlag {
 pub(super) struct ColorTemperature {
     #[serde(default)]
     startup: bool,
-    min: u16,
-    max: u16,
+    min: Option<u16>,
+    max: Option<u16>,
     report: Option<Report>,
 }
 
@@ -227,21 +227,25 @@ impl NativeExtend {
                             common::number(1.0,None), Write::Attribute,None)));
                 }
                 if let Some(config) = color_temp {
+                    let min = config.min.unwrap_or(150).into();
+                    let max = config.max.unwrap_or(500).into();
+                    let use_device_range = |mut feature: Feature| {
+                        if config.min.is_none() {
+                            super::common::use_reported_color_temp_range(&mut feature);
+                        }
+                        feature
+                    };
                     if config.startup {
                         const PREVIOUS: &[Preset] = &[Preset {
                             name: "previous",
                             raw: 65535,
                             description: "Use previous value",
                         }];
-                        features.push(common::color_temp_startup(
-                            config.min.into(),
-                            config.max.into(),
-                            PREVIOUS,
-                        ));
+                        features.push(use_device_range(common::color_temp_startup(min, max, PREVIOUS)));
                     }
                     features.extend([
                         configure_report(
-                            common::color_temp(config.min.into(), config.max.into(), &[]),
+                            use_device_range(common::color_temp(min, max, &[])),
                             config.report,
                         ),
                         common::COLOR_TEMP_MIN,
@@ -458,7 +462,11 @@ impl NativeExtend {
             );
             if let Some(config) = color_temp {
                 ensure!(
-                    config.min > 0 && config.min <= config.max && config.max <= 0xfeff,
+                    match (config.min, config.max) {
+                        (None, None) => true,
+                        (Some(min), Some(max)) => min > 0 && min <= max && max <= 0xfeff,
+                        _ => false,
+                    },
                     "invalid color temperature limits"
                 );
             }
