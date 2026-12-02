@@ -631,7 +631,7 @@ struct SetBody {
 
 /// The UI's light controls as Zigbee2MQTT's commands, so they follow the same rules
 /// (transition option, brightness 0 turns off) as MQTT tools
-fn as_light_command(key: &str, value: &serde_json::Value) -> Option<serde_json::Map<String, serde_json::Value>> {
+pub(crate) fn as_light_command(key: &str, value: &serde_json::Value) -> Option<serde_json::Map<String, serde_json::Value>> {
     let (k, v) = match key {
         "on" => ("state", json!(if value.as_bool()? { "ON" } else { "OFF" })),
         "level" => ("brightness", value.clone()),
@@ -649,6 +649,12 @@ async fn set(State(hub): State<Arc<Hub>>, Path(ieee): Path<String>, Json(body): 
     }
     let pending = hub.set(&ieee, &body.key, body.value).await?;
     Ok(Json(json!({ "ok": true, "pending": pending })))
+}
+
+#[cfg(test)]
+pub(crate) async fn test_set_level(hub: Arc<Hub>, ieee: &str, value: serde_json::Value) -> anyhow::Result<()> {
+    set(State(hub), Path(ieee.to_owned()), Json(SetBody { key: "level".into(), value }))
+        .await.map(drop).map_err(|_| anyhow::anyhow!("Web UI rejected fixture level"))
 }
 
 #[derive(Deserialize)]

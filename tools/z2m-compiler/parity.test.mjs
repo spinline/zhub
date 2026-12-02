@@ -2,7 +2,7 @@ import { compareSetup } from "./parity-setup.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { normalizeExposes, compareExposes } from "./parity-schema.mjs";
-import { assessBehavior, markdown, summarize } from "./parity-report.mjs";
+import { assessBehavior, brightnessContractComplete, markdown, summarize } from "./parity-report.mjs";
 
 test("normalizes documented MQTT aliases without removing access or range differences", () => {
   const reference = normalizeExposes([{type:"light",features:[
@@ -106,4 +106,26 @@ test("complete uint8 state coverage requires both messages, one producer and all
   l1[255].status = "unverified";
   l1[255].observed_properties = [];
   assert.equal(states(assessBehavior(row,l1,[])).brightness_l1,"unverified");
+});
+
+test("brightness coverage requires both complete state domains, restored levels and rejection cases", () => {
+  const checks = [];
+  const add = (brightness_case,status="matched")=>checks.push({domain:"brightness_contract",brightness_case,status});
+  for (const initial of ["on","off"]) {
+    for (let value=0; value<256; value++) add(`${initial}/${value}`);
+    for (const variant of ["declared-min","preserve-zero","preserve","force-on-zero","force-off",
+      "force-off-fade","toggle","zero-transition","fractional","max-transition","percent"])
+      add(`${initial}/${variant}`);
+  }
+  for (const name of ["option","restore","fixed-on-level"]) add(name);
+  for (const name of ["negative-level","level-overflow","non-numeric","negative-transition","transition-overflow"])
+    add(name,"matched_rejection");
+  assert.equal(brightnessContractComplete(checks),true);
+  assert.equal(brightnessContractComplete(checks.filter(test=>test.brightness_case !== "off/255")),false);
+  const restore = checks.find(test=>test.brightness_case === "restore");
+  restore.status = "unverified";
+  assert.equal(brightnessContractComplete(checks),false);
+  restore.status = "matched";
+  checks.at(-1).status = "matched";
+  assert.equal(brightnessContractComplete(checks),false);
 });

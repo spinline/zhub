@@ -1469,7 +1469,7 @@ static IKEA_COMMANDS: [tokio::sync::Mutex<()>; 32] = [const { tokio::sync::Mutex
 static LIGHT_MEMORY: LazyLock<Mutex<HashMap<String, z2m_light::Memory>>> = LazyLock::new(Default::default);
 
 /// What the light converters know of a device or group; `None` without on/off
-fn light_target(views: &[&DeviceView]) -> Option<z2m_light::Target> {
+pub(crate) fn light_target(views: &[&DeviceView], group: bool) -> Option<z2m_light::Target> {
     let with = |key: &str| views.iter().filter(|v| v.features.iter().any(|f| f.key == key)).copied().collect::<Vec<_>>();
     let switches = views.iter().copied().filter(|view| view.features.iter().any(|feature|
         feature.key == "on" && matches!(feature.source, Source::Attr { write: crate::devices::Write::OnOff, .. })
@@ -1491,6 +1491,16 @@ fn light_target(views: &[&DeviceView]) -> Option<z2m_light::Target> {
         .unwrap_or_default();
     Some(z2m_light::Target {
         on,
+        ikea_light: views.iter().any(|view| {
+            view.device.manufacturer.as_deref().is_some_and(|manufacturer| manufacturer.eq_ignore_ascii_case("IKEA of Sweden"))
+                || view.definition.as_ref().is_some_and(|definition| definition.vendor.eq_ignore_ascii_case("IKEA"))
+        }),
+        on_level: match views {
+            [view] if !group => view.device.state.get("on_level").and_then(Json::as_f64)
+                .filter(|level| (1.0..=254.0).contains(level) && level.fract() == 0.0)
+                .map(|level| level as u8),
+            _ => None,
+        },
         ikea_via_color: !views.is_empty() && views.iter().all(|view| crate::devices::catalog::ikea_via_color(&view.device)),
         ikea_unfreeze: views.iter().any(|view| crate::devices::catalog::ikea_unfreeze(&view.device)),
         suppress_off_transition: views.iter().any(|view| crate::devices::catalog::suppress_off_transition(&view.device)),
@@ -1504,7 +1514,7 @@ fn light_target(views: &[&DeviceView]) -> Option<z2m_light::Target> {
         turns_off_at_brightness1: !levels.is_empty() && levels.iter().all(|v| range(v, "level").0 == Some(2.0)),
         // A device's own option; groups have none
         transition: match views {
-            [v] => v.device.options.get("transition").and_then(Json::as_f64),
+            [v] if !group => v.device.options.get("transition").and_then(Json::as_f64),
             _ => None,
         },
     })
@@ -1641,7 +1651,7 @@ pub async fn apply_to(hub: &Arc<Hub>, destination: ControlTarget<'_>, mut comman
     let philips_extras = target.filter(|view| crate::devices::philips::can_use_native_light(&view.device))
         .map(|view| (view, crate::devices::philips::PHILIPS2_KEYS.iter().filter_map(|key|
             command.remove(*key).map(|value| ((*key).to_owned(), value))).collect::<Map<String,Json>>()));
-    let light = light_target(&members).filter(|target| command.keys().any(|k| z2m_light::KEYS.contains(&k.as_str()))
+    let light = light_target(&members, group.is_some()).filter(|target| command.keys().any(|k| z2m_light::KEYS.contains(&k.as_str()))
         || (target.color.enabled() && target.color.effects && command.contains_key("effect")));
     let _ikea_guard = if light.as_ref().is_some_and(|target| target.ikea_unfreeze) {
         use std::hash::{Hash, Hasher};

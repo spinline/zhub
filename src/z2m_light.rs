@@ -5,9 +5,8 @@
 //! order of Zigbee2MQTT's publish extension.
 //!
 //! `plan` is pure: it turns one message into ZCL commands (and reads) and the state the
-//! converters report, so the behavior is fixed by tests. Where Zigbee2MQTT reads the
-//! light's OnLevel before restoring a level, the plan takes OnLevel as "previous", the
-//! ZCL default and what Hue lights have.
+//! converters report. The light snapshot supplies the last known OnLevel and
+//! the converter memory supplies the level before fading out.
 
 use anyhow::{Result, bail};
 use serde_json::{Map, Value as Json, json};
@@ -52,6 +51,8 @@ pub struct Target {
     pub color: crate::light_color::Capabilities,
     pub suppress_off_transition: bool,
     pub ikea_unfreeze: bool,
+    pub ikea_light: bool,
+    pub on_level: Option<u8>,
     pub ikea_via_color: bool,
     pub color_temp_min: Option<f64>,
     pub color_temp_max: Option<f64>,
@@ -151,6 +152,17 @@ fn transition(message: &Map<String, Json>, target: &Target) -> Result<(f64, bool
     }
 }
 
+fn transition_wire(tenths: f64) -> Result<u16> {
+    anyhow::ensure!((0.0..=f64::from(u16::MAX)).contains(&tenths),
+        "transition: time is outside the Zigbee 16-bit range");
+    Ok(tenths as u16)
+}
+
+pub(crate) fn move_to_level_payload(level: u8, transition: u16, options: [u8; 2]) -> Vec<u8> {
+    let [low, high] = transition.to_le_bytes();
+    vec![level, low, high, options[0], options[1]]
+}
+
 /// Plans a message the way Zigbee2MQTT's converters would run it
 pub fn plan(message: &Map<String, Json>, target: &Target, memory: &Memory) -> Plan {
     let mut plan = Plan {
@@ -201,7 +213,12 @@ pub fn plan(message: &Map<String, Json>, target: &Target, memory: &Memory) -> Pl
     }
     let main = on_off_part.then(|| {
         let result = if target.has_level {
-            onoff_brightness(message, target, &mut plan.memory)
+            let mut next = memory.clone();
+            let result = onoff_brightness(message, target, &mut next);
+            if result.is_ok() {
+                plan.memory = next;
+            }
+            result
         } else {
             on_off(message, target)
         };
@@ -269,7 +286,14 @@ pub(crate) fn on_off(message: &Map<String, Json>, target: &Target) -> Result<Par
 
 /// `light_onoff_brightness`
 fn onoff_brightness(message: &Map<String, Json>, target: &Target, memory: &mut Memory) -> Result<Part> {
-    let (transition_time, transition_specified) = transition(message, target)?;
+    // An IKEA bulb can skip the level change if it receives two transitions at once.
+    let (transition_time, transition_specified) = if target.ikea_light &&
+        ["color","color_temp"].iter().any(|key| message.get(*key).is_some_and(|value| !value.is_null()))
+    {
+        (0.0, false)
+    } else {
+        transition(message, target)?
+    };
     // JSON null asks to keep the state: Move to Level without On/Off
     let state_null = message.get("state").is_some_and(Json::is_null);
     let mut state: Option<String> = match message.get("state") {
@@ -297,7 +321,7 @@ fn onoff_brightness(message: &Map<String, Json>, target: &Target, memory: &mut M
     {
         bail!("State value of message: '{s}' invalid, must be 'ON', 'OFF' or 'TOGGLE'");
     }
-    if state.is_none() && !state_null && brightness.is_none() {
+    if state.is_none() && brightness.is_none() {
         bail!("At least one of \"brightness\" or \"state\" must have a value");
     }
     // Infer the state from the brightness when unset
@@ -327,13 +351,21 @@ fn onoff_brightness(message: &Map<String, Json>, target: &Target, memory: &mut M
         && brightness.is_none()
         && (transition_specified || memory.turned_off_with_transition)
     {
-        // Restore the level from before a transition to off (OnLevel "previous")
-        brightness = Some(memory.brightness.or(target.brightness).unwrap_or(254.0));
+        let on_level = target.on_level.filter(|level| (1..=254).contains(level));
+        brightness = Some(on_level.map(f64::from).or(memory.brightness).or(target.brightness).unwrap_or(254.0));
         publish_brightness = true;
     }
 
     let Some(mut level) = brightness else {
         // Plain On/Off/Toggle
+        let mut resolved;
+        let message = if !message.contains_key("state") && let Some(state) = state {
+            resolved = message.clone();
+            resolved.insert("state".into(), json!(state));
+            &resolved
+        } else {
+            message
+        };
         let mut part = on_off(message, target)?;
         if part.state.iter().any(|(k, v)| *k == "on" && v == &json!(true)) && target.brightness == Some(0.0) {
             part.state.push(("level", json!(1.0)));
@@ -350,9 +382,7 @@ fn onoff_brightness(message: &Map<String, Json>, target: &Target, memory: &mut M
         memory.brightness = Some(level);
         memory.turned_off_with_transition = false;
     }
-    let mut payload = vec![level.round().clamp(0.0, 254.0) as u8];
-    payload.extend(u16_le(transition_time));
-    payload.extend(OPTIONS);
+    let payload = move_to_level_payload(level as u8, transition_wire(transition_time)?, OPTIONS);
     let cmd = if state_null { LEVEL_MOVE_TO_LEVEL } else { LEVEL_MOVE_TO_LEVEL_WITH_ON_OFF };
     let mut new_state = Vec::new();
     if publish_brightness {
@@ -373,7 +403,7 @@ fn color_temp(message: &Map<String, Json>, target: &Target) -> Result<Part> {
         let mired = message.get("color_temp_percent").or_else(|| message.get("color_temp"))
             .and_then(Json::as_f64).ok_or_else(|| anyhow::anyhow!("IKEA XY temperature must be numeric"))?;
         let (tenths, _) = transition(message, target)?;
-        let payload = crate::devices::ikea::color_temperature_payload(mired, tenths.round().clamp(0.0, 65535.0) as u16)?;
+        let payload = crate::devices::ikea::color_temperature_payload(mired, transition_wire(tenths)?)?;
         return Ok(Part {
             steps: vec![command(cluster::COLOR, 0x07, payload)],
             state: vec![("color_temp", json!(mired)), ("color_mode", json!("color_temp"))],
@@ -404,7 +434,7 @@ fn color_temp(message: &Map<String, Json>, target: &Target) -> Result<Part> {
     }
     let (transition_time, _) = transition(message, target)?;
     let mut payload = (mired.clamp(0.0, 65_535.0) as u16).to_le_bytes().to_vec();
-    payload.extend(u16_le(transition_time));
+    payload.extend(transition_wire(transition_time)?.to_le_bytes());
     payload.extend(OPTIONS);
     Ok(Part {
         steps: vec![command(cluster::COLOR, COLOR_MOVE_TO_COLOR_TEMP, payload)],
@@ -425,7 +455,7 @@ fn brightness_step(message: &Map<String, Json>, target: &Target) -> Result<Part>
     }
     let (transition_time, _) = transition(message, target)?;
     let mut payload = vec![u8::from(value <= 0.0), size as u8];
-    payload.extend(u16_le(transition_time));
+    payload.extend(transition_wire(transition_time)?.to_le_bytes());
     payload.extend(OPTIONS);
     let mut steps = vec![command(cluster::LEVEL, if on_off { LEVEL_STEP_WITH_ON_OFF } else { LEVEL_STEP }, payload)];
     let mut state = Vec::new();
@@ -479,7 +509,8 @@ fn brightness_move(message: &Map<String, Json>, _target: &Target) -> Result<Part
         });
     }
     let value = number(raw, key)?;
-    let mut payload = vec![u8::from(value <= 0.0), value.abs().min(255.0) as u8];
+    anyhow::ensure!(value.abs() <= 255.0, "{key}: the rate must be within -255 to 255");
+    let mut payload = vec![u8::from(value <= 0.0), value.abs() as u8];
     payload.extend(OPTIONS);
     Ok(Part {
         steps: vec![command(cluster::LEVEL, if on_off { LEVEL_MOVE_WITH_ON_OFF } else { LEVEL_MOVE }, payload)],
@@ -493,7 +524,7 @@ fn color_temp_step(message: &Map<String, Json>, target: &Target) -> Result<Part>
     let (transition_time, _) = transition(message, target)?;
     let mut payload = vec![if value > 0.0 { 1 } else { 3 }];
     payload.extend(u16_le(value.abs()));
-    payload.extend(u16_le(transition_time));
+    payload.extend(transition_wire(transition_time)?.to_le_bytes());
     payload.extend(u16_le(0.0));
     payload.extend(u16_le(600.0));
     payload.extend(OPTIONS);
@@ -581,6 +612,8 @@ mod tests {
             color: Default::default(),
             suppress_off_transition: false,
             ikea_unfreeze: false,
+            ikea_light: false,
+            on_level: None,
             ikea_via_color: false,
             color_temp_min: Some(153.0),
             color_temp_max: Some(454.0),

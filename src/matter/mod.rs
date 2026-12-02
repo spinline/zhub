@@ -10,6 +10,8 @@
 
 mod avahi;
 mod bridge;
+#[cfg(test)]
+pub(crate) use bridge::test_move_to_level;
 
 use std::net::UdpSocket;
 use std::path::PathBuf;

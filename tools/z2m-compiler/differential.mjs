@@ -379,6 +379,7 @@ function commandCases(model, clusters, messages, {manufacturer, light=false, gen
 commandCases("ZBT-CCTLight-A0001", [6,8,0x0300], [
   {state:"ON"}, {state:"OFF"}, {brightness:125}, {brightness:180,transition:1.2},
   {color_temp:250}, {color_temp:300,transition:2.5}, {state:"ON",brightness:150,color_temp:250,transition:1.5},
+  {state:"ON",brightness:120,color_temp:250,transition:1.25},
 ], {light:true});
 commandCases("ZBT-CCTLight-A0001",[6],[
   {power_on_behavior:"off"}, {power_on_behavior:"on"}, {power_on_behavior:"previous"}, {power_on_behavior:"invalid"},
@@ -475,6 +476,21 @@ for (const message of [{brightness:50},{brightness_move:25}]) {
   outbound.push({name:`IKEA/unfreeze/${Object.keys(message)[0]}`,model:ikeaModel,clusters:[6,8,0x300],endpoint:11,
     message,prior_message:{color_temp:300,transition:20},light:true,generated:true});
 }
+commandCases("ZBT-CCTLight-A0001",[6,8,0x300],[
+  {brightness_step:8,transition:0.15},{brightness_step:-21},{brightness_step_onoff:0},
+  {brightness_step_onoff:-7,transition:1.3},{brightness_move:-25},{brightness_move_onoff:25},
+  {brightness_move:"stop"},{brightness_move_onoff:0},{brightness_move:256},{brightness_step:-256},
+  {state:null,brightness:63},{state:null,brightness:0},{brightness:18.75,transition:0.15},
+  {brightness:255,transition:6553.5},{brightness:12,transition:6553.6},{brightness:256},
+],{light:true});
+outbound.push({name:"IKEA/combined brightness and color temperature",model:ikeaModel,
+  manufacturer:"IKEA of Sweden",manufacturerId:Zcl.ManufacturerCode.IKEA_OF_SWEDEN,clusters:[6,8,0x300],endpoint:11,
+  message:{state:"ON",brightness:75,color_temp:350,transition:1.2},light:true,generated:true});
+for (const message of [{brightness:1},{state:null,brightness:140,transition:1.3},
+  {brightness_move_onoff:-25},{brightness_step:5,transition:0.15}]) {
+  outbound.push({name:`Level group/${JSON.stringify(message)}`,model:"ZBT-CCTLight-A0001",
+    clusters:[6,8,0x300],endpoint:11,group_id:29,message,light:true,initial_off:true});
+}
 for (const firmware of ["1.0.012","1.0.013","1.1.1.0-5.7.2.0","2.3.092"]) {
   outbound.push({name:`IKEA/off-with-transition/${firmware}`,model:ikeaModel,clusters:[6,8],endpoint:11,
     message:{state:"OFF",transition:1},light:true,firmware,initial_off:true,generated:true});
@@ -563,14 +579,14 @@ async function outboundReference(fixture) {
   }
   const attrId = (cluster,key,manufacturer) => /^\d+$/.test(key) ? Number(key) : clusterDefinition(cluster,manufacturer).attributes[key]?.ID;
   const hooks = {
-    constructor:{name:"Endpoint"}, ID:fixture.endpoint, inputClusters:fixture.clusters, outputClusters:[],
+    constructor:{name:"Endpoint"}, meta:{}, ID:fixture.endpoint, inputClusters:fixture.clusters, outputClusters:[],
     getDevice:()=>device, supportsInputCluster(key) {return this.inputClusters.includes(key === "manuSpecificPhilips2" ? 0xfc03 : clusterDefinition(key).ID);},
     supportsOutputCluster:()=>false,
     getInputClusters() {return this.inputClusters.map(cluster=>clusterDefinition(cluster));},
     saveClusterAttributeKeyValue() {}, save() {},
     getClusterAttributeValue(cluster,key) {
       if (fixture.reporting) return fixture.reporting[attrId(cluster,key)];
-      return ({colorCapabilities:fixture.philips_power_capabilities,colorTempPhysicalMin:fixture.color_range?.[0]??153,colorTempPhysicalMax:fixture.color_range?.[1]??500,currentLevel:100,onLevel:255,onOff:1})[key];
+      return ({colorCapabilities:fixture.philips_power_capabilities,colorTempPhysicalMin:fixture.color_range?.[0]??153,colorTempPhysicalMax:fixture.color_range?.[1]??500,currentLevel:fixture.initial_brightness ?? 100,onLevel:fixture.on_level ?? 255,onOff:fixture.initial_off ? 0 : 1})[key];
     },
     async command(cluster,name,payload,options) {
       if (cluster === "manuSpecificPhilips2" && name === "multiColor") {
@@ -619,7 +635,7 @@ async function outboundReference(fixture) {
   } else {
     endpoint = hooks;
     device = {ieeeAddr:"0x00124b0000000001",modelID:fixture.model,manufacturerName:fixture.manufacturer,
-      manufacturerID:0,softwareBuildID:fixture.firmware,powerSource:"Mains (single phase)",type:"Router",endpoints:[endpoint],
+      manufacturerID:fixture.manufacturerId ?? 0,softwareBuildID:fixture.firmware,powerSource:"Mains (single phase)",type:"Router",endpoints:[endpoint],
       getEndpoint:()=>endpoint,save() {}};
   }
   if (!endpoint) throw new Error("Missing outbound reference endpoint");
@@ -653,9 +669,16 @@ async function outboundReference(fixture) {
   }
   const alias = key => fixture.model === endpointModel ? key.replace(/_remote$/, "") :
     fixture.channel && key.endsWith(`_${fixture.channel}`) ? key.slice(0,-fixture.channel.length-1) : key;
-  const meta = {mapped,device,
+  const entity = fixture.group_id == null ? endpoint : {
+    constructor:{name:"Group"}, groupID:fixture.group_id, members:[endpoint],
+    async command(cluster,name,payload,options) {
+      record(null,Zcl.FrameType.SPECIFIC,cluster,name,payload,options);
+      frames.at(-1).group = this.groupID;
+    },
+  };
+  const meta = {mapped:fixture.group_id == null ? mapped : [mapped],device,
     message:Object.fromEntries(Object.entries(fixture.message).map(([key,value])=>[alias(key),value])),
-    state:{state:fixture.initial_off?"OFF":"ON",brightness:100,effect:fixture.initial_effect,gradient:fixture.initial_gradient?.slice()},options:fixture.philips_options ?? {},endpoint_name:fixture.channel};
+    state:{state:fixture.initial_off?"OFF":"ON",brightness:fixture.initial_brightness ?? 100,level_config:fixture.on_level == null ? undefined : {on_level:fixture.on_level},effect:fixture.initial_effect,gradient:fixture.initial_gradient?.slice()},options:{transition:fixture.transition_option,...fixture.philips_options},endpoint_name:fixture.channel};
   if (fixture.read_key) {
     const key = alias(fixture.read_key);
     const index = mapped.toZigbee.findIndex(item=>item.convertGet && item.key?.includes(key));
@@ -669,7 +692,8 @@ async function outboundReference(fixture) {
     if (fixture.prior_message) {
       const [key,value] = Object.entries(fixture.prior_message)[0];
       const setup = mapped.toZigbee.find(item=>item.convertSet && item.key?.includes(key));
-      await setup.convertSet(endpoint,key,value,{...meta,message:fixture.prior_message});
+      const previous = await setup.convertSet(endpoint,key,value,{...meta,message:{...fixture.prior_message}});
+      Object.assign(meta.state,previous?.state);
       frames.length = 0;
     }
     if (fixture.philips_effect_only) {
@@ -686,7 +710,7 @@ async function outboundReference(fixture) {
       if (converters.has(converter)) continue;
       converters.add(converter);
       if (fixture.catalogAudit) (fixture.converter_indices ??= []).push(mapped.toZigbee.indexOf(converter));
-      await converter.convertSet(endpoint,key,value,meta);
+      await converter.convertSet(entity,key,value,meta);
     }
     return {frames};
   } catch (error) {
@@ -789,7 +813,7 @@ try {
       }
     }
     const status = fixture.mock_error || !expected ? "unverified" : extension ? "intentional_extension" :
-      explicitRejection && fixture.catalogAudit ? "matched_rejection" :
+      explicitRejection ? "matched_rejection" :
       matched && !expected.frames?.length ? "unverified" : matched ? "matched" : "different";
     if (fixture.mock_error) reason = fixture.mock_error;
     else if (fixture.catalogAudit && status === "different") reason = "Different Zigbee command sequence";

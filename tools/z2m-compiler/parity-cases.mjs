@@ -51,7 +51,7 @@ function outboundValues(expose) {
   }
 }
 
-export function buildCases(profile, mapped, schema, deviceType, Zcl) {
+export function buildCases(profile, mapped, schema, deviceType, Zcl, standardLevel) {
   const inbound = [], outbound = [];
   const {model,manufacturer,endpoints:topology} = profile;
   const base = {model,manufacturer,topology,deviceType,catalogAudit:true,generated:true};
@@ -101,6 +101,15 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl) {
     [...schema.features.values()].every(feature=>["state","power_on_behavior","identify","brightness"].includes(feature.path[0]));
   const alreadyGenerated = new Set();
   const hasSwitch = profile.features.some(feature=>feature.key === "on");
+  const levelEndpoint = topology.filter(ep => ep.in_clusters.includes(8));
+  const brightnessExpose = [...schema.features.values()].find(feature=>feature.mqtt_property === "brightness" && !feature.endpoint);
+  const standardBrightness = !mapped.ota && !mapped.onEvent && hasSwitch && levelEndpoint.length === 1 &&
+    [1,undefined].includes(brightnessExpose?.value_step) && brightnessExpose?.value_max === 254 &&
+    [0,1,2].includes(brightnessExpose.value_min) &&
+    mapped.toZigbee.find(converter=>converter.convertSet && converter.key?.includes("brightness")) === standardLevel &&
+    !mapped.meta?.moveToLevelWithOnOffDisable && !mapped.meta?.omitOptionalLevelAndColorParams &&
+    typeof mapped.meta?.turnsOffAtBrightness1 !== "function" && typeof mapped.meta?.noOffTransitionWhenOff !== "function";
+
   for (const feature of profile.features) {
     const source = feature.source;
     if (source.kind === "remote_on_off") {
@@ -143,7 +152,7 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl) {
             source.attribute === 0x4003 && !source.manufacturer && [0x20,0x30].includes(source.data_type);
           const brightness = wireProperty?.path[0] === "brightness" && source.cluster === 8 &&
             source.attribute === 0 && source.data_type === 0x20 && !source.manufacturer;
-          const exhaustive = finiteLight && (powerOn || brightness);
+          const exhaustive = (finiteLight || standardBrightness) && (powerOn || brightness);
           const inputs = exhaustive ? Array.from({length:256},(_,value)=>({value,wire:[value]})) : samples;
           for (const {value,wire} of inputs) {
             pushInbound(exhaustive ? {...feature,key:wireProperty.mqtt_property} : feature,source,
@@ -181,6 +190,37 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl) {
         if (isTemperature) {
           values.push(...(expose.presets ?? []).map(({name})=>name));
           if (expose.path[0] === "color_temp_startup") values.push(65535);
+        }
+        if (standardBrightness && light && key === "brightness" && source.endpoint === levelEndpoint[0].id) {
+          const add = (label,message,options={})=>outbound.push({...common,light,message,...options,
+            name:`${model}/SET/brightness/${label}`,domain:"brightness_contract",brightness_case:label});
+          for (const initial_off of [false,true]) {
+            const initial = initial_off ? "off" : "on";
+            for (let value=0; value<256; value++)
+              add(`${initial}/${value}`,{brightness:value},{initial_off});
+            add(`${initial}/declared-min`,{brightness:expose.value_min},{initial_off});
+            for (const [label, message] of [
+              ["preserve-zero",{state:null,brightness:0}],
+              ["preserve",{state:null,brightness:128}],
+              ["force-on-zero",{state:"ON",brightness:0}],
+              ["force-off",{state:"OFF",brightness:128}],
+              ["force-off-fade",{state:"OFF",brightness:128,transition:1.25}],
+              ["toggle",{state:"TOGGLE",brightness:128}],
+              ["zero-transition",{brightness:254,transition:0}],
+              ["fractional",{brightness:128.75,transition:0.15}],
+              ["max-transition",{brightness:254,transition:6553.5}],
+              ["percent",{brightness_percent:50}],
+            ]) add(`${initial}/${label}`,message,{initial_off});
+          }
+          add("option",{brightness:150},{transition_option:2.25,web_brightness:150});
+          add("restore",{state:"ON",transition:1.3},
+            {initial_brightness:175,prior_message:{state:"OFF",transition:2},on_level:255});
+          add("fixed-on-level",{state:"ON",transition:1.3},{initial_off:true,on_level:72});
+          for (const [label,message] of [
+            ["negative-level",{brightness:-1}],["level-overflow",{brightness:256}],
+            ["non-numeric",{brightness:"invalid"}],["negative-transition",{brightness:150,transition:-1}],
+            ["transition-overflow",{brightness:150,transition:6553.6}],
+          ]) add(label,message);
         }
         for (const value of values) {
           outbound.push({...common,color_range:isTemperature ? colorRange : undefined,name:`${model}/SET/${key}/${JSON.stringify(value)}`,message:{[key]:value},light,
@@ -228,6 +268,37 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl) {
       const id = JSON.stringify([null,key]);
       if (!schema.features.has(id)) continue;
       for (const initialEffect of key === "effect_color" ? [undefined,"candle"] : [undefined]) {
+        if (standardBrightness && light && key === "brightness" && source.endpoint === levelEndpoint[0].id) {
+          const add = (label,message,options={})=>outbound.push({...common,light,message,...options,
+            name:`${model}/SET/brightness/${label}`,domain:"brightness_contract",brightness_case:label});
+          for (const initial_off of [false,true]) {
+            const initial = initial_off ? "off" : "on";
+            for (let value=0; value<256; value++)
+              add(`${initial}/${value}`,{brightness:value},{initial_off});
+            add(`${initial}/declared-min`,{brightness:expose.value_min},{initial_off});
+            for (const [label, message] of [
+              ["preserve-zero",{state:null,brightness:0}],
+              ["preserve",{state:null,brightness:128}],
+              ["force-on-zero",{state:"ON",brightness:0}],
+              ["force-off",{state:"OFF",brightness:128}],
+              ["force-off-fade",{state:"OFF",brightness:128,transition:1.25}],
+              ["toggle",{state:"TOGGLE",brightness:128}],
+              ["zero-transition",{brightness:254,transition:0}],
+              ["fractional",{brightness:128.75,transition:0.15}],
+              ["max-transition",{brightness:254,transition:6553.5}],
+              ["percent",{brightness_percent:50}],
+            ]) add(`${initial}/${label}`,message,{initial_off});
+          }
+          add("option",{brightness:150},{transition_option:2.25,web_brightness:150});
+          add("restore",{state:"ON",transition:1.3},
+            {initial_brightness:175,prior_message:{state:"OFF",transition:2},on_level:255});
+          add("fixed-on-level",{state:"ON",transition:1.3},{initial_off:true,on_level:72});
+          for (const [label,message] of [
+            ["negative-level",{brightness:-1}],["level-overflow",{brightness:256}],
+            ["non-numeric",{brightness:"invalid"}],["negative-transition",{brightness:150,transition:-1}],
+            ["transition-overflow",{brightness:150,transition:6553.6}],
+          ]) add(label,message);
+        }
         for (const value of values) {
           outbound.push({...base,endpoint:philips2,clusters,audit_property:id,domain:"sample",light:false,
             philips_options:{},initial_effect:initialEffect,

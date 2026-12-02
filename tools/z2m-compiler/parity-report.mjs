@@ -13,6 +13,21 @@ export const groupByFingerprint = rows => {
   return grouped;
 };
 
+export function brightnessContractComplete(cases) {
+  const checks = new Map(cases.filter(test=>test.domain === "brightness_contract")
+    .map(test=>[test.brightness_case,test.status]));
+  const rejected = ["negative-level","level-overflow","non-numeric","negative-transition","transition-overflow"];
+  if (checks.size === 0 || rejected.some(key=>checks.get(key) !== "matched_rejection")) return false;
+  const variants = ["declared-min","preserve-zero","preserve","force-on-zero","force-off",
+    "force-off-fade","toggle","zero-transition","fractional","max-transition","percent"];
+  const required = ["option","restore","fixed-on-level"];
+  for (const state of ["on","off"]) {
+    for (let value=0; value<256; value++) required.push(`${state}/${value}`);
+    for (const variant of variants) required.push(`${state}/${variant}`);
+  }
+  return required.every(name=>checks.get(name) === "matched");
+}
+
 export function assessBehavior(row, inbound, outbound) {
   const differences = [], untested = [], coverage = [];
   const requirements = row.exposes ? [
@@ -63,9 +78,11 @@ export function assessBehavior(row, inbound, outbound) {
         (feature.type === "enum" ? feature.values : [feature.value_on,feature.value_off,feature.value_toggle])
           .filter(value=>value !== undefined).every(value=>matched.some(test=>test.domain === "finite" && Object.is(test.message[key],value))) &&
         matched.some(test=>test.domain === "finite");
+      const brightnessComplete = direction === "set" && key === "brightness" && uniqueWireProperty &&
+        brightnessContractComplete(cases);
       const getComplete = direction === "get" && uniqueWireProperty && matched.some(test=>test.domain === "get");
       const status = failed.length ? "different" : unresolved.length ? "unverified" :
-        booleanComplete || uint8Complete || finiteSetComplete || getComplete ? "verified" : matched.length ? "sampled_match" : "untested";
+        booleanComplete || uint8Complete || finiteSetComplete || brightnessComplete || getComplete ? "verified" : matched.length ? "sampled_match" : "untested";
       entry.directions[direction] = {status,passed:matched.length,failed:failed.length,unverified:unresolved.length};
       if (status === "different")
         differences.push({property:id,direction,cases:failed.map(test=>test.name)});

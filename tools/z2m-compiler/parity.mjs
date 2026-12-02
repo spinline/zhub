@@ -15,7 +15,8 @@ import { assessBehavior, groupByFingerprint, markdown, summarize } from "./parit
 const [packagePath, upstreamPath, output] = process.argv.slice(2);
 if (!packagePath || !upstreamPath || !output)
   throw new Error("usage: parity.mjs <device-catalog.zpc> <built upstream checkout> <output directory>");
-const {reference,Zcl,provenance,metadata,count,addCustomCluster,readManufacturerCode} = openReference(packagePath,upstreamPath);
+const {reference,upstream,require,Zcl,provenance,metadata,count,addCustomCluster,readManufacturerCode} = openReference(packagePath,upstreamPath);
+const {light_onoff_brightness:standardLevel} = require(join(upstream,"dist/converters/toZigbee.js"));
 const read = path => JSON.parse(readFileSync(path,"utf8"));
 const {version,profiles} = read(join(dirname(packagePath),"catalog.json"));
 assert(version === 1 && profiles.length === count, "catalog inventory differs from the package");
@@ -131,7 +132,7 @@ try {
     if (!populatedSetup.error && Object.keys(populatedSetup.meterAttributes).length) {
       cases.meter_attributes[fingerprint(native)] = populatedSetup.meterAttributes;
     }
-    const generated = buildCases(native,mapped,schema,deviceType,Zcl);
+    const generated = buildCases(native,mapped,schema,deviceType,Zcl,standardLevel);
     for (const direction of ["inbound","outbound"]) {
       for (const fixture of generated[direction]) cases[direction].push(fixture);
     }

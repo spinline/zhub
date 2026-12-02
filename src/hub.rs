@@ -173,7 +173,21 @@ enum PendingKey {
     OtaVersion { ieee: [u8; 8], ep: u8 },
 }
 
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+struct CapturedZcl {
+    group: bool,
+    address: u16,
+    endpoint: Option<u8>,
+    cluster: u16,
+    command: u8,
+    manufacturer: Option<u16>,
+    payload: Vec<u8>,
+}
+
 pub struct Hub {
+    #[cfg(test)]
+    captured_zcl: Mutex<Option<Vec<CapturedZcl>>>,
     stack: Arc<ZigbeeStack<RcpPhy, TokioRuntime>>,
     /// For raw frames and channel changes (Hue reset); normal traffic goes through the stack
     phy: Arc<RcpPhy>,
@@ -1008,6 +1022,8 @@ impl Hub {
 
         let (events, _) = broadcast::channel(256);
         let hub = Arc::new(Self {
+            #[cfg(test)]
+            captured_zcl: Mutex::new(None),
             stack,
             phy,
             ieee,
@@ -1211,9 +1227,15 @@ impl Hub {
             command,
             payload,
         );
-        self.stack
-            .send_aps_groupcast(id, HA_PROFILE, cluster_id, HUB_ENDPOINT, RADIUS, frame, TxPriority::UserNormal)
-            .map_err(|e| anyhow!("cannot send to the group: {e:?}"))?;
+        #[cfg(test)]
+        let captured = self.capture_zcl(true, id, None, cluster_id, &frame);
+        #[cfg(not(test))]
+        let captured = false;
+        if !captured {
+            self.stack
+                .send_aps_groupcast(id, HA_PROFILE, cluster_id, HUB_ENDPOINT, RADIUS, frame, TxPriority::UserNormal)
+                .map_err(|e| anyhow!("cannot send to the group: {e:?}"))?;
+        }
         self.note_ota_foreground();
         for member in members {
             let Some(device) = self.device(&member.ieee) else {
@@ -2376,6 +2398,12 @@ impl Hub {
     ) -> Result<(zcl::Header, Vec<u8>)> {
         let seq = self.next_seq();
         let frame = zcl::manufacturer_frame(frame_control, manufacturer, seq, command, payload);
+        #[cfg(test)]
+        if self.capture_zcl(false, nwk, Some(ep), cluster_id, &frame) {
+            let reply = zcl::frame(zcl::FC_SERVER_TO_CLIENT, seq, zcl::cmd::DEFAULT_RSP, &[command, 0]);
+            let (header, body) = zcl::Header::parse(&reply).unwrap();
+            return Ok((header, body.to_vec()));
+        }
         let key = PendingKey::Zcl { nwk, seq };
         let response = self
             .request(key, nwk, HA_PROFILE, cluster_id, HUB_ENDPOINT, ep, frame, wait)
@@ -2383,6 +2411,19 @@ impl Hub {
         let (header, body) =
             zcl::Header::parse(&response).ok_or_else(|| anyhow!("malformed ZCL response"))?;
         Ok((header, body.to_vec()))
+    }
+
+    #[cfg(test)]
+    fn capture_zcl(&self, group: bool, address: u16, endpoint: Option<u8>, cluster: u16, frame: &[u8]) -> bool {
+        let mut capture = self.captured_zcl.lock().unwrap();
+        if let Some(frames) = capture.as_mut() {
+            let (header, payload) = zcl::Header::parse(frame).unwrap();
+            frames.push(CapturedZcl { group, address, endpoint, cluster, command: header.command,
+                manufacturer: header.manufacturer, payload: payload.to_vec() });
+            true
+        } else {
+            false
+        }
     }
 
     async fn read_attributes(
@@ -4133,6 +4174,11 @@ mod tests {
             reporting_cluster: Option<u16>,
             firmware: Option<String>,
             initial_off: Option<bool>,
+            group_id: Option<u16>,
+            initial_brightness: Option<u8>,
+            on_level: Option<u8>,
+            transition_option: Option<f64>,
+            web_brightness: Option<Json>,
             prior_message: Option<serde_json::Map<String, Json>>,
             philips_options: Option<BTreeMap<String, Json>>,
             philips_power_capabilities: Option<u16>,
@@ -4259,30 +4305,45 @@ mod tests {
                     frames.push(json!({"endpoint":fixture.endpoint,"frame_type":0,"cluster":cluster,
                         "command":zcl::cmd::CONFIGURE_REPORTING,"manufacturer":null,"payload":zcl::configure_reporting_payload(&configs)}));
                 } else if fixture.light {
-                    let range = |key| features.iter().find(|f| f.key == key).map(|f| f.range(&device));
-                    let (min, max) = range("color_temp").unwrap_or_default();
-                    let target = crate::z2m_light::Target {
-                        on: Some(!fixture.initial_off.unwrap_or(false)), brightness: Some(100.0),
-                        suppress_off_transition: devices::catalog::suppress_off_transition(&device),
-                        ikea_unfreeze: devices::catalog::ikea_unfreeze(&device),
-                        ikea_via_color: devices::catalog::ikea_via_color(&device),
-                        has_level: range("level").is_some(),
-                        has_color_temp: range("color_temp").is_some(),
-                        color: crate::light_color::Capabilities::from_features(&features),
-                        color_temp_min: min, color_temp_max: max,
-                        turns_off_at_brightness1: range("level").is_some_and(|r| r.0 == Some(2.0)),
-                        transition: None,
+                    device.state.insert("on".into(), json!(!fixture.initial_off.unwrap_or(false)));
+                    device.state.insert("level".into(), json!(fixture.initial_brightness.unwrap_or(100)));
+                    if let Some(value) = fixture.on_level {
+                        device.state.insert("on_level".into(), json!(value));
+                    }
+                    if let Some(value) = fixture.transition_option {
+                        device.options.insert("transition".into(), json!(value));
+                    }
+                    let view = DeviceView {
+                        card: devices::card(&device), definition: devices::definition_info(&device),
+                        features: devices::feature_snapshot(&device), device: device.clone(),
+                        interviewing: false, ota_supported: false, waiting_for_wake: false,
+                        pending: Vec::new(), pending_reporting_reads: Vec::new(), reporting_fields: Vec::new(),
+                        measurement_poll_interval: None, offline: false,
+                    };
+                    let mut target = crate::mqtt::light_target(&[&view], fixture.group_id.is_some()).context("fixture is not a light")?;
+                    let message = match fixture.web_brightness {
+                        Some(value) => crate::web::as_light_command("level", &value).context("missing Web UI adapter")?,
+                        None => fixture.message,
                     };
                     let now = Instant::now();
                     let mut initial = crate::z2m_light::Memory::default();
                     if let Some(message) = fixture.prior_message.as_ref() {
                         let prior = crate::z2m_light::plan(message, &target, &initial);
                         initial = prior.memory;
+                        for part in prior.parts.into_iter().collect::<Result<Vec<_>>>()? {
+                            for (key, value) in part.state {
+                                match key {
+                                    "on" => target.on = value.as_bool(),
+                                    "level" => target.brightness = value.as_f64(),
+                                    _ => {}
+                                }
+                            }
+                        }
                         for transition in prior.ikea.into_iter().flatten() {
                             initial.ikea_frozen_until = transition.after_success(now);
                         }
                     }
-                    let plan = crate::z2m_light::plan(&fixture.message, &target, &initial);
+                    let plan = crate::z2m_light::plan(&message, &target, &initial);
                     anyhow::ensure!(plan.rest.is_empty(), "unexpected non-light fixture properties");
                     for (part, ikea) in plan.parts.into_iter().zip(plan.ikea) {
                         let mut steps = part?.steps;
@@ -4294,9 +4355,15 @@ mod tests {
                         }
                         for step in steps {
                             let record = match step {
-                                crate::z2m_light::Step::Command { cluster, command, payload } =>
-                                    json!({"endpoint":device.endpoint_with(cluster).context("missing endpoint")?,
-                                        "frame_type":1,"cluster":cluster,"command":command,"manufacturer":null,"payload":payload}),
+                                crate::z2m_light::Step::Command { cluster, command, payload } => {
+                                    let endpoint = if fixture.group_id.is_none() {
+                                        Some(device.endpoint_with(cluster).context("missing endpoint")?)
+                                    } else { None };
+                                    let mut record = json!({"endpoint":endpoint,
+                                        "frame_type":1,"cluster":cluster,"command":command,"manufacturer":null,"payload":payload});
+                                    if let Some(id) = fixture.group_id { record["group"] = json!(id); }
+                                    record
+                                }
                                 crate::z2m_light::Step::Read { cluster, attributes, .. } =>
                                     json!({"endpoint":device.endpoint_with(cluster).context("missing endpoint")?,
                                         "frame_type":0,"cluster":cluster,"command":0,"manufacturer":null,
@@ -4826,7 +4893,12 @@ mod tests {
         }
     }
 
-    async fn simulate_tuya_announce(dir: &std::path::Path) {
+    fn mock_logging() -> Arc<crate::logging::Logging> {
+        static LOGGER: std::sync::OnceLock<Arc<crate::logging::Logging>> = std::sync::OnceLock::new();
+        LOGGER.get_or_init(|| crate::logging::Logging::init("off", false, None).unwrap()).clone()
+    }
+
+    async fn mock_radio() -> crate::radio::Radio {
         use embedded_io_adapters::tokio_1::FromTokio;
         use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
         use ziggurat_spinel::{hdlc_escape_into, hdlc_unescape_into};
@@ -4870,6 +4942,66 @@ mod tests {
         tokio::spawn(async move { link.run_link(FromTokio::new(read), FromTokio::new(write)).await });
         let ieee = phy.hw_address().await.unwrap();
 
+        crate::radio::Radio { phy, ieee }
+    }
+
+    #[tokio::test]
+    async fn light_entry_points_emit_the_expected_zcl_frames() -> Result<()> {
+        let directory = std::env::temp_dir().join(format!("zhub-light-transport-{}", std::process::id()));
+        std::fs::create_dir_all(&directory)?;
+        let mut lamp = device_with(&[cluster::ON_OFF, cluster::LEVEL, cluster::COLOR]);
+        lamp.name = "Parity test lamp".into();
+        lamp.interviewed = true;
+        lamp.state.extend([("on".into(), json!(false)), ("level".into(), json!(92))]);
+        lamp.options.insert("transition".into(), json!(2.25));
+        let group = store::Group { id: 29, name: "Parity test group".into(), matter: true,
+            members: vec![store::GroupMember { ieee: lamp.ieee.clone(), ep: 11 }] };
+        let saved = Persisted { devices: BTreeMap::from([(lamp.ieee.clone(), lamp.clone())]),
+            groups: vec![group], ..Persisted::default() };
+        let opts = Options {
+            device: "mock".into(), baudrate: 460_800, state_path: directory.join("state.json"),
+            channel: 11, tx_power: 0, sniff: false, flow_control: crate::radio::Flow::None,
+            logging: mock_logging(),
+            ota: Default::default(), config_path: directory.join("zhub.toml"),
+            startup_overrides: Vec::new(), log_override: false, default_log_filter: "off".into(),
+        };
+        let hub = Hub::start(opts, saved, mock_radio().await).await?;
+        *hub.captured_zcl.lock().unwrap() = Some(Vec::new());
+        let mqtt = |message: Json| {
+            let hub = &hub;
+            let name = &lamp.name;
+            async move { crate::mqtt::apply(hub, name, message.as_object().unwrap().clone()).await }
+        };
+        mqtt(json!({"state": "ON","brightness": 120,"color_temp": 250,"transition": 1.25})).await?;
+        crate::web::test_set_level(hub.clone(), &lamp.ieee, json!(0)).await?;
+        crate::mqtt::apply(&hub, "Parity test group", json!({"brightness":1}).as_object().unwrap().clone()).await?;
+        assert!(mqtt(json!({"brightness": 151,"transition": 7000})).await.is_err());
+        let expected = |group, cluster, command, payload| CapturedZcl {
+            group, address: if group { 29 } else { lamp.nwk },
+            endpoint: (!group).then_some(11), cluster, command, manufacturer:None, payload,
+        };
+        let frames = hub.captured_zcl.lock().unwrap().as_mut().map(std::mem::take).unwrap();
+        assert_eq!(frames, [
+            expected(false, cluster::LEVEL, 4, vec![120, 12, 0, 0, 0]),
+            expected(false, cluster::COLOR, 10, vec![250, 0, 12, 0, 0, 0]),
+            expected(false, cluster::LEVEL, 4, vec![0, 22, 0, 0, 0]),
+            expected(true, cluster::LEVEL, 4, vec![1, 0, 0, 0, 0]),
+        ]);
+        #[cfg(feature = "matter")]
+        {
+            crate::matter::test_move_to_level(hub.clone(), &lamp.ieee).await;
+            let frames = hub.captured_zcl.lock().unwrap().take().unwrap();
+            assert_eq!(frames, [
+                expected(false, cluster::LEVEL, 0, vec![71, 42, 0, 1, 0]),
+                expected(true, cluster::LEVEL, 4, vec![72, 0xff, 0xff, 0, 1]),
+            ]);
+        }
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    async fn simulate_tuya_announce(dir: &std::path::Path) {
+        let radio = mock_radio().await;
         let mut sensor = device_with(&[tuya::CLUSTER]);
         sensor.model = Some("TS0601".into());
         sensor.manufacturer = Some("_TZE200_yjjdcqsq".into());
@@ -4903,14 +5035,14 @@ mod tests {
         let opts = Options {
             device: "mock".into(), baudrate: 460_800, state_path: dir.join("state.json"),
             channel: 11, tx_power: 0, sniff: false, flow_control: crate::radio::Flow::None,
-            logging: crate::logging::Logging::init("off", false, None).unwrap(),
+            logging: mock_logging(),
             ota: Default::default(),
             config_path: dir.join("zhub.toml"),
             startup_overrides: Vec::new(),
             log_override: false,
             default_log_filter: "off".into(),
         };
-        let hub = Hub::start(opts, saved, crate::radio::Radio { phy, ieee }).await.unwrap();
+        let hub = Hub::start(opts, saved, radio).await.unwrap();
 
         hub.patch_settings(json!({
             "permit_join_seconds": 84,

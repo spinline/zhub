@@ -806,6 +806,23 @@ impl Cl<'_> {
     }
 }
 
+#[cfg(test)]
+pub(crate) async fn test_move_to_level(hub: Arc<Hub>, ieee: &str) {
+    struct Noop;
+    impl Notify for Noop {
+        fn cluster_changed(&self, _: EndptId, _: ClusterId) {}
+        fn endpoint_changed(&self, _: EndptId) {}
+    }
+    let bridge = Bridge::new(hub, tokio::runtime::Handle::current());
+    bridge.sync(&Noop);
+    let endpoint = |target| bridge.bridged.lock().unwrap().iter()
+        .find(|bridged| bridged.target == target).unwrap().endpoint;
+    let device = Cl { bridge: &bridge, endpoint: endpoint(Target::Device(ieee.into())) };
+    let group = Cl { bridge: &bridge, endpoint: endpoint(Target::Group(29)) };
+    device.level_command(0, crate::z2m_light::move_to_level_payload(71, 42, [1, 0]), Some(71), false).await.unwrap();
+    group.level_command(4, crate::z2m_light::move_to_level_payload(72, u16::MAX, [0, 1]), Some(72), true).await.unwrap();
+}
+
 impl level_control::ClusterAsyncHandler for &Cl<'_> {
     const CLUSTER: Cluster<'static> = LEVEL_CLUSTER;
 
@@ -861,9 +878,9 @@ impl level_control::ClusterAsyncHandler for &Cl<'_> {
 
     async fn handle_move_to_level(&self, _ctx: impl InvokeContext, r: level_control::MoveToLevelRequest<'_>) -> Result<(), Error> {
         let level = r.level()?;
-        let mut payload = vec![level];
-        payload.extend(le16(nullable_u16(r.transition_time()?)));
-        payload.extend([r.options_mask()?.bits(), r.options_override()?.bits()]);
+        let payload = crate::z2m_light::move_to_level_payload(
+            level, nullable_u16(r.transition_time()?), [r.options_mask()?.bits(), r.options_override()?.bits()],
+        );
         self.level_command(0x00, payload, Some(level), false).await
     }
 
@@ -895,9 +912,9 @@ impl level_control::ClusterAsyncHandler for &Cl<'_> {
         r: level_control::MoveToLevelWithOnOffRequest<'_>,
     ) -> Result<(), Error> {
         let level = r.level()?;
-        let mut payload = vec![level];
-        payload.extend(le16(nullable_u16(r.transition_time()?)));
-        payload.extend([r.options_mask()?.bits(), r.options_override()?.bits()]);
+        let payload = crate::z2m_light::move_to_level_payload(
+            level, nullable_u16(r.transition_time()?), [r.options_mask()?.bits(), r.options_override()?.bits()],
+        );
         self.level_command(0x04, payload, Some(level), true).await
     }
 
