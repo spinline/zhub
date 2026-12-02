@@ -16,7 +16,7 @@ const [packagePath, upstreamPath, output] = process.argv.slice(2);
 if (!packagePath || !upstreamPath || !output)
   throw new Error("usage: parity.mjs <device-catalog.zpc> <built upstream checkout> <output directory>");
 const {reference,upstream,require,Zcl,provenance,metadata,count,addCustomCluster,readManufacturerCode} = openReference(packagePath,upstreamPath);
-const {light_onoff_brightness:standardLevel} = require(join(upstream,"dist/converters/toZigbee.js"));
+const standard = require(join(upstream,"dist/converters/toZigbee.js"));
 const read = path => JSON.parse(readFileSync(path,"utf8"));
 const {version,profiles} = read(join(dirname(packagePath),"catalog.json"));
 assert(version === 1 && profiles.length === count, "catalog inventory differs from the package");
@@ -132,7 +132,7 @@ try {
     if (!populatedSetup.error && Object.keys(populatedSetup.meterAttributes).length) {
       cases.meter_attributes[fingerprint(native)] = populatedSetup.meterAttributes;
     }
-    const generated = buildCases(native,mapped,schema,deviceType,Zcl,standardLevel);
+    const generated = buildCases(native,mapped,schema,deviceType,Zcl,standard);
     for (const direction of ["inbound","outbound"]) {
       for (const fixture of generated[direction]) cases[direction].push(fixture);
     }
@@ -173,7 +173,10 @@ try {
     return test.status === "different" ? "actual_mismatch" : "unverified";
   };
   const categories = Object.fromEntries(Object.entries(Object.groupBy(tests,classify)).map(([key,rows])=>[key,rows.length]));
+  const functionalColor = Object.groupBy(inbound.filter(test=>test.functional_validation),test=>test.functional_validation);
   const report = {report_version:1,catalog_version:metadata.version,provenance,
+    functional_color:Object.fromEntries(Object.entries(functionalColor).map(([key, tests])=>[key,tests.length])),
+    strict_color_reference_exceptions:inbound.filter(test=>test.diagnosis?.category==="reference_color_sync_error").length,
     case_totals:{inbound:inbound.length,outbound:outbound.length,
       matched:tests.filter(test=>test.status==="matched").length,
       matched_rejection:tests.filter(test=>test.status==="matched_rejection").length,

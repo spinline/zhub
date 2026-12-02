@@ -711,7 +711,9 @@ pub fn device_payload(view: &DeviceView) -> Json {
     if let Some(level) = view.device.state.get("level") {
         out.insert("brightness".into(), level.clone());
     }
-    if view.device.state.contains_key("color_temp") && !out.contains_key("color_mode") {
+    if view.device.state.contains_key("color_temp") && !out.contains_key("color_mode")
+        && view.device.options.get("color_sync").and_then(Json::as_bool) != Some(false)
+    {
         out.insert("color_mode".into(), json!("color_temp"));
     }
     if let Some(value) = out.get_mut("color_temp_startup")

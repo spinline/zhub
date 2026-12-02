@@ -43,7 +43,7 @@ export function assessBehavior(row, inbound, outbound) {
   for (const [id, feature] of requirements) {
     const key = feature.mqtt_property;
     const commonInbound = inbound.filter(test => (test.observed_properties ?? []).includes(key) ||
-      test.domain === "uint8_complete" && test.feature === key);
+      test.feature === key && (test.domain === "uint8_complete" || test.temperature_domain));
     const entry = {id,property:key,directions:{}};
     for (const [direction,bit] of directionBits) {
       if (!(feature.access & bit)) continue;
@@ -207,6 +207,11 @@ export function markdown(report) {
     "## Strict and functional evidence",
     table(["Category","Scenarios"],Object.entries(report.categories ?? {})),
     "Strict equality and independently verified extensions are separate. Invalid input, upstream faults and unanswered cases remain in the test denominator. Protocol contracts do not imply physical verification.",
+    ...(report.functional_color ? [
+      "## Functional color evidence",
+      table(["Behavior proven independently","Scenarios"],Object.entries(report.functional_color)),
+      `${report.strict_color_reference_exceptions ?? 0} reference color-sync exceptions remain unverified in strict parity. The separate raw-wire checks do not change any Fully Supported decision.`,
+    ] : []),
     "## Work by affected profiles",
     table(["Finding","Profiles"],s.priorities.slice(0,25).map(p=>[p.issue,p.affected_profiles])),
     "## Fully Supported blockers",

@@ -821,6 +821,8 @@ pub(crate) async fn test_move_to_level(hub: Arc<Hub>, ieee: &str) {
     let group = Cl { bridge: &bridge, endpoint: endpoint(Target::Group(29)) };
     device.level_command(0, crate::z2m_light::move_to_level_payload(71, 42, [1, 0]), Some(71), false).await.unwrap();
     group.level_command(4, crate::z2m_light::move_to_level_payload(72, u16::MAX, [0, 1]), Some(72), true).await.unwrap();
+    let temperature = crate::light_color::move_to_color_temperature_payload(315, 125, [1, 0]);
+    bridge.command(device.endpoint, 0x0300, 0x0a, temperature, vec![("color_temp", json!(315))]).await.unwrap();
 }
 
 impl level_control::ClusterAsyncHandler for &Cl<'_> {
@@ -1038,9 +1040,9 @@ impl color_control::ClusterAsyncHandler for &Cl<'_> {
     ) -> Result<(), Error> {
         let (min, max) = self.mired_range()?;
         let mireds = r.color_temperature_mireds()?.clamp(min, max);
-        let mut payload = le16(mireds).to_vec();
-        payload.extend(le16(r.transition_time()?));
-        payload.extend([r.options_mask()?.bits(), r.options_override()?.bits()]);
+        let payload = crate::light_color::move_to_color_temperature_payload(
+            mireds, r.transition_time()?, [r.options_mask()?.bits(), r.options_override()?.bits()],
+        );
         self.bridge
             .command(self.endpoint, 0x0300, 0x0A, payload, vec![("color_temp", json!(mireds))])
             .await

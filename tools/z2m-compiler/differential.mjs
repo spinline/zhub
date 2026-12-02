@@ -1,3 +1,4 @@
+import {temperatureFunctionalEvidence} from "./color-contract.mjs";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, copyFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createDevice, fingerprint, openReference } from "./reference-context.mjs";
@@ -200,13 +201,14 @@ const colorCases = [
   {model:"ZHUB-DIFF-XY", xy:true},
   {model:"ZHUB-DIFF-HS", xy:true, hs:true},
   {model:"ZHUB-DIFF-ENHANCED-HS", xy:true, hs:true, enhanced_hue:true, apply_red_fix:true},
+  {model:"ZHUB-DIFF-COLOR-SYNC", xy:true, hs:true, enhanced_hue:true, ct:true},
 ];
 const byColorModel = new Map(colorCases.map(item=>[item.model,item]));
-const colorProfiles = colorCases.map(({model,...color})=>({model,vendor:"Test",description:"Standard color fixture",card:"light",
-  extends:[{type:"light",brightness:true,effect:true,color}]}));
-const colorReference = ({model,hs,enhanced_hue,apply_red_fix})=>reference.prepareDefinition({
+const colorProfiles = colorCases.map(({model,ct,...color})=>({model,vendor:"Test",description:"Standard color fixture",card:"light",
+  extends:[{type:"light",brightness:true,effect:true,color,...(ct && {color_temp:{min:153,max:500}})}]}));
+const colorReference = ({model,hs,enhanced_hue,apply_red_fix,ct})=>reference.prepareDefinition({
   model,vendor:"Test",description:"Standard color fixture",
-  extend:[modern.light({effect:true,powerOnBehavior:false,color:{modes:hs?["xy","hs"]:["xy"],enhancedHue:!!enhanced_hue,applyRedFix:!!apply_red_fix}})],
+  extend:[modern.light({effect:true,powerOnBehavior:false,color:{modes:hs?["xy","hs"]:["xy"],enhancedHue:!!enhanced_hue,applyRedFix:!!apply_red_fix},...(ct && {colorTemp:{range:[153,500]}})})],
 });
 for (const cap of colorCases) {
   const {model,hs,enhanced_hue}=cap;
@@ -222,6 +224,15 @@ for (const cap of colorCases) {
   }
 }
 
+for (const color_sync of [true,false]) {
+  const model = "ZHUB-DIFF-COLOR-SYNC";
+  const extra = {series:`${model}/${color_sync}`,feature:"color",color_sync,generated:true};
+  attribute(model,0x0300,8,0x30,[1],undefined,extra);
+  attribute(model,0x0300,3,0x21,[28000],undefined,extra);
+  attribute(model,0x0300,4,0x21,[21000],undefined,extra);
+  attribute(model,0x0300,8,0x30,[2],undefined,extra);
+  attribute(model,0x0300,7,0x21,[250,370,500],undefined,extra);
+}
 const colorVendors = new Set();
 const catalogColors = entries.filter(profile => {
   if (!profile.extends?.some(item=>item.type==="light" && item.color) || colorVendors.has(profile.vendor)) return false;
@@ -281,6 +292,7 @@ reference.setLogger({debug() {}, info() {}, warning() {}, error() {}});
 
 async function runReference(fixture, options = {}) {
   reference.clearGlobalStore();
+  if (fixture.color_sync != null) options = {color_sync:fixture.color_sync,...options};
   const attributes = fixture.series ? (seriesAttrs.get(fixture.series) ?? {}) : {};
   const cachedMeter = fixture.meter_case ? audit.meter_attributes?.[fingerprint(fixture)] : undefined;
   const hooks = {getClusterAttributeValue(cluster,key) {
@@ -349,6 +361,11 @@ async function runReference(fixture, options = {}) {
           const indices = producers[key] ??= [];
           if (!indices.includes(index)) indices.push(index);
         }
+      }
+      // The Zigbee2MQTT MQTT state cache deep-merges the converter update.
+      // The color-cache sequences compare that published state.
+      if (fixture.color_sync != null && value?.color && state.color) {
+        value = {...value,color:{...state.color,...value.color}};
       }
       Object.assign(state,value);
     };
@@ -745,7 +762,7 @@ try {
       error = failure.message;
       if (fixture.catalogAudit && fixture.temperature_domain && error.includes("reading 'x'")) {
         const notes = {category:"reference_color_sync_error", input_domain:fixture.temperature_domain};
-        try { notes.reference_without_color_sync = await runReference(fixture, {color_sync:false}); }
+        try { notes.reference_without_color_sync = await runReference({...fixture}, {color_sync:false}); }
         catch (fallback) { notes.reference_without_color_sync_error = fallback.message; }
         diagnosis = notes;
       } else if (fixture.catalogAudit && fixture.cluster === 0xef00 && (/not allowed|Expected one of/.test(error))) {
@@ -753,6 +770,9 @@ try {
       }
     }
     const actual = native[index];
+    const functional = diagnosis?.category === "reference_color_sync_error" ?
+      temperatureFunctionalEvidence(fixture,actual,diagnosis.reference_without_color_sync,
+        Zcl.Utils.getCluster("lightingColorCtrl").attributes.colorTemperature) : undefined;
     const rejectedEnum = error?.match(/^Expected one of: ((?:-?\d+, )*-?\d+), got: '(-?\d+)'$/);
     if (fixture.catalogAudit && rejectedEnum && Number(rejectedEnum[2]) === fixture.input &&
         !rejectedEnum[1].split(", ").map(Number).includes(fixture.input) && Object.keys(actual).length === 0) {
@@ -776,6 +796,7 @@ try {
     const {topology, reference_ieee, ...details} = fixture;
     (fixture.catalogAudit ? auditIncoming : comparisons).push({ ...details, expected:expected ?? null, actual, matched,
       status:error ? "unverified" : matched ? "matched" : "different",
+      ...(functional && {functional_validation:functional}),
       ...(diagnosis && {diagnosis}), ...(error && {reason:error}), ...(!error && !matched && {reason:"Different MQTT payload"}) });
   }
   if (reportPath) writeFileSync(reportPath, JSON.stringify(comparisons, null, 2) + "\n");

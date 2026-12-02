@@ -433,9 +433,9 @@ fn color_temp(message: &Map<String, Json>, target: &Target) -> Result<Part> {
         mired = m;
     }
     let (transition_time, _) = transition(message, target)?;
-    let mut payload = (mired.clamp(0.0, 65_535.0) as u16).to_le_bytes().to_vec();
-    payload.extend(transition_wire(transition_time)?.to_le_bytes());
-    payload.extend(OPTIONS);
+    let payload = crate::light_color::move_to_color_temperature_payload(
+        mired.clamp(0.0, 65_535.0) as u16, transition_wire(transition_time)?, OPTIONS,
+    );
     Ok(Part {
         steps: vec![command(cluster::COLOR, COLOR_MOVE_TO_COLOR_TEMP, payload)],
         state: if target.color.enabled() {

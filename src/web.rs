@@ -636,6 +636,8 @@ pub(crate) fn as_light_command(key: &str, value: &serde_json::Value) -> Option<s
         "on" => ("state", json!(if value.as_bool()? { "ON" } else { "OFF" })),
         "level" => ("brightness", value.clone()),
         "color_temp" => ("color_temp", value.clone()),
+        "color_temp_startup" => ("color_temp_startup", value.clone()),
+        "color" => ("color", value.clone()),
         _ => return None,
     };
     Some(serde_json::Map::from_iter([(k.to_owned(), v)]))
@@ -652,9 +654,9 @@ async fn set(State(hub): State<Arc<Hub>>, Path(ieee): Path<String>, Json(body): 
 }
 
 #[cfg(test)]
-pub(crate) async fn test_set_level(hub: Arc<Hub>, ieee: &str, value: serde_json::Value) -> anyhow::Result<()> {
-    set(State(hub), Path(ieee.to_owned()), Json(SetBody { key: "level".into(), value }))
-        .await.map(drop).map_err(|_| anyhow::anyhow!("Web UI rejected fixture level"))
+pub(crate) async fn test_set_feature(hub: Arc<Hub>, ieee: &str, key: &str, value: serde_json::Value) -> anyhow::Result<()> {
+    set(State(hub), Path(ieee.to_owned()), Json(SetBody { key: key.into(), value }))
+        .await.map(drop).map_err(|_| anyhow::anyhow!("Web UI rejected fixture value"))
 }
 
 #[derive(Deserialize)]

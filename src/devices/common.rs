@@ -105,7 +105,13 @@ pub const fn color_temp_startup(min: f64, max: f64, presets: &'static [Preset]) 
     Feature::new(
         "color_temp_startup",
         "Color temp startup",
-        numeric("mired", Some(min), Some(max), Some(1.0)),
+        Kind::Numeric {
+            unit: Shared::Static("mired"),
+            min: Some(min),
+            max: Some(max),
+            step: Some(1.0),
+            range_keys: Some((Shared::Static("color_temp_min"), Shared::Static("color_temp_max"))),
+        },
         Place::Config,
         attr(cluster::COLOR, 0x4010, types::UINT16, number(1.0, None), Write::Attribute, None),
     )

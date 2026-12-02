@@ -234,6 +234,12 @@ pub(crate) fn philips_xy(value: &Json) -> Result<(f64, f64)> {
     }
 }
 
+pub(crate) fn move_to_color_temperature_payload(mired: u16, transition: u16, options: [u8; 2]) -> Vec<u8> {
+    let [temp_low, temp_high] = mired.to_le_bytes();
+    let [time_low, time_high] = transition.to_le_bytes();
+    vec![temp_low, temp_high, time_low, time_high, options[0], options[1]]
+}
+
 pub fn plan(message: &Map<String, Json>, target: &Target, tenths: f64) -> Result<Part> {
     let capabilities = target.color;
     ensure!(capabilities.enabled(), "device has no color controls");
@@ -564,7 +570,7 @@ fn xy_hs(x: f64, y: f64) -> (f64, f64) {
         (r - g) / d + 4.0
     };
     (
-        rounded(h * 60.0, 1.0) % 360.0,
+        rounded(h * 60.0, 1.0),
         rounded(100.0 * d / max, 1.0),
     )
 }
@@ -590,9 +596,10 @@ pub fn update(
     let mode = mode
         .or_else(|| device.state.get("color_mode").cloned())
         .or_else(|| {
-            if incoming.contains_key("hue") {
+            let has_xy = incoming.contains_key("x") || incoming.contains_key("y");
+            if incoming.contains_key("hue") || (!has_xy && incoming.contains_key("saturation")) {
                 Some(json!("hs"))
-            } else if !incoming.is_empty() {
+            } else if has_xy {
                 Some(json!("xy"))
             } else if temp.is_some() {
                 Some(json!("color_temp"))
@@ -677,7 +684,7 @@ pub fn update(
                 .get("color_temp_max")
                 .and_then(Json::as_f64)
                 .unwrap_or(65535.0);
-            if low <= high && kelvin.is_finite() {
+            if low <= high && kelvin.is_finite() && kelvin > 0.0 {
                 derived_temp = Some(json!((1_000_000.0 / kelvin).round().clamp(low, high)));
             }
         }
@@ -694,5 +701,39 @@ pub fn update(
     values.extend(next);
     if !values.is_empty() {
         merge(&mut device.state, "color", Json::Object(values));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::devices::common;
+    use crate::store::Device;
+
+    #[test]
+    fn startup_and_live_temperature_share_safe_physical_limits() {
+        let mut lamp = Device::new("00:00:00:00:00:00:00:01".into(), 1);
+        let startup = common::color_temp_startup(153.0, 500.0, &[]);
+        for feature in [&common::COLOR_TEMP, &startup] {
+            assert_eq!(feature.range(&lamp), (Some(153.0), Some(500.0)));
+        }
+        lamp.state.extend([("color_temp_min".into(),json!(188)),("color_temp_max".into(),json!(452))]);
+        for feature in [&common::COLOR_TEMP, &startup] {
+            assert_eq!(feature.range(&lamp), (Some(188.0), Some(452.0)));
+        }
+        lamp.state.insert("color_temp_max".into(), json!(0xffff));
+        assert_eq!(startup.range(&lamp), (Some(188.0), Some(500.0)));
+        lamp.state.insert("color_temp_max".into(), json!(170));
+        assert_eq!(startup.range(&lamp), (Some(153.0), Some(500.0)));
+    }
+
+    #[test]
+    fn partial_saturation_retains_its_color_space_and_later_hue() {
+        let mut lamp = Device::new("00:00:00:00:00:00:00:01".into(), 1);
+        update(&mut lamp, None, None, Map::from_iter([("saturation".into(),json!(87))]));
+        assert_eq!(lamp.state["color_mode"], "hs");
+        assert_eq!(lamp.state["color"], json!({"saturation":87.0}));
+        update(&mut lamp, None, None, Map::from_iter([("hue".into(),json!(260))]));
+        assert_eq!(lamp.state["color"], json!({"hue":260.0,"saturation":87.0}));
     }
 }

@@ -696,7 +696,8 @@ fn apply_zcl_records_from(device: &mut Device, endpoint: Option<u8>, cluster_id:
                 _ if ty == types::FLOAT32 => None,
                 Some(value) => value.as_i64().and_then(|raw| match conv {
                     devices::Conv::Meter { scale, .. } => scale.decode(device, endpoint?, cluster, raw).map(|value| json!(value)),
-                    _ if cluster_id == cluster::COLOR && manufacturer.is_none() && record.id == 7
+                    _ if cluster_id == cluster::COLOR && manufacturer.is_none()
+                        && matches!(record.id, 7 | 0x400b | 0x400c)
                         && !crate::light_color::valid_reported_color_temp(raw) => None,
                     _ => feature.decode_int(raw),
                 }),
@@ -2400,7 +2401,11 @@ impl Hub {
         let frame = zcl::manufacturer_frame(frame_control, manufacturer, seq, command, payload);
         #[cfg(test)]
         if self.capture_zcl(false, nwk, Some(ep), cluster_id, &frame) {
-            let reply = zcl::frame(zcl::FC_SERVER_TO_CLIENT, seq, zcl::cmd::DEFAULT_RSP, &[command, 0]);
+            let reply = if frame_control & zcl::FC_CLUSTER_SPECIFIC == 0 && command == zcl::cmd::WRITE_ATTRIBUTES {
+                zcl::frame(zcl::FC_SERVER_TO_CLIENT, seq, zcl::cmd::WRITE_ATTRIBUTES_RSP, &[0])
+            } else {
+                zcl::frame(zcl::FC_SERVER_TO_CLIENT, seq, zcl::cmd::DEFAULT_RSP, &[command, 0])
+            };
             let (header, body) = zcl::Header::parse(&reply).unwrap();
             return Ok((header, body.to_vec()));
         }
@@ -4089,6 +4094,7 @@ mod tests {
             application_version: Option<u8>,
             firmware: Option<String>,
             meter_factors: Option<[u16; 2]>,
+            color_sync: Option<bool>,
         }
         let directory = std::path::PathBuf::from(std::env::var("ZHUB_DIFFERENTIAL_DIR")?);
         devices::catalog::load_local(&directory)?;
@@ -4101,6 +4107,9 @@ mod tests {
             device.model = Some(fixture.model);
             device.manufacturer = fixture.manufacturer;
             if let Some(topology) = fixture.topology { device.endpoints = topology; }
+            if let Some(sync) = fixture.color_sync {
+                device.options.insert("color_sync".into(),json!(sync));
+            }
             if let Some(factors) = fixture.meter_factors {
                 for attribute in factors {
                     let key = devices::meter::factor_key(fixture.endpoint.unwrap_or(1), fixture.cluster, attribute);
@@ -4956,8 +4965,16 @@ mod tests {
         lamp.options.insert("transition".into(), json!(2.25));
         let group = store::Group { id: 29, name: "Parity test group".into(), matter: true,
             members: vec![store::GroupMember { ieee: lamp.ieee.clone(), ep: 11 }] };
-        let saved = Persisted { devices: BTreeMap::from([(lamp.ieee.clone(), lamp.clone())]),
-            groups: vec![group], ..Persisted::default() };
+        let mut startup_lamp = lamp.clone();
+        startup_lamp.ieee = "00:17:88:01:02:03:04:06".into();
+        startup_lamp.nwk = 0x1235;
+        startup_lamp.name = "Startup temperature fixture".into();
+        startup_lamp.model = Some("LTA009".into());
+        startup_lamp.manufacturer = Some("Signify Netherlands B.V.".into());
+        startup_lamp.state.extend([("color_temp_min".into(),json!(200)),("color_temp_max".into(),json!(400))]);
+        let saved = Persisted { devices: BTreeMap::from([
+            (lamp.ieee.clone(), lamp.clone()), (startup_lamp.ieee.clone(), startup_lamp.clone()),
+        ]), groups: vec![group], ..Persisted::default() };
         let opts = Options {
             device: "mock".into(), baudrate: 460_800, state_path: directory.join("state.json"),
             channel: 11, tx_power: 0, sniff: false, flow_control: crate::radio::Flow::None,
@@ -4973,7 +4990,8 @@ mod tests {
             async move { crate::mqtt::apply(hub, name, message.as_object().unwrap().clone()).await }
         };
         mqtt(json!({"state": "ON","brightness": 120,"color_temp": 250,"transition": 1.25})).await?;
-        crate::web::test_set_level(hub.clone(), &lamp.ieee, json!(0)).await?;
+        crate::web::test_set_feature(hub.clone(), &lamp.ieee, "level", json!(0)).await?;
+        crate::web::test_set_feature(hub.clone(), &lamp.ieee, "color_temp", json!("coolest")).await?;
         crate::mqtt::apply(&hub, "Parity test group", json!({"brightness":1}).as_object().unwrap().clone()).await?;
         assert!(mqtt(json!({"brightness": 151,"transition": 7000})).await.is_err());
         let expected = |group, cluster, command, payload| CapturedZcl {
@@ -4985,6 +5003,7 @@ mod tests {
             expected(false, cluster::LEVEL, 4, vec![120, 12, 0, 0, 0]),
             expected(false, cluster::COLOR, 10, vec![250, 0, 12, 0, 0, 0]),
             expected(false, cluster::LEVEL, 4, vec![0, 22, 0, 0, 0]),
+            expected(false, cluster::COLOR, 10, vec![153, 0, 22, 0, 0, 0]),
             expected(true, cluster::LEVEL, 4, vec![1, 0, 0, 0, 0]),
         ]);
         #[cfg(feature = "matter")]
@@ -4994,8 +5013,22 @@ mod tests {
             assert_eq!(frames, [
                 expected(false, cluster::LEVEL, 0, vec![71, 42, 0, 1, 0]),
                 expected(true, cluster::LEVEL, 4, vec![72, 0xff, 0xff, 0, 1]),
+                expected(false, cluster::COLOR, 10, vec![59, 1, 125, 0, 1, 0]),
             ]);
         }
+        *hub.captured_zcl.lock().unwrap() = Some(Vec::new());
+        crate::web::test_set_feature(hub.clone(), &startup_lamp.ieee, "color_temp_startup", json!("warmest")).await?;
+        crate::web::test_set_feature(hub.clone(), &startup_lamp.ieee, "color_temp_startup", json!("previous")).await?;
+        let frames = hub.captured_zcl.lock().unwrap().take().unwrap();
+        let startup_frame = |value: u16| {
+            let [low, high] = value.to_le_bytes();
+            CapturedZcl {
+                group:false, address:startup_lamp.nwk, endpoint:Some(11), cluster:cluster::COLOR,
+                command:zcl::cmd::WRITE_ATTRIBUTES, manufacturer:None,
+                payload:vec![0x10,0x40,types::UINT16,low,high],
+            }
+        };
+        assert_eq!(frames, [startup_frame(400), startup_frame(0xffff)]);
         std::fs::remove_dir_all(directory)?;
         Ok(())
     }

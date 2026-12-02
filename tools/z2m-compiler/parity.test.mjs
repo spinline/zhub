@@ -129,3 +129,30 @@ test("brightness coverage requires both complete state domains, restored levels 
   checks.at(-1).status = "matched";
   assert.equal(brightnessContractComplete(checks),false);
 });
+
+test("temperature fallback validates the wire case without converting upstream exceptions into matches", async () => {
+  const {temperatureFunctionalEvidence} = await import("./color-contract.mjs");
+  const attribute = {max:0xfeff,special:{0:"Undefined"}};
+  assert.equal(temperatureFunctionalEvidence({input:0},{},{color_temp:0},attribute),
+    "reserved_temperature_not_published");
+  assert.equal(temperatureFunctionalEvidence({input:65535},{},{color_temp:65535},attribute),
+    "reserved_temperature_not_published");
+  const unphysical = {input:1,temperature_domain:"unphysical_mired"};
+  const state = {color_temp:1,color_mode:"color_temp"};
+  assert.equal(temperatureFunctionalEvidence(unphysical,state,{color_temp:1},attribute),
+    "raw_temperature_preserved_without_inventing_color");
+  assert.equal(temperatureFunctionalEvidence(unphysical,{...state,color:{x:0,y:0}},{color_temp:1},attribute),undefined);
+  assert.equal(temperatureFunctionalEvidence(unphysical,state,undefined,attribute),undefined);
+  assert.equal(temperatureFunctionalEvidence({input:65535},{color_temp:65535},{color_temp:65535},attribute),undefined);
+});
+
+test("temperature exceptions remain attached to STATE when the reference emitted no property", () => {
+  const schema = normalizeExposes([{type:"numeric",property:"color_temp",access:1}]);
+  const row = {model:"temperature",source:"generated",exposes:compareExposes(schema,schema),
+    setup:{status:"not_applicable"},converters:{from:[],to:[]}};
+  const behavior = assessBehavior(row,[{
+    feature:"color_temp",temperature_domain:"invalid_zcl",input:0,status:"unverified",
+  }],[]);
+  assert.equal(behavior.coverage[0].directions.state.status,"unverified");
+  assert.equal(behavior.status,"Partially validated");
+});

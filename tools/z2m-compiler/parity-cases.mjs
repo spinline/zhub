@@ -1,3 +1,5 @@
+import {addStandardColorWrites} from "./color-contract.mjs";
+
 // Representative inputs cover common wire values and range boundaries.
 // Selected finite fields also get exhaustive raw-input cases in buildCases.
 const integerTypes = new Map([
@@ -51,7 +53,7 @@ function outboundValues(expose) {
   }
 }
 
-export function buildCases(profile, mapped, schema, deviceType, Zcl, standardLevel) {
+export function buildCases(profile, mapped, schema, deviceType, Zcl, standard) {
   const inbound = [], outbound = [];
   const {model,manufacturer,endpoints:topology} = profile;
   const base = {model,manufacturer,topology,deviceType,catalogAudit:true,generated:true};
@@ -106,7 +108,7 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standardLev
   const standardBrightness = !mapped.ota && !mapped.onEvent && hasSwitch && levelEndpoint.length === 1 &&
     [1,undefined].includes(brightnessExpose?.value_step) && brightnessExpose?.value_max === 254 &&
     [0,1,2].includes(brightnessExpose.value_min) &&
-    mapped.toZigbee.find(converter=>converter.convertSet && converter.key?.includes("brightness")) === standardLevel &&
+    mapped.toZigbee.find(converter=>converter.convertSet && converter.key?.includes("brightness")) === standard.light_onoff_brightness &&
     !mapped.meta?.moveToLevelWithOnOffDisable && !mapped.meta?.omitOptionalLevelAndColorParams &&
     typeof mapped.meta?.turnsOffAtBrightness1 !== "function" && typeof mapped.meta?.noOffTransitionWhenOff !== "function";
 
@@ -186,6 +188,13 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standardLev
         if (!["attribute","tuya","command"].includes(source.kind)) continue;
         const light = !expose.endpoint && source.kind !== "tuya" && (source.light_effect || hasSwitch && ["state","brightness","color_temp"].includes(expose.path[0]));
         const isTemperature = ["color_temp","color_temp_startup"].includes(expose.path[0]);
+        const referenceSet = mapped.toZigbee.find(converter=>converter.convertSet && converter.key?.includes(expose.path[0]));
+        if (isTemperature && !expose.endpoint && !mapped.ota && !mapped.onEvent &&
+            !mapped.meta?.omitOptionalLevelAndColorParams && source.cluster === 0x0300 &&
+            [standard.light_colortemp,standard.light_color_colortemp,standard.light_colortemp_startup].includes(referenceSet) &&
+            referenceSet && colorRange?.[0] >= 50 && colorRange[1] <= 1000) {
+          addStandardColorWrites(outbound,common,expose,profile,colorRange);
+        }
         const values = outboundValues(expose);
         if (isTemperature) {
           values.push(...(expose.presets ?? []).map(({name})=>name));
@@ -350,15 +359,52 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standardLev
   const color = topology.find(ep=>ep.in_clusters.includes(0x0300));
   const colorTypes = zclSources.get(0x0300);
   if (color && colorTypes?.has("attributeReport")) {
-    const expectedXY = shapes.some(expose=>expose.path[0] === "color/color_xy");
-    const expectedHS = shapes.some(expose=>expose.path[0] === "color/color_hs");
-    const sample = (kind,mode,attributes) => {
-      const body = attributes.flatMap(([id,type,value])=>[id&255,id>>8,type,value&255,...(type===0x21?[value>>8]:[])]);
+    const expectedXY = shapes.find(expose=>expose.path[0] === "color/color_xy" && !expose.endpoint);
+    const expectedHS = shapes.find(expose=>expose.path[0] === "color/color_hs" && !expose.endpoint);
+    const sample = (kind,mode,attributes,type="attributeReport") => {
+      const read = type === "readResponse";
+      const payload = ([id,ty,value])=>[id&255,id>>8,...(read?[0]:[]),ty,value&255,...(ty===0x21?[value>>8]:[])];
       pushInbound({key:kind},{endpoint:color.id,cluster:0x0300},
-        [0x18,0,0x0a,8,0,0x30,mode,...body],kind,"attributeReport","sample");
+        [0x18,0,read?1:0x0a,...[ [8,0x30,mode],...attributes].flatMap(payload)],kind,type,"color_contract");
     };
     if (expectedXY) sample("color_xy",1,[[3,0x21,29491],[4,0x21,19661]]);
     if (expectedHS) sample("color_hs",0,[[0,0x20,90],[1,0x20,125]]);
+    const referenceSet = mapped.toZigbee.find(converter=>converter.convertSet && converter.key?.includes("color"));
+    if (!mapped.ota && !mapped.onEvent && !mapped.meta?.omitOptionalLevelAndColorParams &&
+        [standard.light_color,standard.light_color_colortemp].includes(referenceSet) && referenceSet) {
+      const add = (expose,label,value,transition)=>outbound.push({...base,endpoint:color.id,clusters:color.in_clusters,
+        light:label!=="GET",domain:"color_contract",name:`${model}/${expose.path[0]}/${label}`,
+        audit_property:JSON.stringify([null,...expose.path]),color_range:colorRange,
+        ...(label==="GET" ? {read_key:"color",message:{}} : {message:{color:value,transition}})});
+      for (const type of ["attributeReport","readResponse"].filter(type=>colorTypes.has(type))) {
+        if (expectedXY) for (const [x,y] of [[0,0],[0xfeff,10],[10,0xfeff],[21845,21845]])
+          sample("color_xy",1,[[3,0x21,x],[4,0x21,y]],type);
+        if (expectedHS) {
+          for (const [h,s] of [[0,0],[254,254],[1,253],[127,127]])
+            sample("color_hs",0,[[0,0x20,h],[1,0x20,s]],type);
+          if (profile.features.some(feature=>feature.source.cluster===0x0300 && feature.source.attribute===0x4000))
+            sample("enhanced_hue",0,[[0,0x20,60],[0x4000,0x21,50000],[1,0x20,195]],type);
+        }
+      }
+      if (expectedXY) {
+        if (expectedXY.access&4) add(expectedXY,"GET");
+        if (expectedXY.access&2) {
+          add(expectedXY,"xy",{x:0.3197,y:0.4213},1.25);
+          add(expectedXY,"rgb","#663399",0.15);
+          add(expectedXY,"rgb-array",{r:255,g:120,b:40},2.5);
+          add(expectedXY,"xy-min",{x:0,y:0},0);
+        }
+      }
+      if (expectedHS) {
+        if (expectedHS.access&4) add(expectedHS,"GET");
+        if (expectedHS.access&2) {
+          add(expectedHS,"hs",{hue:270,saturation:89},1.25);
+          add(expectedHS,"hue",{hue:280},0.15);
+          add(expectedHS,"saturation",{saturation:67},0);
+          add(expectedHS,"hsv",{hue:240,saturation:77,value:43},1);
+        }
+      }
+    }
   }
   return {inbound,outbound};
 }
