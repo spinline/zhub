@@ -208,7 +208,7 @@ export function compile(sources, manual, { audit = false } = {}) {
           };
       if (![profile.vendor ?? "Tuya", profile.name, profile.description].every(scalar)) throw new Error("invalid profile metadata");
       profiles.push(profile);
-      row.status = "Fully supported";
+      row.status = "Fully converted";
     } catch (error) {
       const custom = ["configure", "onEvent", "fromZigbee", "toZigbee", "endpoint"].some(name => {
         const value = property(node, name);
@@ -235,12 +235,12 @@ export function compile(sources, manual, { audit = false } = {}) {
     }
   }
   for (const row of rows) {
-    if (row.model && row.manufacturer && row.status !== "Fully supported" && !reserved.has(key(row)))
+    if (row.model && row.manufacturer && row.status !== "Fully converted" && !reserved.has(key(row)))
       ambiguousModels.add(row.model);
   }
   const withheld = new Set();
   for (const row of rows) {
-    if (!row.manufacturer && row.status === "Fully supported" && ambiguousModels.has(row.model)) {
+    if (!row.manufacturer && row.status === "Fully converted" && ambiguousModels.has(row.model)) {
       row.status = "Partially supported";
       row.reason = "Model fallback withheld because a specific variant needs review";
       withheld.add(row.model);
@@ -344,7 +344,7 @@ function main([action, ...args]) {
     .map(([status, matching]) => [status, matching.length]));
   const brandCoverage = Object.entries(Object.groupBy(result.definitions, row => row.vendor)).map(([vendor, matching]) => ({
     vendor, fingerprints_or_unresolved: matching.length, outcomes: counts(matching),
-    fully_converted_percent: 100 * matching.filter(row => row.status === "Fully supported").length / matching.length,
+    fully_converted_percent: 100 * matching.filter(row => row.status === "Fully converted").length / matching.length,
   })).sort((a,b) => a.vendor.localeCompare(b.vendor));
   const blockerCounts = Object.entries(Object.groupBy(result.definitions.filter(row => row.reason), row => row.reason))
     .map(([reason, matching]) => ({reason, count: matching.length})).sort((a,b) => b.count - a.count);

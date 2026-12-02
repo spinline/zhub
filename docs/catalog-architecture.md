@@ -271,3 +271,44 @@ Static white-label metadata can update the displayed name, vendor and
 description for an already identified device. Labels do not supply the
 model/manufacturer key, and a label requiring a more specific fingerprint
 than the runtime index can represent is rejected.
+
+## Exposes and converter validation
+
+The catalog workflow runs a parity audit after building the exact upstream
+revision recorded in the ZPC package. To reproduce the audit locally:
+
+```sh
+node tools/z2m-compiler/prepare-reference.mjs /path/to/zigbee-herdsman-converters
+node tools/z2m-compiler/parity.mjs catalog-artifacts/device-catalog.zpc \
+  /path/to/zigbee-herdsman-converters catalog-artifacts
+```
+
+Keep the corresponding `catalog.json` next to the ZPC file. The audit verifies
+that JSON reproduces the packed artifact. A test-only Rust harness opens the
+package with the normal loader and gets each profile's MQTT Exposes from the
+production serializer. Zigbee2MQTT resolves the same fingerprint and evaluates
+the prepared definition in synthetic router and end-device contexts.
+
+The audit compares access bits, value types, ranges, steps, units, choices,
+presets, endpoint mappings and nested schemas. The normalized MQTT aliases are
+listed in `parity-schema.mjs`. Platform link-quality information and additional
+Zhub features are tracked separately. A device's percentage uses reference
+fields as its denominator.
+
+Generated inputs exercise the production state decoder and command planners
+against the actual upstream converters. Results retain wire identifiers,
+endpoints, manufacturer codes and payload bytes. The setup audit captures
+upstream reads, writes, reporting and bindings against Zhub's interview
+planning. Exposes that depend on device responses, additional converter inputs,
+and unhandled manufacturer hooks are recorded as remaining coverage gaps.
+These simulations use synthetic endpoint descriptors and selected meter
+factors. Hardware verification is tracked separately.
+
+`parity.md` provides per-profile results, brand totals and the most frequent
+findings. `parity.json` includes field-level diagnostics and converter
+coverage, while `parity-inbound.json` and `parity-outbound.json` hold the
+actual test inputs and outputs. Compiler results use **Fully converted** for
+successful translation. **Fully Supported** is reserved for profiles that
+meet the separate Exposes and converter criteria. The established differential
+fixtures continue to gate releases. New audit mismatches remain in the report
+so existing profiles can keep shipping while gaps are fixed.

@@ -282,14 +282,17 @@ pub fn stage_restore(data_dir: &Path, bytes: &[u8]) -> Result<()> {
     result
 }
 
-pub fn apply_pending(state_path: &Path) -> Result<()> {
+pub fn apply_pending(
+    state_path: &Path,
+    configuration: Option<(&Path, &crate::config::FileConfig)>,
+) -> Result<bool> {
     let data_dir = state_path
         .parent()
         .filter(|dir| !dir.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let pending = data_dir.join(PENDING);
     if !pending.try_exists()? {
-        return Ok(());
+        return Ok(false);
     }
     let uploaded = fs::read(pending.join(ARCHIVE))
         .context("cannot open staged backup")
@@ -303,7 +306,11 @@ pub fn apply_pending(state_path: &Path) -> Result<()> {
             uploaded
                 .as_ref()
                 .map_err(|err| anyhow::anyhow!("{err:#}"))?;
-            let old = Backup::snapshot(Persisted::load(state_path)?, data_dir)?;
+            let mut current = Persisted::load(state_path)?;
+            if let Some((_, config)) = configuration {
+                config.apply_preferences(&mut current.settings)?;
+            }
+            let old = Backup::snapshot(current, data_dir)?;
             let partial = pending.join("before-restore.tmp");
             if partial.exists() {
                 fs::remove_file(&partial)?;
@@ -319,13 +326,16 @@ pub fn apply_pending(state_path: &Path) -> Result<()> {
             Err(err) => {
                 warn!("Restore canceled before changing the current state: {err:#}");
                 remove_dir(&pending)?;
-                return Ok(());
+                return Ok(false);
             }
         }
     };
     let restored = uploaded.and_then(|mut backup| {
         prepare_restore(&mut backup, &old);
         replace_state(state_path, data_dir, &pending, &backup)?;
+        if let Some((path, _)) = configuration {
+            crate::config::FileConfig::save(path, Some(&backup.state.settings), None)?;
+        }
         info!(
             "Restored backup with {} Zigbee devices and {} Matter records",
             backup.state.devices.len(),
@@ -333,6 +343,7 @@ pub fn apply_pending(state_path: &Path) -> Result<()> {
         );
         Ok(())
     });
+    let success = restored.is_ok();
     if let Err(err) = restored {
         warn!("Backup restore failed, recovering the previous state: {err:#}");
         replace_state(state_path, data_dir, &pending, &old)
@@ -346,7 +357,7 @@ pub fn apply_pending(state_path: &Path) -> Result<()> {
     if let Err(err) = fs::remove_file(previous.join(ARCHIVE)) {
         warn!("Cannot remove the completed restore upload: {err}");
     }
-    Ok(())
+    Ok(success)
 }
 
 fn prepare_restore(backup: &mut Backup, old: &Backup) {
@@ -475,13 +486,41 @@ mod tests {
         state(800).save(&path).unwrap();
         stage_restore(&dir.0, &zip).unwrap();
         assert!(stage_restore(&dir.0, &zip).is_err());
-        apply_pending(&path).unwrap();
+        apply_pending(&path, None).unwrap();
         let restored = Persisted::load(&path).unwrap();
         assert!(!restored.settings.matter.enabled);
         assert_eq!(restored.network.unwrap().nwk_frame_counter, 800);
         assert!(!dir.0.join("matter").exists());
         assert!(dir.0.join(PREVIOUS).join(ROLLBACK).is_file());
-        apply_pending(&path).unwrap();
+        apply_pending(&path, None).unwrap();
+    }
+
+    #[test]
+    fn a_legacy_backup_restores_toml_preferences_but_keeps_target_startup_settings() {
+        use crate::config::FileConfig;
+
+        let dir = TestDir::new();
+        let path = dir.0.join(STATE);
+        let config_path = dir.0.join("zhub.toml");
+        let mut archived = state(500);
+        archived.settings.permit_join_seconds = 85;
+        archived.settings.mqtt.password = Some("archived-password".into());
+        archived.settings.log_level = Some("warn".into());
+        let zip = download(archived, &dir.0).unwrap();
+
+        state(800).save(&path).unwrap();
+        fs::write(&config_path, "device = '/dev/test'\n[ota]\nblock_delay_ms = 150\n[settings]\npermit_join_seconds = 120\n").unwrap();
+        let config = FileConfig::load(&config_path, true).unwrap();
+        stage_restore(&dir.0, &zip).unwrap();
+        assert!(apply_pending(&path, Some((&config_path, &config))).unwrap());
+        let config = FileConfig::load(&config_path, true).unwrap();
+        let mut settings = store::Settings::default();
+        config.apply_preferences(&mut settings).unwrap();
+        assert_eq!(settings.permit_join_seconds, 85);
+        assert_eq!(settings.mqtt.password.as_deref(), Some("archived-password"));
+        assert_eq!(settings.log_level.as_deref(), Some("warn"));
+        assert_eq!(config.device.as_deref(), Some("/dev/test"));
+        assert_eq!(config.ota.block_delay_ms, 150);
     }
 
     #[test]
@@ -498,7 +537,7 @@ mod tests {
 
         let path = target.0.join(STATE);
         stage_restore(&target.0, &zip).unwrap();
-        apply_pending(&path).unwrap();
+        apply_pending(&path, None).unwrap();
         let restored = Persisted::load(&path).unwrap();
         assert!(!restored.settings.matter.enabled);
         assert_eq!(restored.matter_endpoints["sensor"], 20);
@@ -531,7 +570,7 @@ mod tests {
         write_private(&dir.0.join(PENDING).join(ROLLBACK), &old).unwrap();
         fs::write(dir.0.join(PENDING).join(ARCHIVE), b"damaged").unwrap();
         state(100).save(&path).unwrap();
-        apply_pending(&path).unwrap();
+        apply_pending(&path, None).unwrap();
         assert_eq!(
             Persisted::load(&path)
                 .unwrap()

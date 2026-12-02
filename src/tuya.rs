@@ -11,10 +11,24 @@ pub mod cmd {
     pub const DATA_RESPONSE: u8 = 0x01;
     pub const DATA_REPORT: u8 = 0x02;
     pub const DATA_QUERY: u8 = 0x03;
+    pub const MCU_VERSION_REQUEST: u8 = 0x10;
+    pub const MCU_VERSION_RESPONSE: u8 = 0x11;
     pub const ACTIVE_STATUS_REPORT_ALT: u8 = 0x05;
     pub const ACTIVE_STATUS_REPORT: u8 = 0x06;
     pub const MCU_SYNC_TIME: u8 = 0x24;
     pub const GATEWAY_CONNECTION_STATUS: u8 = 0x25;
+}
+
+// ZCL UINT16 transaction payload (independent of the frame sequence).
+pub const MCU_VERSION_REQUEST_BODY: [u8; 2] = 2u16.to_le_bytes();
+
+pub fn firmware_id(zcl_version: u8, response: &[u8]) -> Option<String> {
+    let mcu_version = *response.get(2)?;
+    if zcl_version == 0 || mcu_version == 0 {
+        return None;
+    }
+    let decode = |version: u8| format!("{}.{}.{}", version >> 6, (version >> 4) & 3, version & 15);
+    Some(format!("Zigbee module: {}, MCU module: {}", decode(zcl_version), decode(mcu_version)))
 }
 
 pub mod dp_type {

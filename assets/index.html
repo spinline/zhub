@@ -352,8 +352,12 @@
     </div>
     <div class="card"><h3>Web UI password</h3><div id="setPassword"></div></div>
     <div class="card"><h3>Network</h3><dl class="info" id="setNetwork"></dl><div id="setTxPower"></div></div>
-    <div class="card"><h3>Adapter</h3><dl class="info" id="setAdapter"></dl></div>
-    <div class="card"><h3>Device firmware updates</h3><dl class="info" id="setOta"></dl></div>
+    <div class="card">
+      <h3>Adapter and startup</h3>
+      <dl class="info" id="setAdapter"></dl>
+      <p class="desc">Edit startup settings in TOML, then restart Zhub.</p>
+    </div>
+    <div class="card"><h3>Device firmware updates</h3><div id="setOta"></div></div>
     <div class="card"><h3>Availability and joining</h3><div id="setGeneral"></div></div>
     <div class="card">
       <h3>Backup &amp; Restore</h3>
@@ -408,7 +412,7 @@
 <main id="pageLogs" hidden>
   <div class="card">
     <div class="log-tools">
-      <label>Level <select id="logLevel"></select></label>
+      <label>Level <select id="logLevel"></select></label><span id="logOverride" class="desc" hidden></span>
       <label><input type="checkbox" id="logPause"> Pause</label>
       <span id="logNote"></span>
     </div>
@@ -2425,17 +2429,34 @@ async function loadSettings() {
     "Radio output of the dongle. Higher reaches farther devices. Applies now and after restarts. " +
     "Channel, PAN ID and network key cannot be changed here: every device would have to be paired again.",
     (dbm) => api("/api/hub/tx_power", { dbm }).then(r => toast(`Transmit power: ${r.tx_power} dBm`))));
+  const startupLabels = {
+    device: "Serial port", baudrate: "Baud rate", flow_control: "Flow control", listen: "Listen address",
+    state: "State path", log_file: "Log file", log_level: "Log level", RUST_LOG: "RUST_LOG",
+    firmware_serial: "Adapter firmware UART settings",
+  };
   infoRows($("#setAdapter"), [
+    ["Configuration", info.config_path],
+    ["Startup overrides", info.startup_overrides.map(key => startupLabels[key] ?? key).join(", ")],
     ["Serial port", info.serial_port],
     ["Baud rate", String(info.baudrate)],
     ["Flow control", info.flow_control ?? "None"],
   ]);
-  infoRows($("#setOta"), [
-    ["Block interval", `${info.ota.block_delay_ms} ms`],
-    ["Block interval when busy", `${info.ota.busy_block_delay_ms} ms`],
-    ["Default block size limit", `${info.ota.max_block_size} bytes`],
-    ["Transfer inactivity timeout", `${info.ota.idle_timeout_seconds} s`],
-  ]);
+  if (!$("#setOta").contains(document.activeElement)) {
+    const saveOta = key => value => saveSettings({ota: {[key]: value}}).then(() => {
+      if ($("#setOta").contains(document.activeElement)) document.activeElement.blur();
+      return loadSettings();
+    });
+    $("#setOta").replaceChildren(
+      numberSetting("Block interval", "ms", info.ota.block_delay_ms, {min: 50, max: 5000},
+        "", saveOta("block_delay_ms")),
+      numberSetting("Busy block interval", "ms", info.ota.busy_block_delay_ms, {min: 50, max: 5000},
+        "At least as long as the normal block interval.", saveOta("busy_block_delay_ms")),
+      numberSetting("Default block size limit", "bytes", info.ota.max_block_size, {min: 10, max: 64},
+        "Device-specific limits still apply.", saveOta("max_block_size")),
+      numberSetting("Transfer inactivity timeout", "s", info.ota.idle_timeout_seconds, {min: 10, max: 3600},
+        "", saveOta("idle_timeout_seconds")),
+    );
+  }
   $("#setGeneral").replaceChildren(
     numberSetting("Mains-powered devices offline after", "min", hubSettings.availability_mains_minutes, { min: 1, max: 1440 },
       "Lights and plugs report at least every 5 minutes; without any message for this long the card shows Offline.",
@@ -2456,6 +2477,10 @@ async function loadSettings() {
   const options = LOG_LEVELS.some(([v]) => v === info.log_level) ? LOG_LEVELS : [[info.log_level, info.log_level], ...LOG_LEVELS];
   select.replaceChildren(...options.map(([v, t]) => el("option", { value: v, textContent: t })));
   select.value = info.log_level;
+  select.disabled = info.log_level_locked;
+  $("#logOverride").hidden = !info.log_level_locked;
+  $("#logOverride").textContent = info.startup_overrides.includes("RUST_LOG")
+    ? "Set by RUST_LOG" : "Set by --log-level";
   setPageStatus("settings", "ready");
   render();
 }

@@ -351,6 +351,11 @@ pub fn is_color_internal(key: &str) -> bool {
     )
 }
 
+/// ZCL defines zero as undefined, and 0xff00 through 0xffff are reserved.
+pub(crate) fn valid_reported_color_temp(raw: i64) -> bool {
+    (1..=0xfeff).contains(&raw)
+}
+
 pub fn apply_reports(
     device: &mut crate::store::Device,
     features: &[Feature],
@@ -399,6 +404,7 @@ pub fn apply_reports(
         .iter()
         .find(|item| item.id == 7)
         .and_then(|item| item.value.as_ref()?.as_i64())
+        .filter(|&raw| valid_reported_color_temp(raw))
         .map(|n| json!(n));
     if incoming_mode.is_some() || color_temp.is_some() || !state.is_empty() {
         update(device, incoming_mode, color_temp, state);

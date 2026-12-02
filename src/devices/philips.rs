@@ -10,10 +10,10 @@ use super::{Action, Command, CommandFrame, Conv, Feature, Kind, Place, Preset, S
 use crate::zcl::{cluster, types};
 
 /// Signify's manufacturer-specific cluster carrying Hue effects
-const HUE_EFFECT_CLUSTER: u16 = 0xFC03;
+pub(crate) const HUE_EFFECT_CLUSTER: u16 = 0xFC03;
 /// Signify's cluster the Hue switches send their button notifications on
 
-const SIGNIFY: u16 = 0x100B;
+pub(crate) const SIGNIFY: u16 = 0x100B;
 
 /// ZCL Trigger Effect identifiers
 const ZCL_EFFECTS: &[(&str, u8)] = &[
@@ -291,18 +291,28 @@ pub(crate) struct AtomicLight {
 }
 
 pub(crate) fn has_light_profile(device: &crate::store::Device) -> bool {
-    crate::devices::feature_snapshot(device)
-        .iter()
-        .any(|feature| {
-            matches!(
-                feature.source,
-                Source::Command(Command::HueEffect | Command::HueColorEffect)
-            )
-        })
+    has_effect(crate::devices::feature_snapshot(device).as_ref())
+}
+
+pub(crate) fn has_effect(features: &[Feature]) -> bool {
+    features.iter().any(|feature| matches!(
+        feature.source, Source::Command(Command::HueEffect | Command::HueColorEffect)
+    ))
 }
 
 pub(crate) fn can_use_native_light(device: &crate::store::Device) -> bool {
     device.endpoint_with(HUE_EFFECT_CLUSTER).is_some() && has_light_profile(device)
+}
+
+fn effect_speed(value: &serde_json::Value) -> f64 {
+    // Philips2's upstream converter converts to Number and writes a Uint8.
+    // Its NaN path writes zero; keep that coercion local to this field.
+    let speed = match value {
+        serde_json::Value::Bool(enabled) => f64::from(u8::from(*enabled)),
+        serde_json::Value::String(text) => text.trim().parse().unwrap_or(0.0),
+        _ => value.as_f64().unwrap_or(0.0),
+    };
+    if speed.is_nan() { 0.0 } else { speed.clamp(0.0, 1.0) }
 }
 
 pub(crate) fn atomic_light(
@@ -345,17 +355,8 @@ pub(crate) fn atomic_light(
     let brightness = number("brightness")?
         .or(number("brightness_percent")?.map(|n| (n * 255.0 / 100.0).round()))
         .map(|value| value.clamp(1.0, 254.0) as u8);
-    let preset = message
-        .get("color_temp")
-        .and_then(Value::as_str)
-        .and_then(|text| match text {
-            "warmest" => max,
-            "warm" => Some(454.0),
-            "neutral" => Some(370.0),
-            "cool" => Some(250.0),
-            "coolest" => min,
-            _ => None,
-        });
+    let preset = message.get("color_temp").and_then(Value::as_str)
+        .and_then(|text| common::color_temp_preset(text, min, max));
     let temperature = if let Some(percent) = number("color_temp_percent")? {
         let minimum = min.unwrap_or(154.0);
         Some((minimum + percent * (max.unwrap_or(500.0) - minimum) / 100.0).round())
@@ -422,9 +423,11 @@ pub(crate) fn atomic_light(
     } else if (xy.is_some() || temperature.is_some()) && !message.contains_key("effect") {
         state.push(("effect", json!("none")));
     }
-    if let Some(speed) = number("effect_speed")? {
+    if let Some(value) = message.get("effect_speed").filter(|value| !value.is_null()) {
         flags |= 0x80;
-        fields.push((speed.clamp(0.0, 1.0) * 255.0) as u8);
+        let speed = effect_speed(value);
+        fields.push((speed * 255.0) as u8);
+        state.push(("effect_speed", json!(speed)));
     }
     let scale = number("gradient_scale")?;
     let offset = number("gradient_offset")?;
@@ -452,7 +455,7 @@ pub(crate) fn atomic_light(
 }
 
 const GRADIENT_MAX: (f64, f64) = (0.7347, 0.8264);
-const GRADIENT_STYLES: &[&str] = &["linear", "scattered", "mirrored"];
+pub(crate) const GRADIENT_STYLES: &[&str] = &["linear", "scattered", "mirrored"];
 
 pub(super) fn gradient_scene(value: &serde_json::Value) -> Result<CommandFrame> {
     let name = value
@@ -480,7 +483,7 @@ pub(super) fn gradient_scene_feature() -> Feature {
 
 pub(crate) fn effect_message(
     message: &serde_json::Map<String, serde_json::Value>,
-) -> Result<Option<(CommandFrame, String)>> {
+) -> Result<Option<(CommandFrame, String, Option<f64>)>> {
     let Some(name) = message.get("effect").and_then(serde_json::Value::as_str) else {
         return Ok(None);
     };
@@ -495,17 +498,7 @@ pub(crate) fn effect_message(
         .filter(|value| !value.is_null())
         .map(crate::light_color::philips_xy)
         .transpose()?;
-    let speed = message
-        .get("effect_speed")
-        .filter(|value| !value.is_null())
-        .map(|value| {
-            value
-                .as_f64()
-                .or_else(|| value.as_str()?.parse().ok())
-                .filter(|speed| speed.is_finite())
-                .ok_or_else(|| anyhow::anyhow!("effect_speed must be numeric"))
-        })
-        .transpose()?;
+    let speed = message.get("effect_speed").filter(|value| !value.is_null()).map(effect_speed);
     if color.is_none() && speed.is_none() {
         return Ok(None);
     }
@@ -519,9 +512,9 @@ pub(crate) fn effect_message(
     }
     payload.push(id);
     if let Some(speed) = speed {
-        payload.push((speed.clamp(0.0, 1.0) * 255.0) as u8);
+        payload.push((speed * 255.0) as u8);
     }
-    Ok(Some((hue_frame(payload), name.to_owned())))
+    Ok(Some((hue_frame(payload), name.to_owned(), speed)))
 }
 
 pub(super) fn gradient_frame(value: &serde_json::Value) -> Result<CommandFrame> {
@@ -937,7 +930,7 @@ mod tests {
         );
         assert!(payload(json!({"color_temp":65536})).is_err());
         assert!(payload(json!({"color_temp":-1})).is_err());
-        assert!(payload(json!({"effect_speed":"NaN"})).is_err());
+        assert_eq!(payload(json!({"effect_speed":"NaN"})).unwrap(), [0x80, 0, 0]);
         assert!(payload(json!({"state":true,"brightness":100})).is_err());
         assert!(payload(json!({"color":{"x":1.001,"y":0.5}})).is_err());
         assert_eq!(

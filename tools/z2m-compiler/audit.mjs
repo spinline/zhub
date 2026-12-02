@@ -30,7 +30,7 @@ export function catalogAudit(result, upstream, manualCount) {
   }
 
   for (const row of result.definitions) {
-    if (row.status === "Fully supported") continue;
+    if (row.status === "Fully converted") continue;
     if (row.reason === "Existing profile preserved; upstream behavior not reclassified") {
       preserved++;
       continue;

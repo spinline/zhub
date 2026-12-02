@@ -491,7 +491,7 @@ impl Hub {
                         return;
                     };
                     let deadline =
-                        active.deadline(Duration::from_secs(hub.ota_config.idle_timeout_seconds));
+                        active.deadline(Duration::from_secs(hub.ota_settings().idle_timeout_seconds));
                     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                         hub.ota_finish_locked(
                             &ieee,
@@ -936,19 +936,20 @@ impl Hub {
                             && !active.cancel.load(AtomicOrdering::Relaxed)
                     })?;
                     let foreground = *self.ota_foreground.lock().unwrap();
+                    let config = self.ota_settings();
                     let delay = block_delay(
                         Instant::now(),
                         active.last_block,
                         foreground,
                         spacing,
-                        self.ota_config,
+                        config,
                     );
                     if delay.is_zero() {
                         let (payload, next) = match active.image.as_ref()?.block(
                             request,
                             offset,
                             max,
-                            self.ota_config.max_block_size,
+                            config.max_block_size,
                         ) {
                             Ok(data) => data,
                             Err(error) => {

@@ -166,6 +166,8 @@ pub enum Conv {
     Number { divisor: f64, invalid: Option<i64> },
     /// On when raw == on; writes use the on/off values
     Bool { on: i64, off: i64 },
+    /// Read an option flag from a bitmap and write that flag as the entire value.
+    OptionFlag(u32),
     /// A single bit (read-only)
     Bit(u32),
     InvertedBit(u32),
@@ -194,7 +196,7 @@ impl Conv {
                 Some(round2(raw as f64 / divisor))
             }
             Self::Bool { on, .. } => Some(Json::Bool(raw == on)),
-            Self::Bit(bit) => Some(Json::Bool(raw >> bit & 1 == 1)),
+            Self::OptionFlag(bit) | Self::Bit(bit) => Some(Json::Bool(raw >> bit & 1 == 1)),
             Self::InvertedBit(bit) => Some(Json::Bool(raw >> bit & 1 == 0)),
             Self::IasNotificationBit { bit, inverted, .. } => Some(Json::Bool((raw >> bit & 1 != 0) ^ inverted)),
             Self::Enum(map) => map
@@ -205,7 +207,7 @@ impl Conv {
             Self::BatteryHalfPercent => (raw != 0xFF).then(|| json!((raw / 2).clamp(0, 100))),
             Self::Illuminance => match raw {
                 0 => Some(json!(0)),
-                1..=0xfffe => Some(round2(10_f64.powf((raw - 1) as f64 / 10_000.0))),
+                1..=0xfffe => Some(json!(10_f64.powf((raw - 1) as f64 / 10_000.0))),
                 _ => None,
             },
             Self::Transform { ref decode, .. } => transform::decode(decode, raw).map(|value| json!(value)),
@@ -229,6 +231,10 @@ impl Conv {
             },
             Self::Bool { on, off } => match value.as_bool() {
                 Some(b) => Ok(if b { on } else { off }),
+                None => bail!("expected true or false"),
+            },
+            Self::OptionFlag(bit) => match value.as_bool() {
+                Some(enabled) => Ok(i64::from(enabled) << bit),
                 None => bail!("expected true or false"),
             },
             Self::Enum(map) => {
@@ -523,6 +529,9 @@ impl Feature {
     pub fn decode_int(&self, raw: i64) -> Option<Json> {
         if let Some(preset) = self.special_preset(raw) {
             return Some(json!(preset.name));
+        }
+        if let Source::Tuya { conv: Conv::Number { divisor, invalid }, .. } = self.source {
+            return (invalid != Some(raw)).then(|| json!(raw as f64 / divisor));
         }
         self.source.conv()?.decode_int(raw)
     }

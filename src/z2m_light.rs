@@ -386,14 +386,7 @@ fn color_temp(message: &Map<String, Json>, target: &Target) -> Result<Part> {
         message.get("color_temp").cloned().unwrap_or(Json::Null)
     };
     if let Some(name) = value.as_str() {
-        let preset = match name {
-            "warmest" => max,
-            "warm" => Some(454.0),
-            "neutral" => Some(370.0),
-            "cool" => Some(250.0),
-            "coolest" => min,
-            _ => None,
-        };
+        let preset = crate::devices::common::color_temp_preset(name, min, max);
         if let Some(p) = preset {
             value = json!(p);
         }
@@ -410,7 +403,7 @@ fn color_temp(message: &Map<String, Json>, target: &Target) -> Result<Part> {
         mired = m;
     }
     let (transition_time, _) = transition(message, target)?;
-    let mut payload = u16_le(mired).to_vec();
+    let mut payload = (mired.clamp(0.0, 65_535.0) as u16).to_le_bytes().to_vec();
     payload.extend(u16_le(transition_time));
     payload.extend(OPTIONS);
     Ok(Part {

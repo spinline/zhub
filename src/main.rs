@@ -81,7 +81,7 @@ struct Args {
     #[arg(long)]
     reset_ui_password: bool,
 
-    /// Log level (RUST_LOG takes precedence; a level saved in the UI overrides both)
+    /// Log level (RUST_LOG takes precedence over startup arguments and TOML)
     #[arg(long, default_value = "info")]
     log_level: String,
 
@@ -91,10 +91,10 @@ struct Args {
 }
 
 impl Args {
-    fn apply_config(&mut self, config: config::FileConfig, matches: &clap::ArgMatches) {
+    fn apply_config(&mut self, config: &config::FileConfig, matches: &clap::ArgMatches) {
         let from_file = |name| matches.value_source(name) != Some(ValueSource::CommandLine);
-        if from_file("device") && let Some(device) = config.device {
-            self.device = device;
+        if from_file("device") && let Some(device) = &config.device {
+            self.device.clone_from(device);
         }
         if from_file("baudrate") && let Some(baudrate) = config.baudrate {
             self.baudrate = baudrate;
@@ -102,14 +102,14 @@ impl Args {
         if from_file("flow_control") && let Some(flow_control) = config.flow_control {
             self.flow_control = flow_control;
         }
-        if from_file("listen") && let Some(listen) = config.listen {
-            self.listen = listen;
+        if from_file("listen") && let Some(listen) = &config.listen {
+            self.listen.clone_from(listen);
         }
-        if from_file("state") && let Some(state) = config.state {
-            self.state = state;
+        if from_file("state") && let Some(state) = &config.state {
+            self.state.clone_from(state);
         }
-        if from_file("log_file") && let Some(log_file) = config.log.file {
-            self.log_file = Some(log_file);
+        if from_file("log_file") && let Some(log_file) = &config.log.file {
+            self.log_file = Some(log_file.clone());
         }
     }
 }
@@ -126,25 +126,55 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let file = config::FileConfig::load(args.config.as_deref())?;
-    let ota = file.ota;
-    args.apply_config(file, &matches);
+    let is_explicit = |name| matches.value_source(name) == Some(ValueSource::CommandLine);
+    if std::env::var_os("ZHUB_ENTWARE_DEFAULTS").is_some() {
+        if !is_explicit("baudrate") { args.baudrate = 460_800; }
+        if !is_explicit("flow_control") { args.flow_control = radio::Flow::Software; }
+        if !is_explicit("log_level") { args.log_level = "info,ziggurat_driver=warn".into(); }
+        if !is_explicit("log_file") { args.log_file = Some("/opt/var/log/zhub.log".into()); }
+    }
 
-    let level = std::env::var("RUST_LOG").unwrap_or_else(|_| args.log_level.clone());
+    let config_path = match &args.config {
+        Some(path) => path.clone(),
+        None if is_explicit("state") && !Path::new(config::DEFAULT_PATH).try_exists()? => {
+            args.state.with_file_name("zhub.toml")
+        }
+        None => PathBuf::from(config::DEFAULT_PATH),
+    };
+    let file = config::FileConfig::load(&config_path, args.config.is_some())?;
+    args.apply_config(&file, &matches);
+    anyhow::ensure!(args.state != config_path, "the configuration and state paths must be different");
+
+    let rust_log = std::env::var("RUST_LOG").ok();
+    let mut startup_overrides: Vec<_> = ["device", "baudrate", "flow_control", "listen", "state", "log_file"]
+        .into_iter().filter(|name| is_explicit(name)).collect();
+    if is_explicit("log_level") || rust_log.is_some() {
+        startup_overrides.push(if rust_log.is_some() { "RUST_LOG" } else { "log_level" });
+    }
+    let log_override = rust_log.is_some() || is_explicit("log_level");
+    let level = if log_override {
+        rust_log.as_deref().unwrap_or(&args.log_level)
+    } else {
+        file.log.level.as_deref().unwrap_or(&args.log_level)
+    };
     // The service logs to a file, where color codes are just noise
     let ansi = args.log_file.is_none() && std::io::stderr().is_terminal();
-    let logging = logging::Logging::init(&level, ansi, args.log_file.as_deref())?;
+    let logging = logging::Logging::init(level, ansi, args.log_file.as_deref())?;
 
     // The router has four cores but the work is mostly I/O; two threads save memory
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()?;
-    runtime.block_on(run(args, ota, logging))
+    runtime.block_on(run(args, config_path, file, startup_overrides, log_override, logging))
 }
 
-async fn run(args: Args, ota: config::Ota, logging: std::sync::Arc<logging::Logging>) -> Result<()> {
-    backup::apply_pending(&args.state).context("cannot complete backup restore")?;
+async fn run(args: Args, config_path: PathBuf, file: config::FileConfig,
+    mut startup_overrides: Vec<&'static str>, log_override: bool, logging: std::sync::Arc<logging::Logging>,
+) -> Result<()> {
+    let restored = backup::apply_pending(&args.state, Some((&config_path, &file)))
+        .context("cannot complete backup restore")?;
+    let file = if restored { config::FileConfig::load(&config_path, args.config.is_some())? } else { file };
     let data_dir = args.state.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
     match devices::catalog::load_local(data_dir) {
         Ok(Some(count)) => info!("Indexed {count} profiles from the legacy JSON file"),
@@ -152,6 +182,12 @@ async fn run(args: Args, ota: config::Ota, logging: std::sync::Arc<logging::Logg
         Err(error) => tracing::warn!("Using bundled device profiles: {error:#}"),
     }
     let mut saved = store::Persisted::load(&args.state)?;
+    file.apply_preferences(&mut saved.settings)?;
+    if args.state.is_file() && !file.has_preferences()
+        && let Err(error) = config::FileConfig::save(&config_path, Some(&saved.settings), None)
+    {
+        tracing::warn!("Could not migrate saved preferences to TOML: {error:#}");
+    }
     if args.reset_ui_password && saved.settings.ui_auth.take().is_some() {
         saved.save(&args.state)?;
     }
@@ -202,6 +238,11 @@ async fn run(args: Args, ota: config::Ota, logging: std::sync::Arc<logging::Logg
         }
     };
 
+    if serial != cli_serial {
+        // A firmware upload can change the UART settings of the connected adapter.
+        startup_overrides.push("firmware_serial");
+        tracing::info!("Using the adapter's saved firmware serial settings");
+    }
     let hub = hub::Hub::start(
         hub::Options {
             device: args.device,
@@ -211,7 +252,11 @@ async fn run(args: Args, ota: config::Ota, logging: std::sync::Arc<logging::Logg
             channel: args.channel,
             tx_power: args.tx_power,
             sniff: args.sniff,
-            ota,
+            ota: file.ota,
+            config_path,
+            startup_overrides,
+            log_override,
+            default_log_filter: args.log_level,
             logging,
         },
         saved,
@@ -260,12 +305,12 @@ mod config_tests {
             .unwrap();
         let mut args = Args::from_arg_matches(&matches).unwrap();
         args.apply_config(
-            config::FileConfig {
+            &config::FileConfig {
                 baudrate: Some(460_800),
                 device: Some("/dev/ttyACM0".into()),
                 flow_control: Some(radio::Flow::Hardware),
                 state: Some("/srv/zhub/state.json".into()),
-                log: config::Log { file: Some("/srv/zhub/zhub.log".into()) },
+                log: config::Log { file: Some("/srv/zhub/zhub.log".into()), ..Default::default() },
                 ..Default::default()
             },
             &matches,

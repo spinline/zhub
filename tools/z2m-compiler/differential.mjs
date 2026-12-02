@@ -1,17 +1,17 @@
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, copyFileSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { createDevice, fingerprint, openReference } from "./reference-context.mjs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import assert from "node:assert/strict";
+import { isDeepStrictEqual } from "node:util";
 
-const [packagePath, reportPath, upstreamPath] = process.argv.slice(2);
+const [packagePath, reportPath, upstreamPath, auditPath] = process.argv.slice(2);
 if (!packagePath || !reportPath || !upstreamPath)
   throw new Error("Usage: differential.mjs <catalog.zpc> <report.json> <built upstream checkout>");
-const upstream = resolve(upstreamPath);
-const require = createRequire(join(upstream, "package.json"));
-const reference = require(join(upstream, "dist/index.js"));
-const { Zcl } = require("zigbee-herdsman");
+const {upstream, require, reference, Zcl, provenance, readManufacturerCode} = openReference(packagePath,upstreamPath);
+const audit = auditPath ? JSON.parse(readFileSync(auditPath,"utf8")) : {inbound:[],outbound:[],custom_clusters:{}};
+const customClusters = fixture => fixture.catalogAudit ? audit.custom_clusters[fingerprint(fixture)] ?? {} : {};
 const tuya = require(join(upstream, "dist/lib/tuya.js"));
 const modern = require(join(upstream, "dist/lib/modernExtend.js"));
 const philips = require(join(upstream,"dist/lib/philips.js"));
@@ -25,23 +25,6 @@ const transformProfile = {
       operations:[{op:"signed",width:8},{op:"scale",multiply:1,divide:10,offset:0}],
       encode:[{op:"inverse_scale",multiply:1,divide:10,offset:0},{op:"round",mode:"nearest"},{op:"signed_bits",width:8}]}}],
 };
-const catalog = readFileSync(packagePath);
-if (catalog.subarray(0,8).toString() !== "ZHUBPC01") throw new Error("Invalid ZPC signature");
-const metadata = JSON.parse(catalog.subarray(16,16+catalog.readUInt32LE(12)).toString());
-const git = ["-C",upstream];
-const revision = execFileSync("git",[...git,"rev-parse","HEAD"],{encoding:"utf8"}).trim();
-const dirty = execFileSync("git",[...git,"status","--porcelain","--untracked-files=no"],{encoding:"utf8"}).trim();
-const built = JSON.parse(readFileSync(join(upstream,"dist/zhub-reference.json"),"utf8"));
-if (revision !== metadata.source_commit || dirty || built.commit !== revision)
-  throw new Error("Zigbee2MQTT reference and catalog must use the same clean upstream commit");
-const provenance = {
-  commit: revision,
-  converter: require("./package.json").version,
-  herdsman: require("zigbee-herdsman/package.json").version,
-};
-if (built.converter !== provenance.converter || built.herdsman !== provenance.herdsman)
-  throw new Error("Zigbee2MQTT reference dependencies changed after the build");
-
 const fixtures = [];
 function attribute(model, cluster, attr, type, values, manufacturer, extra={}) {
   for (const value of values) {
@@ -285,19 +268,41 @@ const endpointReference = () => reference.prepareDefinition({model:endpointModel
     name:"threshold",description:"Threshold",cluster:"msTemperatureMeasurement",attribute:{ID:0x0210,type:0x21},
     endpointNames:["remote"],valueMin:1,valueMax:100,access:"ALL",
   })]});
+for (const fixture of audit.inbound) fixtures.push(fixture);
 for (const [index, fixture] of fixtures.entries()) {
-  fixture.data[fixture.cluster === 0xfc03 ? 3 : 1] = (index + 1) & 0xff;
+  fixture.data[(fixture.data[0] & 4) ? 3 : 1] = (index + 1) & 0xff;
+  // Herdsman's transaction cache outlives clearGlobalStore(). Independent
+  // tests must not look like retransmits when an 8-bit sequence wraps.
+  if (!fixture.series) {
+    fixture.reference_ieee = "0x00124b00" + (1 + Math.floor(index / 256)).toString(16).padStart(8,"0");
+  }
 }
 reference.setLogger({debug() {}, info() {}, warning() {}, error() {}});
 
-async function runReference(fixture) {
+async function runReference(fixture, options = {}) {
   reference.clearGlobalStore();
   const attributes = fixture.series ? (seriesAttrs.get(fixture.series) ?? {}) : {};
-  const endpoint = { ID: fixture.endpoint ?? 1, inputClusters: [fixture.cluster], outputClusters: [],
-    getClusterAttributeValue(cluster,key) {return attributes[key];}, getDevice: () => device };
-  const device = { ieeeAddr: "0x00124b0000000001", modelID: fixture.model,
-    manufacturerName: fixture.manufacturer, type: "Router", endpoints: [endpoint],
-    getEndpoint: () => endpoint };
+  const cachedMeter = fixture.meter_case ? audit.meter_attributes?.[fingerprint(fixture)] : undefined;
+  const hooks = {getClusterAttributeValue(cluster,key) {
+    if (fixture.color_range && (cluster === "lightingColorCtrl" || cluster === 0x0300)) {
+      if (key === "colorTempPhysicalMin") return fixture.color_range[0];
+      if (key === "colorTempPhysicalMax") return fixture.color_range[1];
+    }
+    if (cachedMeter || fixture.meter_factors) {
+      const definition = Zcl.Utils.getCluster(cluster);
+      const configured = cachedMeter?.[JSON.stringify([this.ID,definition.ID,key])];
+      if (configured !== undefined) return configured;
+      if (definition.ID === fixture.cluster && fixture.meter_factors?.includes(definition.attributes[key]?.ID)) return 10;
+    }
+    return attributes[key];
+  }};
+  const device = fixture.topology ? createDevice(fixture,fixture.topology,hooks,customClusters(fixture)) :
+    {ieeeAddr:"0x00124b0000000001", modelID:fixture.model, manufacturerName:fixture.manufacturer,
+      type:"Router", endpoints:[{...hooks,ID:fixture.endpoint??1,inputClusters:[fixture.cluster],outputClusters:[],
+        getDevice:()=>device}],getEndpoint:()=>device.endpoints[0]};
+  if (fixture.reference_ieee) device.ieeeAddr = fixture.reference_ieee;
+  const endpoint = device.getEndpoint(fixture.endpoint ?? 1);
+  if (!endpoint) throw new Error("Missing reference fixture endpoint");
   if (fixture.model === philipsModel) {
     const payload = Buffer.from(fixture.data);
     return philips.manuSpecificPhilips2Fz.convert({}, {data:{state:payload.subarray(9)}},()=>{}, {}, {device,state:{}});
@@ -313,10 +318,9 @@ async function runReference(fixture) {
     : await reference.findByDevice(device);
   if (!mapped) throw new Error(`No Zigbee2MQTT definition for ${fixture.name}`);
   const wire = Buffer.from(fixture.data);
-  const frame = Zcl.Frame.fromBuffer(fixture.cluster, Zcl.Header.fromBuffer(wire), wire, {});
+  const frame = Zcl.Frame.fromBuffer(fixture.cluster, Zcl.Header.fromBuffer(wire), wire, customClusters(fixture));
   const type = frame.command.name === "report" ? "attributeReport" : frame.command.name === "readRsp" ? "readResponse" :
-    fixture.cluster === 0xef00 ?
-    "commandDataResponse" : `command${frame.command.name[0].toUpperCase()}${frame.command.name.slice(1)}`;
+    `command${frame.command.name[0].toUpperCase()}${frame.command.name.slice(1)}`;
   const data = ["attributeReport","readResponse"].includes(type) ? Object.fromEntries(frame.payload
     .filter(item => item.status === undefined || item.status === 0).map(item =>
     [Object.values(frame.cluster.attributes).find(attr => attr.ID === item.attrId)?.name ?? item.attrId, item.attrData])) : frame.payload;
@@ -324,18 +328,40 @@ async function runReference(fixture) {
     Object.assign(attributes, data);
     seriesAttrs.set(fixture.series, attributes);
   }
+  if (fixture.application_version !== undefined) {
+    device.genBasic.appVersion = fixture.application_version;
+  }
   const msg = { device, endpoint, type, data, groupID: fixture.group ?? 0, cluster: frame.cluster.name,
     meta: { zclTransactionSequenceNumber: frame.header.transactionSequenceNumber, rawData: wire } };
   const state = fixture.series ? {...seriesState.get(fixture.series)} : {};
-  const converters = mapped.fromZigbee.filter(item => item.cluster === msg.cluster && item.type.includes(type));
+  const converters = mapped.fromZigbee.map((item,index)=>({item,index}))
+    .filter(({item}) => item.cluster === msg.cluster && item.type.includes(type));
   if (!converters.length && !fixture.expectNoConverter) throw new Error(`No converter for ${fixture.name}`);
   if (converters.length && fixture.expectNoConverter) throw new Error(`Unexpected converter for ${fixture.name}`);
-  for (const converter of converters) {
-    Object.assign(state, await converter.convert(mapped, msg,
-      value => Object.assign(state, value), {}, { device, state: colorModels.has(fixture.model) ? {...state} : {}, mapped }));
+  if (fixture.catalogAudit) fixture.converter_indices = converters.map(({index})=>index);
+  const observed = new Set(), producers = {};
+  for (const {item,index} of converters) {
+    const publish = value => {
+      for (const [key,field] of Object.entries(value ?? {})) {
+        if (field === undefined) continue;
+        observed.add(key);
+        if (fixture.catalogAudit) {
+          const indices = producers[key] ??= [];
+          if (!indices.includes(index)) indices.push(index);
+        }
+      }
+      Object.assign(state,value);
+    };
+    publish(await item.convert(mapped, msg, publish, options, { device, state: colorModels.has(fixture.model) ? {...state} : {}, mapped }));
   }
+  if (fixture.catalogAudit) fixture.property_producers = producers;
+  if (type === "commandMcuVersionResponse") {
+    state.firmware = device.genBasic.swBuildId ?? null;
+  }
+  fixture.observed_properties = [...observed];
   if (fixture.series) seriesState.set(fixture.series, state);
-  return state;
+  // Compare the published JSON, where converters' undefined keys are omitted.
+  return JSON.parse(JSON.stringify(state));
 }
 
 const privateModel = "ZHUB-DIFF-PRIVATE";
@@ -520,23 +546,27 @@ function framesOnly(result) {
   return result.rejected ? {rejected:true,frames:result.frames ?? []} : {frames:result.frames};
 }
 
+for (const fixture of audit.outbound) outbound.push(fixture);
+
 async function outboundReference(fixture) {
   reference.clearGlobalStore();
   const frames = [];
+  const registry = customClusters(fixture);
+  const clusterDefinition = (key,manufacturer) => Zcl.Utils.getCluster(key,manufacturer,registry);
   function record(endpointId, frameType, clusterKey, command, payload, options={}) {
     const frame = Zcl.Frame.create(frameType, Zcl.Direction.CLIENT_TO_SERVER,
-      options.disableDefaultResponse ?? false, options.manufacturerCode, 0, command, clusterKey, payload, {});
+      options.disableDefaultResponse ?? false, options.manufacturerCode, 0, command, clusterKey, payload, registry);
     let bytes = frame.toBuffer().subarray(frame.header.length);
     if (frame.cluster.ID === 0xef00) bytes = bytes.subarray(2); // Tuya's independent transaction sequence
     frames.push({endpoint:endpointId,frame_type:frameType,cluster:frame.cluster.ID,command:frame.command.ID,
       manufacturer:frame.header.manufacturerCode ?? null,payload:[...bytes]});
   }
-  const attrId = (cluster,key) => /^\d+$/.test(key) ? Number(key) : Zcl.Utils.getCluster(cluster,undefined,{}).attributes[key]?.ID;
-  const endpoint = {
+  const attrId = (cluster,key,manufacturer) => /^\d+$/.test(key) ? Number(key) : clusterDefinition(cluster,manufacturer).attributes[key]?.ID;
+  const hooks = {
     constructor:{name:"Endpoint"}, ID:fixture.endpoint, inputClusters:fixture.clusters, outputClusters:[],
-    getDevice:()=>device, supportsInputCluster:key=>fixture.clusters.includes(key === "manuSpecificPhilips2" ? 0xfc03 : Zcl.Utils.getCluster(key,undefined,{}).ID),
+    getDevice:()=>device, supportsInputCluster(key) {return this.inputClusters.includes(key === "manuSpecificPhilips2" ? 0xfc03 : clusterDefinition(key).ID);},
     supportsOutputCluster:()=>false,
-    getInputClusters:()=>fixture.clusters.map(cluster=>Zcl.Utils.getCluster(cluster,undefined,{})),
+    getInputClusters() {return this.inputClusters.map(cluster=>clusterDefinition(cluster));},
     saveClusterAttributeKeyValue() {}, save() {},
     getClusterAttributeValue(cluster,key) {
       if (fixture.reporting) return fixture.reporting[attrId(cluster,key)];
@@ -552,27 +582,47 @@ async function outboundReference(fixture) {
     },
     async write(cluster,attributes,options) {
       const payload = Object.entries(attributes).map(([key,attr])=>({
-        attrId:attrId(cluster,key),
-        dataType:typeof attr === "object" ? attr.type : Zcl.Utils.getCluster(cluster,undefined,{}).attributes[key].type,
+        attrId:attrId(cluster,key,options?.manufacturerCode),
+        dataType:typeof attr === "object" ? attr.type : clusterDefinition(cluster,options?.manufacturerCode).attributes[key].type,
         attrData:typeof attr === "object" ? attr.value : attr,
       }));
       record(this.ID, Zcl.FrameType.GLOBAL,cluster,"write",payload,options);
     },
     async bind() {},
     async configureReporting(cluster, fields) {
-      const attributes = Zcl.Utils.getCluster(cluster,undefined,{}).attributes;
+      const attributes = clusterDefinition(cluster).attributes;
       record(this.ID, Zcl.FrameType.GLOBAL,cluster,"configReport",fields.map(field=>({
         direction:0,attrId:attrId(cluster,field.attribute),dataType:attributes[field.attribute].type,
         minRepIntval:field.minimumReportInterval,maxRepIntval:field.maximumReportInterval,repChange:field.reportableChange,
       })));
     },
     async read(cluster,attributes,options) {
-      if (!fixture.reporting) record(this.ID, Zcl.FrameType.GLOBAL,cluster,"read",attributes.map(key=>({attrId:attrId(cluster,key)})),options);
+      if (!fixture.reporting) {
+        try {
+          const definition = clusterDefinition(cluster,options?.manufacturerCode);
+          const manufacturerCode = readManufacturerCode(definition,attributes,options);
+          record(this.ID, Zcl.FrameType.GLOBAL,cluster,"read",attributes.map(key=>({attrId:attrId(cluster,key,manufacturerCode)})),
+            {...options,manufacturerCode});
+        } catch (error) {
+          if (fixture.catalogAudit) fixture.mock_error = error.message;
+          throw error;
+        }
+      }
       return Object.fromEntries(attributes.map(key=>[key,this.getClusterAttributeValue(cluster,key)]));
     },
   };
-  const device = { ieeeAddr:"0x00124b0000000001",modelID:fixture.model,manufacturerName:fixture.manufacturer,
-    manufacturerID:0, softwareBuildID:fixture.firmware, powerSource:"Mains (single phase)", type:"Router",endpoints:[endpoint],getEndpoint:()=>endpoint, save() {} };
+  let device, endpoint;
+  if (fixture.topology) {
+    const {ID,inputClusters,outputClusters,...methods} = hooks;
+    device = createDevice(fixture,fixture.topology,methods,registry);
+    endpoint = device.getEndpoint(fixture.endpoint);
+  } else {
+    endpoint = hooks;
+    device = {ieeeAddr:"0x00124b0000000001",modelID:fixture.model,manufacturerName:fixture.manufacturer,
+      manufacturerID:0,softwareBuildID:fixture.firmware,powerSource:"Mains (single phase)",type:"Router",endpoints:[endpoint],
+      getEndpoint:()=>endpoint,save() {}};
+  }
+  if (!endpoint) throw new Error("Missing outbound reference endpoint");
   let mapped;
   if (fixture.model === transformModel) {
     mapped = reference.prepareDefinition({model:transformModel,vendor:"Test",description:"Signed fixture",
@@ -605,7 +655,15 @@ async function outboundReference(fixture) {
     fixture.channel && key.endsWith(`_${fixture.channel}`) ? key.slice(0,-fixture.channel.length-1) : key;
   const meta = {mapped,device,
     message:Object.fromEntries(Object.entries(fixture.message).map(([key,value])=>[alias(key),value])),
-    state:{state:fixture.initial_off?"OFF":"ON",brightness:100,effect:fixture.initial_effect},options:fixture.philips_options ?? {},endpoint_name:fixture.channel};
+    state:{state:fixture.initial_off?"OFF":"ON",brightness:100,effect:fixture.initial_effect,gradient:fixture.initial_gradient?.slice()},options:fixture.philips_options ?? {},endpoint_name:fixture.channel};
+  if (fixture.read_key) {
+    const key = alias(fixture.read_key);
+    const index = mapped.toZigbee.findIndex(item=>item.convertGet && item.key?.includes(key));
+    if (index < 0) throw new Error(`No GET converter for ${key}`);
+    fixture.converter_indices = [index];
+    await mapped.toZigbee[index].convertGet(endpoint,key,meta);
+    return {frames};
+  }
   const converters = new Set();
   try {
     if (fixture.prior_message) {
@@ -627,6 +685,7 @@ async function outboundReference(fixture) {
       if (!converter) throw new ReferenceError(`No converter for ${key}`);
       if (converters.has(converter)) continue;
       converters.add(converter);
+      if (fixture.catalogAudit) (fixture.converter_indices ??= []).push(mapped.toZigbee.indexOf(converter));
       await converter.convertSet(endpoint,key,value,meta);
     }
     return {frames};
@@ -654,20 +713,41 @@ try {
     env:{...process.env,ZHUB_DIFFERENTIAL_DIR:work},stdio:"inherit",
   });
   const native = JSON.parse(readFileSync(join(work, "results.json"), "utf8"));
-  const comparisons = [];
+  const comparisons = [], auditIncoming = [], auditOutgoing = [];
   for (const [index, fixture] of fixtures.entries()) {
-    let expected, error;
+    let expected, error, diagnosis;
     try { expected = await runReference(fixture); }
-    catch (failure) { error = failure.message; }
+    catch (failure) {
+      error = failure.message;
+      if (fixture.catalogAudit && fixture.temperature_domain && error.includes("reading 'x'")) {
+        const notes = {category:"reference_color_sync_error", input_domain:fixture.temperature_domain};
+        try { notes.reference_without_color_sync = await runReference(fixture, {color_sync:false}); }
+        catch (fallback) { notes.reference_without_color_sync_error = fallback.message; }
+        diagnosis = notes;
+      } else if (fixture.catalogAudit && fixture.cluster === 0xef00 && (/not allowed|Expected one of/.test(error))) {
+        diagnosis = {category:"reference_rejects_raw_enum"};
+      }
+    }
     const actual = native[index];
     // The MQTT message also keeps Zhub's native keys alongside Z2M aliases.
     if (Object.hasOwn(actual, "state")) delete actual.on;
     if (Object.hasOwn(actual, "brightness")) delete actual.level;
+    if (fixture.catalogAudit && actual.level_config) {
+      for (const [key,value] of Object.entries(actual.level_config)) {
+        if (!Object.hasOwn(expected ?? {},key) && Object.is(actual[key],value)) delete actual[key];
+      }
+    }
     let matched;
     try { assert.deepEqual(actual, expected); matched = true; }
     catch { matched = false; }
-    comparisons.push({ ...fixture, expected:expected ?? null, actual, matched, ...(error && {reason:error}),
-      ...(!error && !matched && {reason:"Different MQTT payload"}) });
+    if (fixture.catalogAudit && !matched && !error && fixture.cluster === 0x0400 && fixture.input === 0xffff &&
+        !Object.hasOwn(actual,"illuminance") && Number.isFinite(expected?.illuminance)) {
+      diagnosis = {category:"reference_publishes_invalid_zcl_sentinel"};
+    }
+    const {topology, reference_ieee, ...details} = fixture;
+    (fixture.catalogAudit ? auditIncoming : comparisons).push({ ...details, expected:expected ?? null, actual, matched,
+      status:error ? "unverified" : matched ? "matched" : "different",
+      ...(diagnosis && {diagnosis}), ...(error && {reason:error}), ...(!error && !matched && {reason:"Different MQTT payload"}) });
   }
   if (reportPath) writeFileSync(reportPath, JSON.stringify(comparisons, null, 2) + "\n");
   const failures = comparisons.filter(row => !row.matched);
@@ -685,10 +765,47 @@ try {
       matched = false;
       reason = error.message;
     }
-    outgoing.push({...fixture,expected:expected ?? null,actual,matched,reason});
-    if (!matched) console.error(fixture.name,{reason,zigbee2mqtt:expected,zhub:actual});
+    const {topology, ...details} = fixture;
+    const explicitRejection = matched && actual.rejected === true && expected?.rejected === true &&
+      !actual.frames.length && !expected.frames?.length;
+    let extension;
+    if (fixture.catalogAudit && !matched && !expected?.rejected && expected?.frames?.length === 0 &&
+        fixture.initial_gradient && Object.keys(fixture.message).length === 1) {
+      const styles = {linear:0,scattered:2,mirrored:4};
+      const style = styles[fixture.message.gradient_style];
+      if (style !== undefined) {
+        const payload = [...Buffer.from(philips.encodeGradientColors([...fixture.initial_gradient],{reverse:true,style}),"hex")];
+        const frames = [{endpoint:fixture.endpoint,frame_type:1,cluster:0xfc03,command:0,
+          manufacturer:Zcl.ManufacturerCode.SIGNIFY_NETHERLANDS_B_V,payload}];
+        if (!actual.rejected && framesOnly(actual).frames &&
+          isDeepStrictEqual(actual.frames,frames)) {
+          extension = {category:"cached_gradient_style",validated_frames:frames};
+        }
+      }
+    }
+    const status = fixture.mock_error || !expected ? "unverified" : extension ? "intentional_extension" :
+      explicitRejection && fixture.catalogAudit ? "matched_rejection" :
+      matched && !expected.frames?.length ? "unverified" : matched ? "matched" : "different";
+    if (fixture.mock_error) reason = fixture.mock_error;
+    else if (fixture.catalogAudit && status === "different") reason = "Different Zigbee command sequence";
+    if (extension) reason = "Reference sends no command; cached colors re-encoded with independently verified Philips2 payload";
+    let diagnosis;
+    if (explicitRejection && Object.values(fixture.message).includes("TOGGLE") && expected.reason?.includes("Key 'TOGGLE' not found in: [ON, OFF]")) {
+      diagnosis = {category:"reference_advertises_but_rejects_toggle"};
+    } else if (fixture.read_key && !expected && reason?.startsWith("No GET converter")) {
+      diagnosis = {category:"reference_advertises_get_without_converter"};
+    } else if (expected?.rejected && expected.reason?.includes("reading 'x'") && actual.frames.length > 0 &&
+               isDeepStrictEqual(expected.frames,actual.frames)) {
+      diagnosis = {category:"reference_color_sync_error_after_transmit"};
+    }
+    (fixture.catalogAudit ? auditOutgoing : outgoing).push({...details,expected:expected ?? null,actual,matched,status,reason,
+      ...(extension && {extension}), ...(diagnosis && {diagnosis})});
+    if (!matched && !fixture.catalogAudit) console.error(fixture.name,{reason,zigbee2mqtt:expected,zhub:actual});
   }
-  const fingerprint = fixture => JSON.stringify([fixture.model,fixture.manufacturer ?? null]);
+  if (auditPath) {
+    writeFileSync(join(dirname(reportPath),"parity-inbound.json"),JSON.stringify(auditIncoming)+"\n");
+    writeFileSync(join(dirname(reportPath),"parity-outbound.json"),JSON.stringify(auditOutgoing)+"\n");
+  }
   const tested = [...new Map([...comparisons,...outgoing].map(fixture=>[fingerprint(fixture),fixture])).values()];
   const modelCoverage = tested.map(fixture => {
     const identity = fingerprint(fixture);

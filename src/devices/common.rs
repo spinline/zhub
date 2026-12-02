@@ -65,6 +65,20 @@ pub const fn brightness(min: f64) -> Feature {
     .describe("Brightness of this light")
 }
 
+pub(crate) const COLOR_TEMP_PRESETS: [(&str, f64, &str); 3] = [
+    ("cool", 250.0, "Cool temperature (250 mireds / 4000 Kelvin)"),
+    ("neutral", 370.0, "Neutral temperature (370 mireds / 2700 Kelvin)"),
+    ("warm", 454.0, "Warm temperature (454 mireds / 2200 Kelvin)"),
+];
+
+pub(crate) fn color_temp_preset(name: &str, min: Option<f64>, max: Option<f64>) -> Option<f64> {
+    match name {
+        "coolest" => min,
+        "warmest" => max,
+        _ => COLOR_TEMP_PRESETS.iter().find(|(key, _, _)| *key == name).map(|(_, value, _)| *value),
+    }
+}
+
 pub const COLOR_TEMP: Feature = color_temp(153.0, 500.0, &[]);
 
 /// The device may narrow the range further by reporting its limits
@@ -195,7 +209,7 @@ pub mod level_config {
         "Execute if off",
         Kind::Binary,
         Place::Config,
-        attr(cluster::LEVEL, 0x000F, types::BITMAP8, Conv::Bool { on: 1, off: 0 }, Write::Attribute, None),
+        attr(cluster::LEVEL, 0x000F, types::BITMAP8, Conv::OptionFlag(0), Write::Attribute, None),
     )
     .describe("this setting can affect the \"on_level\", \"current_level_startup\" or \"brightness\" setting");
 

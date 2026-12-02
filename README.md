@@ -266,9 +266,13 @@ for the network state file.
 
 ### Startup configuration
 
-Zhub loads `/opt/etc/zhub.toml` if it exists. Use `--config /path/to/zhub.toml`
-to select a different file. All fields are optional. The file is read at startup.
-Only include serial settings that match your adapter.
+Zhub loads `/opt/etc/zhub.toml` by default. Use `--config /path/to/zhub.toml`
+to select a different file. If you supply `--state` and the default TOML
+file is absent, Zhub uses `zhub.toml` beside the state file. Explicit startup
+arguments override matching TOML values. For the log filter, `RUST_LOG` has
+the highest priority. The included Entware service supplies defaults that
+TOML can override. An older service script with explicit flags still takes
+precedence for those fields.
 
 ```toml
 # device = "/dev/ttyUSB0"
@@ -278,6 +282,7 @@ Only include serial settings that match your adapter.
 # state = "/opt/var/lib/zhub/state.json"
 [log]
 # file = "/opt/var/log/zhub.log"
+# level = "info,ziggurat_driver=warn"
 
 [ota]
 block_delay_ms = 250
@@ -286,12 +291,20 @@ max_block_size = 50
 idle_timeout_seconds = 600
 ```
 
-Explicit startup arguments such as `--baudrate` take precedence over the file,
-including arguments supplied by the service script. On Keenetic, the stock
-service supplies `--log-file`. To set `log.file` through TOML, remove that
-argument from the service invocation. MQTT, Matter and other web
-settings are saved through the UI. The **Device firmware updates** card shows
-the effective OTA settings.
+The web UI saves MQTT, Matter enablement, availability, permit-join duration,
+the log filter, and OTA preferences to this TOML file. Web changes apply
+immediately. For manual TOML edits, stop Zhub, edit the file, and start it
+again. Adapter and listen settings apply at startup. Settings shows the
+file path and active startup overrides. When the log filter has an override,
+the log page displays it and disables the selector.
+
+On upgrade, Zhub imports saved preferences into `[settings]` and `[log]`.
+The file can contain the MQTT password and is written owner-only. Zigbee
+network and device state, web authentication, Matter pairing records, and
+the installed radio's UART configuration stay with the state files. The state
+snapshot also carries compatible preferences for backup and rollback. Restoring
+a backup restores these preferences without replacing the destination's
+adapter, web listen address, or OTA configuration.
 
 Each block interval accepts 50–5000 ms. The effective busy interval is at
 least as long as the normal interval. The default block size limit accepts

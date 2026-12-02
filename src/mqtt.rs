@@ -31,6 +31,7 @@ use crate::z2m_light;
 /// Keys a light or climate entity already covers
 const LIGHT_KEYS: &[&str] = &["on", "level", "color_temp"];
 const CLIMATE_KEYS: &[&str] = &["temperature", "setpoint", "system_mode", "heating"];
+const IKEA_LEVEL_CONFIG_KEYS: &[&str] = &["current_level_startup", "on_level", "execute_if_off"];
 /// Binary features Zigbee2MQTT publishes as words (on, off) rather than true/false
 const BINARY_WORDS: &[(&str, &str, &str)] = &[("child_lock", "LOCK", "UNLOCK"), ("open_window", "ON", "OFF")];
 
@@ -50,8 +51,21 @@ fn relay_option(key: &str) -> Option<(&'static str, &str)> {
     })
 }
 
+fn tuya_switch(feature: &Feature) -> bool {
+    matches!(feature.source, Source::Tuya { .. })
+        && matches!(feature.kind, Kind::Binary)
+        && (matches!(feature.key.as_str(), "state" | "on") || relay_channel(feature.key.as_str()).is_some())
+}
+
+fn tuya_state_feature(features: &[Feature]) -> Option<&Feature> {
+    features.iter().filter(|f| tuya_switch(f)).find(|f| f.key == "state")
+        .or_else(|| features.iter().filter(|f| tuya_switch(f)).find(|f| f.key == "on"))
+}
+
 fn binary_words(key: &str, device: Option<&Device>) -> Option<(&'static str, &'static str)> {
-    if relay_channel(key).is_some() || device.is_some_and(|device| crate::devices::catalog::mqtt_on_off(device, key)) {
+    if relay_channel(key).is_some() || device.is_some_and(|device|
+        crate::devices::catalog::mqtt_on_off(device, key)
+            || key == "state" && tuya_state_feature(&crate::devices::feature_snapshot(device)).is_some()) {
         Some(("ON", "OFF"))
     } else {
         BINARY_WORDS.iter().find(|(k, _, _)| *k == key).map(|&(_, on, off)| (on, off))
@@ -700,11 +714,16 @@ pub fn device_payload(view: &DeviceView) -> Json {
     if view.device.state.contains_key("color_temp") && !out.contains_key("color_mode") {
         out.insert("color_mode".into(), json!("color_temp"));
     }
+    if let Some(value) = out.get_mut("color_temp_startup")
+        && *value == "previous"
+    {
+        *value = json!(65535);
+    }
     if let Some(flags) = out.get("color_options").and_then(Json::as_f64) {
         out.insert("color_options".into(),json!({"execute_if_off":(flags as u8 & 1)!=0}));
     }
     if crate::devices::catalog::ikea_restore_on_announce(&view.device) {
-        let level_config: Map<String, Json> = ["execute_if_off", "current_level_startup", "on_level"].into_iter()
+        let level_config: Map<String, Json> = IKEA_LEVEL_CONFIG_KEYS.iter().copied()
             .filter_map(|key| out.get(key).cloned().map(|value| (key.to_owned(), value))).collect();
         if !level_config.is_empty() {
             out.insert("level_config".into(), Json::Object(level_config));
@@ -1056,27 +1075,63 @@ pub fn options(view: &DeviceView) -> Vec<Json> {
     })]
 }
 
+fn expose_color_temperature(range: (Option<f64>, Option<f64>), startup: bool) -> Vec<Json> {
+    let (min, max) = range;
+    let mut presets = Vec::with_capacity(6);
+    if let Some(min) = min {
+        presets.push(json!({"name": "coolest", "value": min, "description": "Coolest temperature supported"}));
+    }
+    for (name, value, description) in crate::devices::common::COLOR_TEMP_PRESETS {
+        if min.is_none_or(|low| value >= low) && max.is_none_or(|high| value <= high) {
+            presets.push(json!({"name": name, "value": value, "description": description}));
+        }
+    }
+    if let Some(max) = max {
+        presets.push(json!({"name": "warmest", "value": max, "description": "Warmest temperature supported"}));
+    }
+    if startup {
+        presets.push(json!({"name": "previous", "value": 65535, "description": "Restore previous color_temp on cold power on"}));
+    }
+    presets
+}
+
 /// Zigbee2MQTT's `exposes` for a device: lights and thermostats as composites with
 /// Zigbee2MQTT's property names, the other features under their own names
 pub fn exposes(view: &DeviceView) -> Vec<Json> {
     let feature = |key: &str| view.features.iter().find(|f| f.key == key);
     let access = |f: &Feature| match f.access {
+        Access::Read if matches!(f.source,
+            Source::Attr { cluster: crate::zcl::cluster::POWER_CONFIG, attr: 0x0020 | 0x0021, .. }
+            | Source::Attr { conv: crate::devices::Conv::Meter { .. }, .. }
+            | Source::Attr { cluster: 0x0400 | 0x0402 | 0x0403 | 0x0405 | 0x0406 | 0x0408, attr: 0, .. }) => 5,
         Access::Read => 1,
         Access::Write => 2,
+        Access::ReadWrite if matches!(f.source, Source::Tuya { .. }) => 3,
         Access::ReadWrite => 7,
     };
     let numeric = |f: &Feature, name: &str| {
         let mut e = json!({"type": "numeric", "name": name, "property": name, "label": f.label, "access": access(f)});
         if let Kind::Numeric { unit, step, .. } = &f.kind {
-            let (min, max) = f.range(&view.device);
+            let (mut min, mut max) = f.range(&view.device);
+            if name == "battery" && unit.as_str() == "%" {
+                min = min.or(Some(0.0));
+                max = max.or(Some(100.0));
+            }
             if let Some(min) = min {
                 e["value_min"] = json!(min);
             }
             if let Some(max) = max {
                 e["value_max"] = json!(max);
             }
-            if let Some(step) = step {
+            // The light slider snaps locally. Zigbee2MQTT does not advertise
+            // that UI step as a constraint on these MQTT properties.
+            if let Some(step) = step
+                && !matches!(name, "brightness" | "color_temp" | "color_temp_startup")
+            {
                 e["value_step"] = json!(step);
+            }
+            if matches!(name, "color_temp" | "color_temp_startup") {
+                e["presets"] = json!(expose_color_temperature((min, max), name == "color_temp_startup"));
             }
             if !unit.is_empty() {
                 e["unit"] = json!(unit);
@@ -1128,6 +1183,60 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
         out.push(json!({"type": "climate", "features": features}));
         covered.push("setpoint");
     }
+    if crate::devices::catalog::ikea_restore_on_announce(&view.device) {
+        let mut settings = Vec::new();
+        for key in IKEA_LEVEL_CONFIG_KEYS.iter().copied() {
+            let Some(f) = feature(key) else { continue };
+            let entry = match f.kind {
+                Kind::Binary => json!({"type":"binary","name":key,"property":key,"label":f.label,"access":access(f),
+                    "value_on":true,"value_off":false}),
+                Kind::Numeric { .. } => {
+                    let mut entry = numeric(f, key);
+                    if let Some(fields) = entry.as_object_mut() {
+                        fields.remove("value_step");
+                    }
+                    entry["presets"] = json!(f.presets.iter().map(|preset| json!({
+                        "name":preset.name,"value":preset.name,"description":preset.description,
+                    })).collect::<Vec<_>>());
+                    entry
+                }
+                _ => continue,
+            };
+            settings.push(entry);
+        }
+        if !settings.is_empty() {
+            out.push(json!({"type":"composite","name":"level_config","property":"level_config","access":7,"features":settings}));
+        }
+        if feature("color_options").is_some() {
+            covered.push("color_options");
+            out.push(json!({"type":"composite","name":"color_options","property":"color_options","access":7,
+                "category":"config","features":[{"type":"binary","name":"execute_if_off","property":"execute_if_off",
+                    "access":2,"value_on":true,"value_off":false}]}));
+        }
+    }
+    let philips2 = view.device.endpoint_with(crate::devices::philips::HUE_EFFECT_CLUSTER).is_some()
+        && crate::devices::philips::has_effect(&view.features);
+    if philips2 {
+        out.extend([
+            json!({"type":"numeric","name":"effect_speed","property":"effect_speed","label":"Effect speed","access":3,
+                "value_min":0,"value_max":1,"value_step":0.01,"description":"Animation speed for the active effect (0=slowest, 1=fastest)"}),
+            json!({"type":"text","name":"effect_color","property":"effect_color","label":"Effect color","access":2,
+                "description":"Set the base color of the active effect (RGB hex, XY or HS)"}),
+        ]);
+    }
+    if philips2 && feature("gradient").is_some() {
+        covered.push("gradient");
+        out.extend([
+            json!({"type":"list","name":"gradient","property":"gradient","label":"Gradient","access":7,
+                "length_min":1,"length_max":9,"item_type":{"name":"hex","type":"text","access":7}}),
+            json!({"type":"enum","name":"gradient_style","property":"gradient_style","label":"Gradient style","access":7,
+                "values":crate::devices::philips::GRADIENT_STYLES}),
+            json!({"type":"numeric","name":"gradient_scale","property":"gradient_scale","label":"Gradient scale","access":2,
+                "value_min":0,"value_max":31,"value_step":0.125}),
+            json!({"type":"numeric","name":"gradient_offset","property":"gradient_offset","label":"Gradient offset","access":2,
+                "value_min":0,"value_max":31,"value_step":0.125}),
+        ]);
+    }
     for f in view.features.iter().filter(|f| !covered.contains(&f.key.as_str())) {
         let base = |kind: &str| json!({"type": kind, "name": f.key, "property": f.key, "label": f.label, "access": access(f)});
         let mut expose = match &f.kind {
@@ -1139,14 +1248,33 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
                     relay_channel(f.key.as_str())
                 };
                 if let Some(endpoint) = endpoint && f.access == Access::ReadWrite {
-                    out.push(json!({"type": "switch", "endpoint": endpoint, "features": [{
-                        "type": "binary", "name": "state", "property": f.key, "label": f.label,
-                        "access": if matches!(&f.source, Source::Attr { .. }) { 7 } else { 3 }, "value_on": "ON", "value_off": "OFF",
-                    }]}));
+                    let mut state = json!({"type":"binary","name":"state","property":f.key,"label":f.label,
+                        "access":access(f),"value_on":"ON","value_off":"OFF"});
+                    if matches!(f.source, Source::Attr { write: crate::devices::Write::OnOff, .. }) {
+                        state["value_toggle"] = json!("TOGGLE");
+                    }
+                    out.push(json!({"type":"switch","endpoint":endpoint,"features":[state]}));
                     continue;
                 }
                 let mut e = base("binary");
-                let (on, off) = binary_words(f.key.as_str(), Some(&view.device)).map_or((json!(true), json!(false)), |(on, off)| (json!(on), json!(off)));
+                let (on, off) = if matches!(f.source, Source::Attr { write: crate::devices::Write::OnOff, .. }) {
+                    if f.key == "on" {
+                        e["name"] = json!("state");
+                        e["property"] = json!("state");
+                    }
+                    e["value_toggle"] = json!("TOGGLE");
+                    (json!("ON"), json!("OFF"))
+                } else if f.key == "contact" {
+                    (json!(false), json!(true))
+                } else if tuya_switch(f) {
+                    if f.key == "on" {
+                        e["name"] = json!("state");
+                        e["property"] = json!("state");
+                    }
+                    (json!("ON"), json!("OFF"))
+                } else {
+                    binary_words(f.key.as_str(), Some(&view.device)).map_or((json!(true), json!(false)), |(on, off)| (json!(on), json!(off)))
+                };
                 e["value_on"] = on;
                 e["value_off"] = off;
                 e
@@ -1170,6 +1298,9 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
             // Edited in the hub's UI
             Kind::Schedule { .. } => continue,
         };
+        if philips2 && f.key == "effect" {
+            expose["access"] = json!(3);
+        }
         if !f.description.is_empty() {
             expose["description"] = json!(f.description);
         }
@@ -1340,7 +1471,9 @@ static LIGHT_MEMORY: LazyLock<Mutex<HashMap<String, z2m_light::Memory>>> = LazyL
 /// What the light converters know of a device or group; `None` without on/off
 fn light_target(views: &[&DeviceView]) -> Option<z2m_light::Target> {
     let with = |key: &str| views.iter().filter(|v| v.features.iter().any(|f| f.key == key)).copied().collect::<Vec<_>>();
-    let switches = with("on");
+    let switches = views.iter().copied().filter(|view| view.features.iter().any(|feature|
+        feature.key == "on" && matches!(feature.source, Source::Attr { write: crate::devices::Write::OnOff, .. })
+    )).collect::<Vec<_>>();
     if switches.is_empty() {
         return None;
     }
@@ -1463,7 +1596,7 @@ pub async fn apply_to(hub: &Arc<Hub>, destination: ControlTarget<'_>, mut comman
         && let Some(feature) = view.features.iter().find(|feature| feature.key == "effect")
     {
         feature.validate(&view.device, value.clone())?;
-        crate::devices::philips::effect_message(&command)?.map(|(frame, name)| (view, frame, name))
+        crate::devices::philips::effect_message(&command)?.map(|(frame, name, speed)| (view, frame, name, speed))
     } else { None };
     if let Some(view) = target && crate::devices::philips::has_light_profile(&view.device)
         && crate::devices::philips::POWER_ON_KEYS.iter().any(|key| command.contains_key(*key))
@@ -1471,6 +1604,9 @@ pub async fn apply_to(hub: &Arc<Hub>, destination: ControlTarget<'_>, mut comman
         let power: Map<String, Json> = crate::devices::philips::POWER_ON_KEYS.iter().filter_map(|key|
             command.remove(*key).map(|value| ((*key).to_owned(),value))).collect();
         hub.philips_power_on(&view.device.ieee, &power).await?;
+    }
+    if philips_effect.as_ref().is_some_and(|(_, _, _, speed)| speed.is_some()) {
+        command.remove("effect_speed");
     }
     if let Some(view) = target
         && view.device.options.get("hue_native_control").and_then(Json::as_bool) == Some(true)
@@ -1613,11 +1749,15 @@ pub async fn apply_to(hub: &Arc<Hub>, destination: ControlTarget<'_>, mut comman
         }.await;
         match result { Ok(()) => done_any = true, Err(error) => last_error = Some(error) }
     }
-    if let Some((view, frame, effect)) = philips_effect {
+    if let Some((view, frame, effect, speed)) = philips_effect {
         match hub.send_philips_command(&view.device.ieee, frame).await {
             Ok(()) => {
                 done_any = true;
-                hub.set_state_quiet(&view.device.ieee, vec![("effect", json!(effect))]);
+                let mut state = vec![("effect", json!(effect))];
+                if let Some(speed) = speed {
+                    state.push(("effect_speed", json!(speed)));
+                }
+                hub.set_state_quiet(&view.device.ieee, state);
                 refresh_philips_state(hub, &view.device.ieee);
             }
             Err(error) => last_error = Some(error),
@@ -1743,6 +1883,29 @@ async fn run_light(hub: &Arc<Hub>, target: &Option<&DeviceView>, group: &Option<
     Ok(())
 }
 
+fn mqtt_startup_temperature(feature: &Feature, device: &Device, value: &Json) -> anyhow::Result<Json> {
+    let (min, max) = feature.range(device);
+    let value = if value == "previous" {
+        Some(65_535.0)
+    } else if let Some(name) = value.as_str() {
+        crate::devices::common::color_temp_preset(name, min, max).or_else(|| name.trim().parse().ok())
+    } else {
+        value.as_f64()
+    }
+    .filter(|value| value.is_finite())
+    .context("color_temp_startup: expected a number or preset")?;
+    if value == 65_535.0 && feature.presets.iter().any(|preset| preset.name == "previous" && preset.raw == 65_535) {
+        return Ok(json!("previous"));
+    }
+    let value = match (min, max) {
+        (Some(min), _) if value < min => min,
+        (_, Some(max)) if value > max => max,
+        _ => value,
+    };
+    anyhow::ensure!((0.0..=65_535.0).contains(&value), "color_temp_startup: value is outside the Zigbee attribute range");
+    Ok(json!(value as u16))
+}
+
 /// Zigbee2MQTT's names and words for the hub's other features
 pub(crate) fn translate_rest(mut command: Map<String, Json>, device: Option<&Device>) -> Vec<(String, anyhow::Result<Json>)> {
     let mut level_config = Vec::new();
@@ -1754,7 +1917,7 @@ pub(crate) fn translate_rest(mut command: Map<String, Json>, device: Option<&Dev
             value => Some(value),
         };
         if let Some(fields) = fields.and_then(|value| value.as_object().cloned()) {
-            for key in ["current_level_startup", "on_level", "execute_if_off"] {
+            for key in IKEA_LEVEL_CONFIG_KEYS.iter().copied() {
                 if let Some(value) = fields.get(key).filter(|value| !value.is_null()) {
                     level_config.push((key.to_owned(), Ok(value.clone())));
                 }
@@ -1770,7 +1933,7 @@ pub(crate) fn translate_rest(mut command: Map<String, Json>, device: Option<&Dev
         let style = command.remove("gradient_style").filter(|value| !value.is_null());
         let colors = command.remove("gradient").filter(|value| !value.is_null())
             .or_else(|| device.state.get("gradient").cloned());
-        if let Some(colors) = colors {
+        if let Some(colors) = colors.filter(|colors| !colors.as_array().is_some_and(Vec::is_empty)) {
             let mut gradient = Map::from_iter([("colors".into(), colors)]);
             if let Some(style) = style { gradient.insert("style".into(), style); }
             if let Some(duration) = command.remove("transition").or_else(|| device.options.get("transition").cloned())
@@ -1821,6 +1984,15 @@ pub(crate) fn translate_rest(mut command: Map<String, Json>, device: Option<&Dev
     command
         .into_iter()
         .map(|(key, mut value)| {
+            if key == "color_temp_startup"
+                && let Some(device) = device
+                && let Some(feature) = crate::devices::feature_snapshot(device).iter().find(|feature|
+                    feature.key.as_str() == key && matches!(feature.source, Source::Attr {
+                        cluster: crate::zcl::cluster::COLOR, attr: 0x4010, write: crate::devices::Write::Attribute, ..
+                    }))
+            {
+                return (key, mqtt_startup_temperature(feature, device, &value));
+            }
             if key == "color_options" && device.is_some_and(|device|
                 crate::devices::feature_snapshot(device).iter().any(|feature| feature.key == "color_options"))
             {
@@ -1832,6 +2004,17 @@ pub(crate) fn translate_rest(mut command: Map<String, Json>, device: Option<&Dev
                     }
                 });
                 return (key,setting);
+            }
+            if key == "state"
+                && let Some(device) = device
+                && let Some(feature) = tuya_state_feature(&crate::devices::feature_snapshot(device))
+            {
+                let value = match value.as_str() {
+                    Some(word) if word.eq_ignore_ascii_case("ON") => json!(true),
+                    Some(word) if word.eq_ignore_ascii_case("OFF") => json!(false),
+                    _ => value,
+                };
+                return (feature.key.to_string(), Ok(value));
             }
             let key = match key.as_str() {
                 "current_heating_setpoint" | "occupied_heating_setpoint" => "setpoint".to_owned(),
@@ -1853,6 +2036,66 @@ pub(crate) fn translate_rest(mut command: Map<String, Json>, device: Option<&Dev
         .collect()
 }
 
+pub(crate) enum GetRequest {
+    Attributes(u16, std::borrow::Cow<'static, [u16]>),
+    OptionalAttributes(u16, &'static [u16], Option<u8>),
+    PhilipsState,
+    Feature(String),
+}
+
+pub(crate) fn get_request(key: &str, target: Option<(&crate::store::Device, &[Feature])>) -> GetRequest {
+    use crate::zcl::cluster;
+
+    if let Some((device, features)) = target {
+        if key == "state" && let Some(feature) = tuya_state_feature(features) {
+            return GetRequest::Feature(feature.key.to_string());
+        }
+        if matches!(key, "color_temp" | "color_temp_percent" | "color") && crate::devices::catalog::ikea_via_color(device) {
+            return GetRequest::Attributes(cluster::COLOR, (&[8, 3, 4][..]).into());
+        }
+        if matches!(key, "gradient" | "gradient_style") && features.iter().any(|feature| feature.key == "gradient") {
+            return GetRequest::Feature("philips_raw".into());
+        }
+        if key == "level_config" && crate::devices::catalog::ikea_restore_on_announce(device) {
+            return GetRequest::OptionalAttributes(cluster::LEVEL, &[0x0010, 0x0012, 0x0013, 0x4000, 0x0011, 0x000f], None);
+        }
+        if matches!(key, "battery" | "voltage")
+            && let Some(feature) = features.iter().find(|feature| feature.key == key &&
+                matches!(feature.source, Source::Attr {cluster:cluster::POWER_CONFIG, attr: 0x0020 | 0x0021, ..}))
+            && let Some(endpoint) = feature.attribute_endpoint(device, cluster::POWER_CONFIG)
+        {
+            return GetRequest::OptionalAttributes(cluster::POWER_CONFIG, &[0x0021, 0x0020], Some(endpoint));
+        }
+        if matches!(key, "state" | "brightness" | "color" | "color_temp" | "color_temp_percent")
+            && device.endpoint_with(crate::devices::philips::HUE_EFFECT_CLUSTER).is_some()
+            && crate::devices::philips::has_effect(features)
+        {
+            return GetRequest::PhilipsState;
+        }
+        if matches!(key, "color" | "color_mode" | "color_temp" | "color_temp_percent") {
+            let cap = crate::light_color::Capabilities::from_features(features);
+            let has_temperature = features.iter().any(|feature| feature.key == "color_temp");
+            if cap.enabled() && (matches!(key, "color" | "color_mode") || has_temperature) {
+                let mut attrs = vec![8];
+                if key != "color_mode" {
+                    // The combined upstream converter reads XY even for lights that
+                    // prefer HS, and appends temperature after the color attributes.
+                    attrs.extend([3, 4]);
+                    if cap.hs { attrs.extend([if cap.enhanced_hue { 0x4000 } else { 0 }, 1]); }
+                    if has_temperature { attrs.push(7); }
+                }
+                return GetRequest::Attributes(cluster::COLOR, attrs.into());
+            }
+        }
+    }
+    if !target.is_some_and(|(device, _)| crate::devices::catalog::mqtt_on_off(device, key))
+        && let Some((cluster, attrs)) = z2m_light::get_reads(key)
+    {
+        return GetRequest::Attributes(cluster, attrs.into());
+    }
+    GetRequest::Feature(translate_rest(Map::from_iter([(key.to_owned(), Json::Null)]), None).remove(0).0)
+}
+
 /// `<name>/get`: reads what the keys stand for, then publishes the state
 async fn get(hub: &Arc<Hub>, name: &str, keys: Vec<String>) -> anyhow::Result<()> {
     let devices = hub.devices();
@@ -1864,45 +2107,18 @@ async fn get(hub: &Arc<Hub>, name: &str, keys: Vec<String>) -> anyhow::Result<()
     };
     let mut last_error = None;
     for key in keys {
-        if matches!(key.as_str(), "color_temp" | "color_temp_percent" | "color")
-            && target.is_some_and(|view| crate::devices::catalog::ikea_via_color(&view.device))
-        {
-            if let Err(error) = hub.read_attrs(&reader, crate::zcl::cluster::COLOR, &[8, 3, 4]).await {
-                last_error = Some(error);
-            }
-            continue;
-        }
-        if matches!(key.as_str(), "gradient" | "gradient_style")
-            && target.is_some_and(|view| view.features.iter().any(|feature| feature.key == "gradient"))
-        {
-            if let Err(error) = hub.read_feature(&reader, "philips_raw").await {
-                last_error = Some(error);
-            }
-            continue;
-        }
-        if key == "level_config" && target.is_some_and(|view| crate::devices::catalog::ikea_restore_on_announce(&view.device)) {
-            if let Err(error) = hub.read_attrs(&reader, crate::zcl::cluster::LEVEL, &[0x4000, 0x000f]).await {
-                last_error = Some(error);
-            }
-            continue;
-        }
-        let catalog_field = target.is_some_and(|view| crate::devices::catalog::mqtt_on_off(&view.device, &key));
-        if (key == "color" || key == "color_mode") && let Some(view) = target {
-            let cap = crate::light_color::Capabilities::from_features(&view.features);
-            if cap.enabled() {
-                let mut attrs = vec![8];
-                if key == "color" {
-                    if cap.xy { attrs.extend([3,4]); }
-                    if cap.hs { attrs.extend([if cap.enhanced_hue { 0x4000 } else { 0 },1]); }
-                    if view.features.iter().any(|feature|feature.key=="color_temp") { attrs.push(7); }
+        let result = match get_request(&key, target.map(|view| (&view.device, view.features.as_ref()))) {
+            GetRequest::Attributes(cluster, attrs) => hub.read_attrs(&reader, cluster, &attrs).await,
+            GetRequest::OptionalAttributes(cluster, attrs, endpoint) => {
+                for &attr in attrs {
+                    if let Err(error) = hub.read_attrs_at(&reader, endpoint, cluster, &[attr]).await {
+                        debug!(%reader, cluster, attr, %error, "Optional Zigbee attribute read failed");
+                    }
                 }
-                if let Err(e) = hub.read_attrs(&reader, crate::zcl::cluster::COLOR, &attrs).await { last_error = Some(e); }
-                continue;
+                Ok(())
             }
-        }
-        let result = match z2m_light::get_reads(&key).filter(|_| !catalog_field) {
-            Some((cluster, attrs)) => hub.read_attrs(&reader, cluster, attrs).await,
-            None => hub.read_feature(&reader, &translate_rest(Map::from_iter([(key, Json::Null)]), None)[0].0).await,
+            GetRequest::PhilipsState => hub.read_philips_state(&reader).await,
+            GetRequest::Feature(feature) => hub.read_feature(&reader, &feature).await,
         };
         if let Err(e) = result {
             last_error = Some(e);

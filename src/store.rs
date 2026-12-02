@@ -49,7 +49,7 @@ pub struct GroupMember {
     pub ep: u8,
 }
 
-/// Hub settings edited in the UI
+/// Live preferences plus credentials and a compatibility snapshot for backups.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -59,7 +59,7 @@ pub struct Settings {
     pub availability_battery_minutes: u32,
     /// How long "Permit join" keeps joining open
     pub permit_join_seconds: u8,
-    /// Log filter; when absent the command line's applies
+    /// Saved log filter, when configured
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_level: Option<String>,
     pub mqtt: MqttSettings,
@@ -161,7 +161,7 @@ pub struct MqttSettings {
     pub host: String,
     pub port: u16,
     pub username: String,
-    /// Kept in the state file only; the API never returns it
+    /// Stored in the private configuration and backup; the API never returns it
     #[serde(skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
     pub base_topic: String,
@@ -295,6 +295,8 @@ pub struct Device {
     pub state: BTreeMap<String, Json>,
     #[serde(default)]
     pub firmware: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tuya_firmware_inferred: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ota_file_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -366,6 +368,7 @@ impl Device {
             interviewed: false,
             state: BTreeMap::new(),
             firmware: None,
+            tuya_firmware_inferred: false,
             ota_file_version: None,
             firmware_read_at_ota_version: None,
             application_version: None,
