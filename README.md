@@ -291,6 +291,10 @@ max_block_size = 50
 idle_timeout_seconds = 600
 ```
 
+The OTA idle timeout defaults to 10 minutes. Known slow OTA clients have
+longer minimums: 30 minutes for Legrand, and 60 minutes for Robert Bosch GmbH
+and SONOFF image type 8199. The transfer still has a four-hour session limit.
+
 The web UI saves MQTT, Matter enablement, availability, permit-join duration,
 the log filter, and OTA preferences to this TOML file. Web changes apply
 immediately. For manual TOML edits, stop Zhub, edit the file, and start it

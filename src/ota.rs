@@ -30,6 +30,17 @@ pub struct Identity {
     pub version: u32,
 }
 
+// Some clients pause or reboot for longer than the normal block-request window.
+fn transfer_idle_timeout(image: Identity, configured: Duration) -> Duration {
+    let minimum_seconds = match (image.manufacturer, image.image_type) {
+        (0x1209, _) => 3600,    // Robert Bosch GmbH background transfers
+        (0x1021, _) => 1800,    // Legrand can take time to resume after the last bytes
+        (0x1286, 8199) => 3600, // SONOFF's affected image type
+        _ => 0,
+    };
+    configured.max(Duration::from_secs(minimum_seconds))
+}
+
 impl Identity {
     pub fn parse(bytes: &[u8]) -> Option<Self> {
         Some(Self {
@@ -547,8 +558,13 @@ impl Active {
     }
 
     pub fn deadline(&self, idle_timeout: Duration) -> Option<Instant> {
-        (!self.waiting_to_transfer())
-            .then(|| (self.last_request + idle_timeout).min(self.started + MAX_SESSION))
+        if self.waiting_to_transfer() {
+            return None;
+        }
+        let idle_timeout = self.image.as_ref().map_or(idle_timeout, |image| {
+            transfer_idle_timeout(image.identity, idle_timeout)
+        });
+        Some((self.last_request + idle_timeout).min(self.started + MAX_SESSION))
     }
 
     pub fn offer_for(&mut self, query: Query, now: Instant) -> Option<Vec<u8>> {
@@ -587,6 +603,11 @@ impl Active {
         self.page_id = self.page_id.wrapping_add(1);
         self.last_request = now;
         Some(image.size)
+    }
+
+    pub fn acknowledge_block(&mut self, next_offset: u32, now: Instant) {
+        self.acknowledged = self.acknowledged.max(next_offset);
+        self.last_request = now;
     }
 
     pub fn received_end(&mut self, identity: Identity, status: u8) -> Option<bool> {
@@ -936,7 +957,7 @@ mod tests {
                 .unwrap();
             assert_eq!(next, expected);
             active.sent = active.sent.max(next);
-            active.acknowledged = active.acknowledged.max(next);
+            active.acknowledge_block(next, now);
         }
         assert_eq!(active.progress()["progress"], 100.0);
         assert_eq!(active.received_end(query.current, 0), None);
@@ -1019,25 +1040,32 @@ mod tests {
         query.current.append(&mut query_payload);
         query_payload.extend(3u16.to_le_bytes());
         let mut result = Vec::new();
-        for (offset, limit, max) in [
-            (0, 50, 70),
-            (50, 50, 17),
-            (75, 50, 50),
-            (400, 50, 50),
-            (48, 13, 50),
+        for (offset, page_offset, page_size, max) in [
+            (0, 0, 0usize, 70),
+            (50, 0, 0, 17),
+            (50, 0, 0, 17),
+            (75, 0, 0, 50),
+            (400, 0, 0, 50),
+            (48, 0, 113, 50),
+            (48, 50, 113, 50),
+            (48, 100, 113, 50),
         ] {
             let mut raw = vec![0];
             image.identity.append(&mut raw);
             raw.extend(u32::to_le_bytes(offset));
             raw.push(max);
-            if limit < 50 {
-                raw.extend(u16::to_le_bytes(limit as u16));
+            if page_size > 0 {
+                raw.extend(u16::to_le_bytes(page_size as u16));
                 raw.extend(100u16.to_le_bytes());
             }
             let request =
-                Block::parse(&raw, limit < 50).context("invalid synthetic block request")?;
-            let (payload, next) = image.block(request, offset, limit, 50)?;
-            result.push(json!({"offset":offset,"limit":limit,"max":max,"request":raw,"response":payload,"next":next}));
+                Block::parse(&raw, page_size > 0).context("invalid synthetic block request")?;
+            let limit = if page_size == 0 { 50 } else { page_size - page_offset };
+            let (payload, next) = image.block(request, offset + page_offset as u32, limit, 50)?;
+            result.push(json!({
+                "offset":offset,"pageOffset":page_offset,"pageSize":page_size,"max":max,
+                "request":raw,"response":payload,"next":next
+            }));
         }
         let invalid = Block {
             image: query.current,
@@ -1052,12 +1080,60 @@ mod tests {
             ..invalid
         };
         assert!(image.block(valid, data.len() as u32, 50, 50).is_err());
+        let mut active = session(Instant::now(), query, Some(image));
+        let now = active.started;
+        assert!(active.offer_for(query, now).is_some());
+        assert_eq!(active.accept_block(valid, now), Some(data.len() as u32));
+        let (_, lost_next) = active.image.as_ref().unwrap().block(valid, 0, 50, 50)?;
+        active.sent = lost_next;
+        let after_loss = active.acknowledged;
+        let (_, retry_next) = active.image.as_ref().unwrap().block(valid, 0, 50, 50)?;
+        active.acknowledge_block(retry_next, now);
+        let after_retry = active.acknowledged;
+        active.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(active.accept_block(valid, now).is_none());
+        let image = active.image.as_ref().unwrap();
+        let mut vendors = Vec::new();
+        for (manufacturer, image_type, label) in [
+            (4299, 1, "Philips"),
+            (4476, 1, "IKEA"),
+            (4742, 1, "SONOFF standard"),
+            (4742, 8199, "SONOFF image 8199"),
+            (4474, 1, "Insta"),
+            (4405, 1, "Dresden"),
+            (4129, 1, "Legrand"),
+            (4617, 1, "Bosch"),
+        ] {
+            let mut vendor_query = query;
+            vendor_query.current.manufacturer = manufacturer;
+            vendor_query.current.image_type = image_type;
+            let bytes = sample(vendor_query, 411, true);
+            let image = Image::open(
+                test_file(&bytes),
+                &self::candidate(vendor_query, &bytes),
+                vendor_query,
+                [0; 8],
+                bytes.len() as u64,
+            )?;
+            let (payload, next) = image.block(
+                Block { image: image.identity, max: 64, ..valid },
+                0, 64, 50,
+            )?;
+            let filename = format!("{manufacturer}-{image_type}.ota");
+            std::fs::write(directory.join(&filename), bytes)?;
+            let active = session(now, vendor_query, Some(image));
+            let deadline = active.deadline(Duration::from_secs(600)).context("missing OTA deadline")?;
+            let request_timeout = deadline.duration_since(now).as_millis();
+            vendors.push(json!({"label":label,"filename":filename,"response":payload,"next":next,
+                "requestTimeout":request_timeout}));
+        }
         std::fs::write(directory.join("image.ota"), data)?;
         serde_json::to_writer(
             File::create(directory.join("results.json"))?,
             &json!({
                 "notify":[0,100],"query":query_payload,"identity":query,
-                "offer":image.offer(),"blocks":result,"end":upgrade(image.identity)
+                "offer":image.offer(),"blocks":result,"end":upgrade(image.identity),
+                "afterLostAck":after_loss,"afterRetriedAck":after_retry,"abort":[ABORT],"vendors":vendors
             }),
         )?;
         Ok(())

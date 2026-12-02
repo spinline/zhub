@@ -39,19 +39,44 @@ try {
       Zcl.Direction.CLIENT_TO_SERVER),native.query);
   compare("Query Next Image Response",frame("queryNextImageResponse",{status:0,...ids,imageSize:totalImageSize}),native.offer);
   let reply;
-  const endpoint={async commandResponse(commandCluster, command,payload){reply=frame(command,payload);}};
+  let loseAcknowledgement = false;
+  const endpoint = {async commandResponse(cluster, command, payload) {
+    assert.equal(cluster, "genOta");
+    if (loseAcknowledgement) throw new Error("simulated APS acknowledgement loss");
+    reply = frame(command, payload);
+  }};
   const session=new OtaSession("test",endpoint,image,()=>{}, {baseSize:50,responseDelay:0,requestTimeout:150000},()=>{});
-  for (const {offset,limit,max,request,response,next} of native.blocks) {
-    const pageSize=limit<50?limit:0;
-    compare(`${pageSize?"Image Page Request":"Image Block Request"} offset ${offset}`,
+  for (const [index, block] of native.blocks.entries()) {
+    const {offset,pageOffset,pageSize,max,request,response,next} = block;
+    const label = `case ${index + 1}, offset ${offset}, page offset ${pageOffset}`;
+    compare(`${pageSize?"Image Page Request":"Image Block Request"} ${label}`,
       frame(pageSize?"imagePageRequest":"imageBlockRequest",{fieldControl:0,...ids,
         fileOffset:offset,maximumDataSize:max,pageSize,responseSpacing:100},Zcl.Direction.CLIENT_TO_SERVER),request);
-    const count=await session.sendImageBlockResponse({...ids,fileOffset:offset,maximumDataSize:max},3,0,pageSize,false);
-    compare(`${pageSize?"Image Page":"Image Block"} offset ${offset}`,reply,response);
-    compare(`Next offset ${offset}`,offset+count,next);
+    const count=await session.sendImageBlockResponse({...ids,fileOffset:offset,maximumDataSize:max},3,pageOffset,pageSize,false);
+    compare(`${pageSize?"Image Page":"Image Block"} ${label}`,reply,response);
+    compare(`Next offset ${label}`,offset+count,next);
+  }
+  const firstBlock = {...ids,fileOffset:0,maximumDataSize:50};
+  loseAcknowledgement = true;
+  const afterLoss = await session.sendImageBlockResponse(firstBlock,3,0,0,false);
+  compare("APS acknowledgement loss keeps the same offset",afterLoss,native.afterLostAck);
+  loseAcknowledgement = false;
+  const afterRetry = await session.sendImageBlockResponse(firstBlock,3,0,0,false);
+  compare("Retried block advances after acknowledgement",afterRetry,native.afterRetriedAck);
+  await assert.rejects(session.sendImageBlockResponse(firstBlock,3,0,0,true),/^Error: abort$/);
+  compare("Cancellation status frame",reply,native.abort);
+  for (const {label,filename,response,next,requestTimeout} of native.vendors) {
+    const vendorImage = parseOtaImage(readFileSync(join(temp,filename)));
+    const {manufacturerCode,imageType,fileVersion} = vendorImage.header;
+    const settings = {baseSize:50,responseDelay:0,requestTimeout:600000};
+    const vendorSession = new OtaSession(label,endpoint,vendorImage,()=>{},settings,()=>{});
+    compare(`${label} idle timeout`,settings.requestTimeout,requestTimeout);
+    const offset = await vendorSession.sendImageBlockResponse(
+      {manufacturerCode,imageType,fileVersion,fileOffset:0,maximumDataSize:64},3,0,0,false);
+    compare(`${label} block size and payload`,{offset,frame:reply},{offset:next,frame:response});
   }
   compare("Upgrade End Response",frame("upgradeEndResponse",{...ids,currentTime:0,upgradeTime:1}),native.end);
-  const report={reference:"zigbee-herdsman",version:require("zigbee-herdsman/package.json").version,results};
+  const report={scope:"shared_protocol_simulation",physical_hardware:false,reference:"zigbee-herdsman",version:require("zigbee-herdsman/package.json").version,results};
   writeFileSync(output,JSON.stringify(report,null,2)+"\n");
   console.log(`${results.filter(x=>x.passed).length}/${results.length} OTA comparisons match`);
   if(results.some(x=>!x.passed))process.exitCode=1;

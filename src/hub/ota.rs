@@ -1005,9 +1005,8 @@ impl Hub {
                 );
                 continue;
             }
-            active.acknowledged = active.acknowledged.max(next);
             let now = Instant::now();
-            active.last_request = now;
+            active.acknowledge_block(next, now);
             if now.duration_since(active.last_publish) >= PROGRESS_INTERVAL {
                 active.last_publish = now;
                 self.set_state_values(ieee, vec![("update", active.progress())]);

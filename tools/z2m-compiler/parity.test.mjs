@@ -86,3 +86,24 @@ test("renders Configure results in the Markdown report", () => {
   };
   assert.match(markdown(report), /Configure scenarios: 0 sampled matches, 0 differences, 0 incomplete/);
 });
+
+test("complete uint8 state coverage requires both messages, one producer and all raw values", () => {
+  const schema = normalizeExposes([
+    {type:"numeric",property:"brightness_l1",endpoint:"l1",access:1},
+    {type:"numeric",property:"brightness_l2",endpoint:"l2",access:1},
+  ],{l1:1,l2:2});
+  const row = {model:"test",source:"generated",exposes:compareExposes(schema,schema),
+    setup:{status:"not_applicable"},converters:{from:[{index:0,types:["attributeReport","readResponse"]}],to:[]}};
+  const domain = (key, count) => ["attributeReport","readResponse"].flatMap(message_type =>
+    Array.from({length:count},(_,input)=>({name:`${key}/${message_type}/${input}`,status:"matched",input,
+      domain:"uint8_complete",feature:key,message_type,
+      observed_properties:input === 255 ? [] : [key],
+      property_producers:input === 255 ? {} : {[key]:[0]},converter_indices:[0,1]})));
+  const l1 = domain("brightness_l1",256);
+  const l2 = domain("brightness_l2",255);
+  const states = result => Object.fromEntries(result.coverage.map(item=>[item.property,item.directions.state.status]));
+  assert.deepEqual(states(assessBehavior(row,[...l1,...l2],[])),{brightness_l1:"verified",brightness_l2:"sampled_match"});
+  l1[255].status = "unverified";
+  l1[255].observed_properties = [];
+  assert.equal(states(assessBehavior(row,l1,[])).brightness_l1,"unverified");
+});

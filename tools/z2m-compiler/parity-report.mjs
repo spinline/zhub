@@ -27,7 +27,8 @@ export function assessBehavior(row, inbound, outbound) {
   }
   for (const [id, feature] of requirements) {
     const key = feature.mqtt_property;
-    const commonInbound = inbound.filter(test => (test.observed_properties ?? []).includes(key));
+    const commonInbound = inbound.filter(test => (test.observed_properties ?? []).includes(key) ||
+      test.domain === "uint8_complete" && test.feature === key);
     const entry = {id,property:key,directions:{}};
     for (const [direction,bit] of directionBits) {
       if (!(feature.access & bit)) continue;
@@ -45,17 +46,18 @@ export function assessBehavior(row, inbound, outbound) {
       const relevantProducer = test => test.property_producers?.[key] ?? test.converter_indices;
       const finiteProducer = index => row.converters?.from[index]?.types.every(
         type=>["attributeReport","readResponse"].includes(type));
-      const observedBy = [...new Set(matched.flatMap(test=>relevantProducer(test) ?? []))];
+      const observedBy = [...new Set(matched.filter(test => (test.observed_properties ?? []).includes(key))
+        .flatMap(test=>relevantProducer(test) ?? []))];
       const booleanComplete = direction === "state" && uniqueWireProperty && feature.type === "binary" &&
         observedBy.length === 1 && finiteProducer(observedBy[0]) &&
         ["attributeReport","readResponse"].every(type=>[0,1].every(input=>matched.some(test=>
           test.domain === "boolean" && test.message_type === type && test.input === input &&
           relevantProducer(test)?.length === 1 && relevantProducer(test)[0] === observedBy[0])));
-      const enumDomain = direction === "state" && feature.type === "enum" && uniqueWireProperty &&
+      const uint8Domain = direction === "state" && ["enum","numeric"].includes(feature.type) && uniqueWireProperty &&
         inbound.filter(test=>test.domain === "uint8_complete" && test.feature === key);
-      const enumComplete = Boolean(enumDomain?.length) && enumDomain.every(test=>test.status === "matched") &&
+      const uint8Complete = Boolean(uint8Domain?.length) && uint8Domain.every(test=>test.status === "matched") &&
         observedBy.length === 1 && finiteProducer(observedBy[0]) &&
-        ["attributeReport","readResponse"].every(type=>new Set(enumDomain.filter(test=>test.message_type===type)
+        ["attributeReport","readResponse"].every(type=>new Set(uint8Domain.filter(test=>test.message_type===type)
           .map(test=>test.input).filter(input=>Number.isInteger(input)&&input>=0&&input<256)).size === 256);
       const finiteSetComplete = direction === "set" && uniqueWireProperty && ["enum","binary"].includes(feature.type) &&
         (feature.type === "enum" ? feature.values : [feature.value_on,feature.value_off,feature.value_toggle])
@@ -63,7 +65,7 @@ export function assessBehavior(row, inbound, outbound) {
         matched.some(test=>test.domain === "finite");
       const getComplete = direction === "get" && uniqueWireProperty && matched.some(test=>test.domain === "get");
       const status = failed.length ? "different" : unresolved.length ? "unverified" :
-        booleanComplete || enumComplete || finiteSetComplete || getComplete ? "verified" : matched.length ? "sampled_match" : "untested";
+        booleanComplete || uint8Complete || finiteSetComplete || getComplete ? "verified" : matched.length ? "sampled_match" : "untested";
       entry.directions[direction] = {status,passed:matched.length,failed:failed.length,unverified:unresolved.length};
       if (status === "different")
         differences.push({property:id,direction,cases:failed.map(test=>test.name)});

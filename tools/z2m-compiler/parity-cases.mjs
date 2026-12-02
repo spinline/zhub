@@ -1,5 +1,5 @@
-// Sample inputs cover common wire values and range boundaries. Only Boolean
-// attributes have a complete finite input domain here.
+// Representative inputs cover common wire values and range boundaries.
+// Selected finite fields also get exhaustive raw-input cases in buildCases.
 const integerTypes = new Map([
   [0x10,[1,false]], [0x18,[1,false]], [0x19,[2,false]], [0x1b,[4,false]],
   [0x20,[1,false]], [0x21,[2,false]], [0x22,[3,false]], [0x23,[4,false]], [0x25,[6,false]],
@@ -58,7 +58,7 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl) {
   const endpointMap = Object.fromEntries([...schema.features.values()].filter(f=>f.endpoint && f.endpoint_id != null)
     .map(f=>[f.endpoint,f.endpoint_id]));
   function pushInbound(feature, source, data, input, message_type, domain) {
-    inbound.push({...base,name:`${model}/${feature.key}/${message_type}/${input}`,endpoint:source.endpoint,
+    inbound.push({...base,name:`${model}/${feature.key}/EP${source.endpoint}/${message_type}/${input}`,endpoint:source.endpoint,
       cluster:source.cluster,feature:feature.key,data,input,message_type,domain,meter_case:source.stateful || undefined,meter_factors:source.factors ?? undefined,
       ...(source.cluster === 0x0300 && source.attribute === 7 && {
         color_range:colorRange, temperature_domain:input === 0 || input === 0xffff ? "invalid_zcl" :
@@ -97,8 +97,8 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl) {
     ? [colorTemp.value_min, colorTemp.value_max] : undefined;
   // Exhaust the wire enum only for simple devices where this closes a real
   // coverage gap. Larger devices still need separate light/OTA/event contracts.
-  const simpleSwitch = !mapped.ota && !mapped.onEvent &&
-    [...schema.features.values()].every(feature=>["state","power_on_behavior","identify"].includes(feature.path[0]));
+  const finiteLight = !mapped.ota && !mapped.onEvent &&
+    [...schema.features.values()].every(feature=>["state","power_on_behavior","identify","brightness"].includes(feature.path[0]));
   const alreadyGenerated = new Set();
   const hasSwitch = profile.features.some(feature=>feature.key === "on");
   for (const feature of profile.features) {
@@ -136,12 +136,18 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl) {
               if (!samples.some(sample=>sample.value === value))
                 samples.push({value,wire:Buffer.from([value&255,value>>8])});
           }
-          const exhaustive = simpleSwitch && feature.key === "power_on_behavior" && source.cluster === 6 &&
-            source.attribute === 0x4003 && [0x20,0x30].includes(source.data_type);
+          const wireProperty = [...schema.features.values()].find(expose =>
+            expose.mqtt_property === (properties[feature.key] ?? feature.key) &&
+            (expose.endpoint == null || endpointMap[expose.endpoint] === source.endpoint));
+          const powerOn = wireProperty?.path[0] === "power_on_behavior" && source.cluster === 6 &&
+            source.attribute === 0x4003 && !source.manufacturer && [0x20,0x30].includes(source.data_type);
+          const brightness = wireProperty?.path[0] === "brightness" && source.cluster === 8 &&
+            source.attribute === 0 && source.data_type === 0x20 && !source.manufacturer;
+          const exhaustive = finiteLight && (powerOn || brightness);
           const inputs = exhaustive ? Array.from({length:256},(_,value)=>({value,wire:[value]})) : samples;
           for (const {value,wire} of inputs) {
-            pushInbound(feature,source,wireAttribute(source,wire,msg === "readResponse"),value,msg,
-              exhaustive ? "uint8_complete" : source.data_type === 0x10 ? "boolean" : "sample");
+            pushInbound(exhaustive ? {...feature,key:wireProperty.mqtt_property} : feature,source,
+              wireAttribute(source,wire,msg === "readResponse"),value,msg,exhaustive ? "uint8_complete" : source.data_type === 0x10 ? "boolean" : "sample");
           }
         }
       }

@@ -729,6 +729,11 @@ try {
       }
     }
     const actual = native[index];
+    const rejectedEnum = error?.match(/^Expected one of: ((?:-?\d+, )*-?\d+), got: '(-?\d+)'$/);
+    if (fixture.catalogAudit && rejectedEnum && Number(rejectedEnum[2]) === fixture.input &&
+        !rejectedEnum[1].split(", ").map(Number).includes(fixture.input) && Object.keys(actual).length === 0) {
+      diagnosis = {category:"reference_rejects_raw_enum"};
+    }
     // The MQTT message also keeps Zhub's native keys alongside Z2M aliases.
     if (Object.hasOwn(actual, "state")) delete actual.on;
     if (Object.hasOwn(actual, "brightness")) delete actual.level;
