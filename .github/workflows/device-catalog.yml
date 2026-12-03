@@ -104,8 +104,52 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.catalog.outputs.tag }}
         run: |
+          set -euo pipefail
+          assets=(
+            device-catalog.zpc device-catalog.zpc.sha256 catalog.json report.json
+            differential.json differential-outbound.json differential-ota.json coverage.json
+            parity.json parity.md parity-inbound.json parity-outbound.json LICENSE.upstream
+          )
           sha256sum -c device-catalog.zpc.sha256
+
+          # Only a 404 means this tag can be published. Do not mask API failures.
+          if lookup=$(gh api --include "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" 2>&1); then
+            if [[ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')" != false ]]; then
+              echo "::error::Cannot reuse $TAG: the release is not published."
+              exit 1
+            fi
+            work=$(mktemp -d)
+            trap 'rm -rf "$work"' EXIT
+            patterns=()
+            for asset in "${assets[@]}"; do
+              patterns+=(--pattern "$asset")
+            done
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$work" "${patterns[@]}"
+            for asset in "${assets[@]}"; do
+              if [[ ! -s "$work/$asset" ]]; then
+                echo "::error::Cannot reuse $TAG: release asset $asset is missing or empty."
+                exit 1
+              fi
+              if [[ "$asset" == report.json ]]; then
+                # The changes section uses the previous published catalog as its baseline.
+                # A rerun can therefore have different counts for an identical catalog.
+                report_filter='select(.changes | [.added, .changed, .removed] | all(type == "array")) | del(.changes)'
+                jq -Se "$report_filter" "$asset" > "$work/local-report"
+                jq -Se "$report_filter" "$work/$asset" > "$work/published-report"
+                cmp -s "$work/local-report" "$work/published-report" && continue
+              elif cmp -s "$asset" "$work/$asset"; then
+                continue
+              fi
+              echo "::error::Cannot reuse $TAG: release asset $asset differs from the current build."
+              exit 1
+            done
+            echo "Catalog $TAG is already published with matching assets; skipping release creation."
+            exit 0
+          elif ! grep -Eq '^HTTP/[^[:space:]]+[[:space:]]+404([[:space:]]|$)' <<< "$lookup"; then
+            printf '%s\n' "$lookup" >&2
+            exit 1
+          fi
+
           jq -c '{version:.metadata.version, compatibility:.metadata.compatibility, added:(.changes.added|length), changed:(.changes.changed|length), removed:(.changes.removed|length)}' report.json > release-notes.json
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
-            --title "Device catalog $TAG" --notes-file release-notes.json \
-            device-catalog.zpc device-catalog.zpc.sha256 catalog.json report.json differential.json differential-outbound.json differential-ota.json coverage.json parity.json parity.md parity-inbound.json parity-outbound.json LICENSE.upstream
+            --title "Device catalog $TAG" --notes-file release-notes.json "${assets[@]}"
