@@ -9,6 +9,18 @@ const integerTypes = new Map([
   [0x30,[1,false]], [0x31,[2,false]],
 ]);
 const properties = {on:"state",level:"brightness",setpoint:"current_heating_setpoint"};
+export const tuyaReportTypes = new Map([
+  ["commandDataResponse",0x01],["commandDataReport",0x02],["commandDataReportAlt",0x0a],
+  ["commandActiveStatusReport",0x06],["commandActiveStatusReportAlt",0x05],
+]);
+export function tuyaWireValues(type,kind) {
+  if (type===1 && kind==="binary") return [0,1];
+  if ([2,4].includes(type) && ["enum","binary"].includes(kind)) {
+    return [...Array.from({length:256},(_,value)=>value),...(type===2 ? [-2147483648,-1,256,2147483647] : [])];
+  }
+  if (type===2 && kind==="numeric") return [-2147483648,-65536,-257,-1,0,1,97,255,256,65535,2147483647];
+  return [];
+}
 
 function attributeSamples(source) {
   const type = source.data_type;
@@ -53,15 +65,77 @@ function outboundValues(expose) {
   }
 }
 
-export function buildCases(profile, mapped, schema, deviceType, Zcl, standard) {
-  const inbound = [], outbound = [];
+export const expandedTuyaWriteLimit = 100_001;
+const expandedTuyaProfileLimit = 350_000;
+
+export function tuyaSteppedWrites(expose, limit=2049) {
+  const {value_min:min,value_max:max,value_step:step}=expose;
+  if (expose.type!=="numeric" || ![min,max,step].every(Number.isFinite) || min>max || step<=0) return [];
+  // Build the declared decimal grid exactly. An oversized grid still gets
+  // sample cases, but cannot qualify as exhaustive.
+  const scale=[1,10,100,1000,10000,100000,1000000].find(scale=>[min,max,step].every(value=>{
+    const integer=Math.round(value*scale);
+    return Number.isSafeInteger(integer) && integer/scale===value;
+  }));
+  if (scale===undefined) return [];
+  const [first,last,stride]=[min,max,step].map(value=>Math.round(value*scale));
+  const span=last-first;
+  if (!Number.isSafeInteger(span)) return [];
+  const count=Math.floor(span/stride)+1;
+  if (count+Number(span%stride!==0)>limit) return [];
+  const values=Array.from({length:count},(_,i)=>(first+i*stride)/scale);
+  if (span%stride!==0) values.push(max);
+  return values;
+}
+
+export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {philipsLight, expandPhilips=true, ikeaRestore=false}={}) {
+  const inbound = [], outbound = [], expandedTuya = [];
+  let expandedTuyaRemaining = expandedTuyaProfileLimit;
   const {model,manufacturer,endpoints:topology} = profile;
   const base = {model,manufacturer,topology,deviceType,catalogAudit:true,generated:true};
   const endpointMap = Object.fromEntries([...schema.features.values()].filter(f=>f.endpoint && f.endpoint_id != null)
     .map(f=>[f.endpoint,f.endpoint_id]));
+  if (ikeaRestore) {
+    const ep=topology[0];
+    const reports=profile.configuration.filter(op=>op.kind==="report" && op.manufacturer==null &&
+      Number.isSafeInteger(op.change) && op.change>=0).flatMap(op=>{
+        const source=profile.features.find(({source})=>source.cluster===op.cluster && source.attribute===op.attribute &&
+          source.endpoint===op.endpoint);
+        const attributes=Zcl.Utils.getCluster(op.cluster).attributes;
+        const attribute=Object.values(attributes).find(attr=>attr.ID===op.attribute)?.name;
+        return source && attribute ? [{key:source.key,endpoint:op.endpoint,cluster:op.cluster,attribute,
+          minimum_report_interval:17,maximum_report_interval:181,reportable_change:op.change}] : [];
+      }).sort((a,b)=>a.key.localeCompare(b.key));
+    const canSet=(...path)=>Boolean(schema.features.get(JSON.stringify([null,...path]))?.access & 2);
+    const reference_state={};
+    const state={};
+    if (canSet("color_options","execute_if_off")) {
+      reference_state.color_options={execute_if_off:true};
+      state.color_options=1;
+    }
+    if (canSet("level_config","execute_if_off")) {
+      reference_state.level_config={execute_if_off:true};
+      state.execute_if_off=true;
+    }
+    const add=(variant,restore)=>outbound.push({...base,endpoint:ep.id,clusters:ep.in_clusters,message:{},light:false,
+      domain:"ikea_lifecycle",name:`${model}/IKEA/announce/${variant}`,ikea_restore:{variant,...restore}});
+    add("defaults",{state:{},reference_state:{},reports:[],reporting:{}});
+    if (reports.length || Object.keys(state).length) {
+      const reporting=Object.fromEntries(reports.map(({key,minimum_report_interval,maximum_report_interval,reportable_change})=>
+        [key,{minimum_report_interval,maximum_report_interval,reportable_change}]));
+      add("configured",{state,reference_state,reports,reporting});
+      if (canSet("level_config","on_level")) {
+        for (const value of ["previous",1,254]) add(`level/${value}`,{
+          state:{...state,on_level:value},
+          reference_state:{...reference_state,level_config:{...reference_state.level_config,on_level:value}},
+          reports,reporting,
+        });
+      }
+    }
+  }
   function pushInbound(feature, source, data, input, message_type, domain) {
     inbound.push({...base,name:`${model}/${feature.key}/EP${source.endpoint}/${message_type}/${input}`,endpoint:source.endpoint,
-      cluster:source.cluster,feature:feature.key,data,input,message_type,domain,meter_case:source.stateful || undefined,meter_factors:source.factors ?? undefined,
+      cluster:source.cluster,feature:feature.key,audit_property:feature.audit_property,data,input,message_type,domain,meter_case:source.stateful || undefined,meter_factors:source.factors ?? undefined,
       ...(source.cluster === 0x0300 && source.attribute === 7 && {
         color_range:colorRange, temperature_domain:input === 0 || input === 0xffff ? "invalid_zcl" :
           input === 1 ? "unphysical_mired" : colorRange && (input < colorRange[0] || input > colorRange[1]) ? "outside_profile_range" : "reported_mired",
@@ -92,6 +166,20 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard) {
         feature:"zone_status",data:[0x19,0,0,status&255,status>>8,0,23,0,0],input:status,
         message_type:"commandStatusChangeNotification",domain:"sample"});
     }
+    const waterLeak=JSON.stringify([null,"water_leak"]);
+    if (mapped.vendor==="IKEA" && schema.features.get(waterLeak)?.type==="binary") {
+      const cluster=Zcl.Utils.getCluster("ssIasZone");
+      const attribute=cluster.attributes.zoneStatus;
+      const source={endpoint:ias.id,cluster:cluster.ID,attribute:attribute.ID,data_type:attribute.type};
+      for (let raw=0;raw<=0xffff;raw++) {
+        const bytes=[raw&0xff,raw>>8];
+        for (const type of ["attributeReport","readResponse","commandStatusChangeNotification"]) {
+          const data=type==="commandStatusChangeNotification" ? [0x19,0,0,...bytes,0,23,0,0] :
+            wireAttribute(source,bytes,type==="readResponse");
+          pushInbound({key:"water_leak",audit_property:waterLeak},source,data,raw,type,"ias_alarm1_contract");
+        }
+      }
+    }
   }
   const colorTemp = profile.exposes.flatMap(expose=>expose.type === "light" ? expose.features : [])
     .find(expose=>expose.property === "color_temp");
@@ -99,18 +187,32 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard) {
     ? [colorTemp.value_min, colorTemp.value_max] : undefined;
   // Exhaust the wire enum only for simple devices where this closes a real
   // coverage gap. Larger devices still need separate light/OTA/event contracts.
-  const finiteLight = !mapped.ota && !mapped.onEvent &&
-    [...schema.features.values()].every(feature=>["state","power_on_behavior","identify","brightness"].includes(feature.path[0]));
+  const finiteLight = [...schema.features.values()].every(feature=>["state","power_on_behavior","identify","brightness"].includes(feature.path[0]));
+  // Exhaust the Philips standard-light family separately from Philips2's
+  // atomic commands. Limits must agree with the resolved upstream expose.
+  const referenceTemp = schema.features.get(JSON.stringify([null,"color_temp"]));
+  const isPhilips=mapped.vendor==="Philips";
+  const usesPhilipsLight=converter=>isPhilips && expandPhilips && !!philipsLight &&
+    converter?.convertSet?.toString()===philipsLight.convertSet.toString();
+  const standardTemperature=["Innr","Tuya"].includes(mapped.vendor) &&
+    [standard.light_colortemp,standard.light_color_colortemp].includes(mapped.toZigbee
+      .find(converter=>converter.convertSet && converter.key?.includes("color_temp")));
+  const fullTemperature = (isPhilips && expandPhilips || standardTemperature || ikeaRestore) &&
+    topology.filter(ep=>ep.in_clusters.includes(0x0300)).length === 1 &&
+    colorRange?.[0] === referenceTemp?.value_min && colorRange?.[1] === referenceTemp?.value_max &&
+    colorRange?.[0] >= 50 && colorRange[1] <= 1000;
   const alreadyGenerated = new Set();
   const hasSwitch = profile.features.some(feature=>feature.key === "on");
   const levelEndpoint = topology.filter(ep => ep.in_clusters.includes(8));
   const brightnessExpose = [...schema.features.values()].find(feature=>feature.mqtt_property === "brightness" && !feature.endpoint);
-  const standardBrightness = !mapped.ota && !mapped.onEvent && hasSwitch && levelEndpoint.length === 1 &&
+  const brightnessSet=mapped.toZigbee.find(converter=>converter.convertSet && converter.key?.includes("brightness"));
+  const standardBrightness = hasSwitch && levelEndpoint.length === 1 &&
     [1,undefined].includes(brightnessExpose?.value_step) && brightnessExpose?.value_max === 254 &&
     [0,1,2].includes(brightnessExpose.value_min) &&
-    mapped.toZigbee.find(converter=>converter.convertSet && converter.key?.includes("brightness")) === standard.light_onoff_brightness &&
+    (brightnessSet === standard.light_onoff_brightness || usesPhilipsLight(brightnessSet) || ikeaRestore) &&
     !mapped.meta?.moveToLevelWithOnOffDisable && !mapped.meta?.omitOptionalLevelAndColorParams &&
-    typeof mapped.meta?.turnsOffAtBrightness1 !== "function" && typeof mapped.meta?.noOffTransitionWhenOff !== "function";
+    typeof mapped.meta?.turnsOffAtBrightness1 !== "function" &&
+    (typeof mapped.meta?.noOffTransitionWhenOff !== "function" || ikeaRestore);
 
   for (const feature of profile.features) {
     const source = feature.source;
@@ -139,13 +241,21 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard) {
             else wire.writeUIntLE(value,0,size);
             return {value,wire};
           }).filter(Boolean) : attributeSamples(source);
-          if (source.cluster === 0x0300 && source.attribute === 7) {
-            const required = new Set([153,250,370,454,500]);
-            for (const limit of colorRange ?? [])
-              if (limit >= 50 && limit <= 1000) required.add(limit);
-            for (const value of required)
-              if (!samples.some(sample=>sample.value === value))
-                samples.push({value,wire:Buffer.from([value&255,value>>8])});
+          if (source.cluster === 0x0300 && [7, 0x4010].includes(source.attribute)) {
+            // Report the advertised physical range as positive cases. Preserve
+            // wire sentinels as negative cases and keep startup's 0xffff
+            // "previous" value, which has a different ZCL meaning.
+            const validRange = colorRange && colorRange[0] >= 1 &&
+              colorRange[1] <= 0xfeff && colorRange[0] <= colorRange[1];
+            if (validRange) {
+              const [min, max] = colorRange;
+              const values = new Set([min, max, Math.floor((min + max) / 2),
+                Math.min(max, min + 1), Math.max(min, max - 1)]);
+              if (fullTemperature) for (let value=min; value<=max; value++) values.add(value);
+              for (const value of values)
+                if (!samples.some(sample => sample.value === value))
+                  samples.push({value,wire:Buffer.from([value & 255,value >> 8])});
+            }
           }
           const wireProperty = [...schema.features.values()].find(expose =>
             expose.mqtt_property === (properties[feature.key] ?? feature.key) &&
@@ -154,11 +264,44 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard) {
             source.attribute === 0x4003 && !source.manufacturer && [0x20,0x30].includes(source.data_type);
           const brightness = wireProperty?.path[0] === "brightness" && source.cluster === 8 &&
             source.attribute === 0 && source.data_type === 0x20 && !source.manufacturer;
-          const exhaustive = (finiteLight || standardBrightness) && (powerOn || brightness);
-          const inputs = exhaustive ? Array.from({length:256},(_,value)=>({value,wire:[value]})) : samples;
+          const extendedPowerOn = ["Philips","IKEA","Innr"].includes(mapped.vendor) && powerOn && wireProperty.type === "enum";
+          const ikeaBrightness = mapped.vendor==="IKEA" && brightness && levelEndpoint.length===1;
+          const exhaustive = (finiteLight || standardBrightness) && (powerOn || brightness) || extendedPowerOn || ikeaBrightness;
+          const zclBattery = wireProperty?.mqtt_property==="battery" && wireProperty.endpoint==null &&
+            source.cluster===1 && source.attribute===0x21 && source.data_type===0x20 &&
+            source.manufacturer==null && mapped.meta?.battery?.voltageToPercentage==null &&
+            !mapped.meta?.battery?.dontDividePercentage;
+          const booleanSource = source.data_type === 0x10;
+          const inputs = exhaustive || zclBattery ? Array.from({length:256},(_,value)=>({value,wire:[value]})) : samples;
           for (const {value,wire} of inputs) {
-            pushInbound(exhaustive ? {...feature,key:wireProperty.mqtt_property} : feature,source,
-              wireAttribute(source,wire,msg === "readResponse"),value,msg,exhaustive ? "uint8_complete" : source.data_type === 0x10 ? "boolean" : "sample");
+            const inputFeature = zclBattery ? {...feature,key:wireProperty.mqtt_property,
+              audit_property:JSON.stringify([wireProperty.endpoint,...wireProperty.path])} :
+              exhaustive ? {...feature,key:wireProperty.mqtt_property} : feature;
+            pushInbound(inputFeature,source,
+              wireAttribute(source,wire,msg === "readResponse"),value,msg,zclBattery ? "zcl_battery_percent" : fullTemperature && source.cluster===0x0300 && [7,0x4010].includes(source.attribute) ? "temperature_wire" : exhaustive ? "uint8_complete" : booleanSource ? "boolean" : "sample");
+          }
+          if (mapped.vendor==="Innr" && [0x0702,0x0b04].includes(source.cluster) &&
+              [0x21,0x25,0x29].includes(source.data_type) && wireProperty && !wireProperty.endpoint) {
+            const [size,signed]=integerTypes.get(source.data_type);
+            const max=2**(size*8-Number(signed))-1;
+            const rawValues=signed ? [-max,-257,-1,0,1,257,max] : [0,1,257,max-1];
+            const variants=source.factors ? [["one",1,1],["fractional",3,8],["unknown",3,null],["zero",3,0]] :
+              [["fixed",null,null]];
+            for (const [label,numerator,denominator] of variants)
+              for (const value of label==="zero" || label==="unknown" ? [257] : rawValues) {
+                const wire=Buffer.alloc(size);
+                if (signed) wire.writeIntLE(value,0,size);
+                else wire.writeUIntLE(value,0,size);
+                pushInbound({...feature,key:wireProperty.mqtt_property,
+                  audit_property:JSON.stringify([null,...wireProperty.path])},source,
+                  wireAttribute(source,wire,msg==="readResponse"),value,msg,"meter_contract");
+                const fixture=inbound.at(-1);
+                fixture.name+=`/meter/${label}`;
+                fixture.meter_variant=label;
+                fixture.meter_data_type=source.data_type;
+                if (source.factors) fixture.meter_override=Object.fromEntries([[source.factors[0],numerator],
+                  ...(denominator===null ? [] : [[source.factors[1],denominator]])]);
+              }
           }
         }
       }
@@ -177,6 +320,19 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard) {
     const candidates = [...schema.features.entries()].filter(([,expose])=>expose.path.length === 1 &&
       (expose.mqtt_property === field || expose.endpoint && field === `${expose.path[0]}_${expose.endpoint}`) &&
       (expose.endpoint == null || endpointMap[expose.endpoint] === source.endpoint || source.kind === "tuya"));
+    if (source.kind==="tuya" && !source.text && feature.access!=="write") {
+      for (const [id,expose] of candidates.filter(([,expose])=>expose.access&1)) {
+        for (const [messageType,command] of tuyaReportTypes) {
+          if (!zclSources.get(0xef00)?.has(messageType)) continue;
+          for (const value of tuyaWireValues(source.dp_type,expose.type)) {
+            const bytes=Buffer.alloc(source.dp_type===2 ? 4 : 1);
+            if (source.dp_type===2) bytes.writeInt32BE(value); else bytes[0]=value;
+            pushInbound({key:expose.mqtt_property,audit_property:id},{...source,cluster:0xef00},
+              [0x19,0,command,0,1,source.dp,source.dp_type,0,bytes.length,...bytes],value,messageType,"tuya_dp_wire");
+          }
+        }
+      }
+    }
     for (const [property, expose] of candidates) {
       const key = expose.mqtt_property;
       const common = {...base,endpoint:source.endpoint,clusters:topology.find(ep=>ep.id===source.endpoint).in_clusters,
@@ -189,13 +345,33 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard) {
         const light = !expose.endpoint && source.kind !== "tuya" && (source.light_effect || hasSwitch && ["state","brightness","color_temp"].includes(expose.path[0]));
         const isTemperature = ["color_temp","color_temp_startup"].includes(expose.path[0]);
         const referenceSet = mapped.toZigbee.find(converter=>converter.convertSet && converter.key?.includes(expose.path[0]));
-        if (isTemperature && !expose.endpoint && !mapped.ota && !mapped.onEvent &&
+        if (isTemperature && !expose.endpoint && (!isPhilips || expandPhilips) &&
             !mapped.meta?.omitOptionalLevelAndColorParams && source.cluster === 0x0300 &&
-            [standard.light_colortemp,standard.light_color_colortemp,standard.light_colortemp_startup].includes(referenceSet) &&
+            ([standard.light_colortemp,standard.light_color_colortemp,standard.light_colortemp_startup].includes(referenceSet) ||
+              usesPhilipsLight(referenceSet) || ikeaRestore) &&
             referenceSet && colorRange?.[0] >= 50 && colorRange[1] <= 1000) {
-          addStandardColorWrites(outbound,common,expose,profile,colorRange);
+          addStandardColorWrites(outbound,common,expose,profile,colorRange,fullTemperature);
         }
         const values = outboundValues(expose);
+        if (source.kind==="tuya" && source.dp_type===2 && expose.type==="numeric") {
+          const standardValues = tuyaSteppedWrites(expose);
+          const expanded = !standardValues.length;
+          const values = expanded ? tuyaSteppedWrites(expose, expandedTuyaWriteLimit) : standardValues;
+          const exceedsProfileBudget = expanded && values.length>expandedTuyaRemaining;
+          const tested = exceedsProfileBudget ? [] : values;
+          if (expanded) {
+            expandedTuyaRemaining -= tested.length;
+            expandedTuya.push({property,direction:"set",endpoint:source.endpoint,dp:source.dp,
+              data_type:source.dp_type,generated:tested.length,
+              ...(tested.length===0 && {reason:exceedsProfileBudget ? "Profile expansion budget exceeded" :
+                expose.value_step==null ? "The reference exposes no discrete step" :
+                  "Unbounded, oversized or unsupported decimal grid"})});
+          }
+          for (const value of tested) {
+            outbound.push({...common,light:false,tuya_dp:source.dp,
+              name:`${model}/SET/${key}/step/${value}`,message:{[key]:value},domain:"tuya_stepped_write"});
+          }
+        }
         if (isTemperature) {
           values.push(...(expose.presets ?? []).map(({name})=>name));
           if (expose.path[0] === "color_temp_startup") values.push(65535);
@@ -250,6 +426,57 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard) {
     outbound.push({...common,name:`${model}/GET/${key}`,read_key:key,message:{},domain:"get"});
     for (const value of values)
       outbound.push({...common,name:`${model}/SET/${key}/${JSON.stringify(value)}`,message:{[key]:value},domain:"sample"});
+    if (!ikeaRestore) continue;
+    const children=[...schema.features.values()].filter(feature=>feature.path.length===2 && feature.path[0]===key && !feature.endpoint);
+    for (const child of children) {
+      const field=child.path[1];
+      const sourceKey=key==="color_options" ? key : field;
+      const colorOptions=Zcl.Utils.getCluster(0x0300).attributes.options;
+      const source=profile.features.find(feature=>feature.key===sourceKey && feature.source.cluster===cluster)?.source ??
+        (key==="color_options" && field==="execute_if_off" && {endpoint:ep.id,cluster,attribute:colorOptions.ID,data_type:colorOptions.type});
+      if (!source || ![0x18,0x20,0x30].includes(source.data_type)) continue;
+      for (const type of ["attributeReport","readResponse"])
+        for (let raw=0;raw<256;raw++) {
+          pushInbound({key,audit_property:id},source,wireAttribute(source,[raw],type==="readResponse"),
+            raw,type,"ikea_config_wire");
+          inbound.at(-1).config_child=field;
+          inbound.at(-1).name+=`/${field}`;
+        }
+      if (!(child.access&2)) continue;
+      const inputs=child.type==="binary" ? [child.value_on,child.value_off] :
+        child.type==="numeric" && Number.isInteger(child.value_min) && Number.isInteger(child.value_max) &&
+        child.value_min>=0 && child.value_max<=255 ?
+          [...Array.from({length:child.value_max-child.value_min+1},(_,i)=>i+child.value_min),
+            ...(child.presets??[]).map(preset=>preset.value)] : [];
+      for (const value of inputs)
+        outbound.push({...common,name:`${model}/SET/${key}/${field}/${value}`,
+          message:{[key]:{[field]:value}},domain:"ikea_config_wire",config_child:field});
+    }
+  }
+
+  const startupConverter = mapped.vendor === "Philips" &&
+    mapped.toZigbee.some(converter=>converter.convertSet && converter.key?.includes("hue_power_on_behavior"));
+  if (startupConverter) {
+    const ep = topology.find(ep=>ep.in_clusters.includes(6) && ep.in_clusters.includes(8));
+    if (ep) {
+      const fields = [...schema.features.values()].filter(feature=>feature.endpoint == null);
+      const ct = fields.find(feature=>feature.mqtt_property === "color_temp_startup" && feature.access & 2);
+      const xy = fields.some(feature=>feature.path[0] === "color/color_xy" && feature.access & 2);
+      const capabilities = (ct ? 0x10 : 0) | (xy ? 0x08 : 0);
+      const variants = [
+        ["off", "off", {}], ["on", "on", {}], ["default", "default", {}], ["recover", "recover", {}],
+        ...[0,1,254,255].map(level=>[`brightness/${level}`,"on",{hue_power_on_brightness:level}]),
+      ];
+      if (ct) for (const value of new Set([ct.value_min,ct.value_max].filter(Number.isInteger)))
+        variants.push([`temperature/${value}`,"on",{hue_power_on_color_temperature:value}]);
+      if (xy) variants.push(["xy","on",{hue_power_on_color:"#663399"}]);
+      if (xy && ct && Number.isInteger(ct.value_min)) variants.push(["conflicting-color","on",{
+        hue_power_on_color:"#663399",hue_power_on_color_temperature:ct.value_min,
+      }]);
+      for (const [label,mode,settings] of variants) outbound.push({...base,endpoint:ep.id,clusters:ep.in_clusters,
+        name:`${model}/Philips startup/${label}`,domain:"philips_startup",light:false,
+        message:{hue_power_on_behavior:mode,...settings},philips_power_capabilities:capabilities});
+    }
   }
 
   const philips2 = topology.find(ep=>ep.in_clusters.includes(0xfc03))?.id;
@@ -269,49 +496,63 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard) {
         pushInbound({key:"philips_raw"},source,wireAttribute(source,[blob.length,...blob],type === "readResponse"),label,type,"sample");
       }
     }
+    if (expandPhilips) {
+      const features = [...schema.features.values()];
+      const inputFields = [
+        ["state",1,[0,1]],
+        ["brightness",2,Array.from({length:256},(_,raw)=>raw)],
+        ["effect",0x20,Array.from({length:256},(_,raw)=>raw)],
+        ["effect_speed",0x80,Array.from({length:256},(_,raw)=>raw)],
+      ];
+      if (fullTemperature) {
+        const [min,max]=colorRange;
+        const inputs=new Set([0,1,0xffff,...Array.from({length:max-min+1},(_,i)=>min+i)]);
+        for (const type of ["attributeReport","readResponse"]) for (const raw of inputs)
+          pushInbound({key:"color_temp"},source,wireAttribute(source,[4,4,0,raw&255,raw>>8],type==="readResponse"),
+            raw,type,"philips2_temperature_wire");
+      }
+      for (const [key,flag,inputs] of inputFields) {
+        if (!features.some(expose=>expose.mqtt_property===key && !expose.endpoint && (expose.access&1))) continue;
+        for (const type of ["attributeReport","readResponse"]) for (const raw of inputs) {
+          pushInbound({key},source,wireAttribute(source,[3,flag,0,raw],type==="readResponse"),
+            raw,type,"philips2_wire");
+        }
+      }
+    }
+    if (isPhilips && expandPhilips) {
+      const xy=JSON.stringify([null,"color/color_xy"]);
+      if (schema.features.get(xy)?.access & 1) {
+        for (const type of ["attributeReport","readResponse"]) {
+          for (const [label,x,y] of [["zero",0,0],["x-max",65535,0],["y-max",0,65535],["mixed",257,64249]]) {
+            const blob=[6,8,0,x&255,x>>8,y&255,y>>8];
+            pushInbound({key:"color_xy",audit_property:xy},source,
+              wireAttribute(source,blob,type==="readResponse"),label,type,"philips_color_state");
+            inbound.at(-1).color_case=`philips2/${label}`;
+            inbound.at(-1).color_raw=[x,y];
+          }
+        }
+      }
+    }
     const clusters = topology.find(ep=>ep.id === philips2).in_clusters;
     for (const [key,values] of [
-      ["effect_speed",[-1,0,0.5,1,2,"bad"]],
+      ["effect_speed",expandPhilips ? [-1,2,"bad",...Array.from({length:256},(_,raw)=>raw/255)] : [-1,0,0.5,1,2,"bad"]],
       ["effect_color",["#ff4400",{x:0.61,y:0.3},{hue:30,saturation:80},"not-a-color"]],
     ]) {
       const id = JSON.stringify([null,key]);
       if (!schema.features.has(id)) continue;
-      for (const initialEffect of key === "effect_color" ? [undefined,"candle"] : [undefined]) {
-        if (standardBrightness && light && key === "brightness" && source.endpoint === levelEndpoint[0].id) {
-          const add = (label,message,options={})=>outbound.push({...common,light,message,...options,
-            name:`${model}/SET/brightness/${label}`,domain:"brightness_contract",brightness_case:label});
-          for (const initial_off of [false,true]) {
-            const initial = initial_off ? "off" : "on";
-            for (let value=0; value<256; value++)
-              add(`${initial}/${value}`,{brightness:value},{initial_off});
-            add(`${initial}/declared-min`,{brightness:expose.value_min},{initial_off});
-            for (const [label, message] of [
-              ["preserve-zero",{state:null,brightness:0}],
-              ["preserve",{state:null,brightness:128}],
-              ["force-on-zero",{state:"ON",brightness:0}],
-              ["force-off",{state:"OFF",brightness:128}],
-              ["force-off-fade",{state:"OFF",brightness:128,transition:1.25}],
-              ["toggle",{state:"TOGGLE",brightness:128}],
-              ["zero-transition",{brightness:254,transition:0}],
-              ["fractional",{brightness:128.75,transition:0.15}],
-              ["max-transition",{brightness:254,transition:6553.5}],
-              ["percent",{brightness_percent:50}],
-            ]) add(`${initial}/${label}`,message,{initial_off});
-          }
-          add("option",{brightness:150},{transition_option:2.25,web_brightness:150});
-          add("restore",{state:"ON",transition:1.3},
-            {initial_brightness:175,prior_message:{state:"OFF",transition:2},on_level:255});
-          add("fixed-on-level",{state:"ON",transition:1.3},{initial_off:true,on_level:72});
-          for (const [label,message] of [
-            ["negative-level",{brightness:-1}],["level-overflow",{brightness:256}],
-            ["non-numeric",{brightness:"invalid"}],["negative-transition",{brightness:150,transition:-1}],
-            ["transition-overflow",{brightness:150,transition:6553.6}],
-          ]) add(label,message);
-        }
-        for (const value of values) {
-          outbound.push({...base,endpoint:philips2,clusters,audit_property:id,domain:"sample",light:false,
+      const effectModes=key==="effect_color" ? [undefined,"candle"] : [undefined];
+      const testValues=key==="effect_color" && expandPhilips ? [...values,"#000000","#ffffff","#ff0000","#00ff00",
+        "#0000ff",{r:36,g:94,b:201},{x:0,y:0},{x:1,y:1},{hue:0,saturation:100},{hue:359,saturation:50}] : values;
+      if (key==="effect_color" && expandPhilips) {
+        effectModes.push("none","unknown_0xfe");
+        const effect=schema.features.get(JSON.stringify([null,"effect"]));
+        for (const mode of effect?.values ?? []) if (!effectModes.includes(mode)) effectModes.push(mode);
+      }
+      for (const initialEffect of effectModes) {
+        for (const value of testValues) {
+          outbound.push({...base,endpoint:philips2,clusters,audit_property:id,domain:expandPhilips ? (key==="effect_speed" ? "philips2_speed_write" : "philips2_color_write") : "sample",light:false,
             philips_options:{},initial_effect:initialEffect,
-            name:`${model}/Philips2/SET/${key}/${JSON.stringify(value)}/${initialEffect ?? "none"}`,message:{[key]:value}});
+            name:`${model}/Philips2/SET/${key}/${JSON.stringify(value)}/${initialEffect ?? "unset"}`,message:{[key]:value}});
         }
       }
     }
@@ -322,32 +563,53 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard) {
           domain:"get",name:`${model}/GET/${key}`,read_key:key,message:{}});
       }
       const colors = ["#ff0000","#00ff00","#0000ff"];
-      const commands = [
-        {gradient:colors,gradient_style:"linear"},
-        {gradient:colors,gradient_style:"mirrored",transition:1.7},
-        {gradient_style:"scattered"},
-        {gradient:Array(9).fill("#663399")},
-        {gradient:Array(10).fill("#663399")},
-        {gradient_scale:0},{gradient_scale:31},{gradient_scale:1.125},
-        {gradient_offset:0},{gradient_offset:31},{gradient_offset:0.125},
-        ...(schema.features.get(JSON.stringify([null,"gradient_scene"]))?.values ?? []).map(gradient_scene=>({gradient_scene})),
-      ];
-      for (const message of commands) {
-        const key = Object.keys(message)[0];
-        outbound.push({...base,endpoint:philips2,clusters,audit_property:JSON.stringify([null,key]),light:false,
-          domain:key === "gradient_scene" ? "finite" : "sample",
-          name:`${model}/SET/${key}/${JSON.stringify(message)}`,message,
-          initial_gradient:key === "gradient_style" ? colors : undefined,
-          philips_options:["gradient_scale","gradient_offset"].includes(key) ? {} : undefined});
+      const gradientCase = (key,label,message,options={}) => {
+        const id = JSON.stringify([null,key]);
+        if (!(schema.features.get(id)?.access & 2)) return;
+        outbound.push({...base,endpoint:philips2,clusters,audit_property:id,light:false,
+          domain:key === "gradient_scene" ? "finite" : "philips_gradient_set",
+          gradient_case:label,name:`${model}/SET/${key}/${label}`,message,...options});
+      };
+      const styles = ["linear","scattered","mirrored"];
+      const palette = [...colors,"#112233","#fedcba","#ff9900","#cc00cc","#ffffff","#000000"];
+      for (const [styleCode,style] of styles.entries()) {
+        gradientCase("gradient_style",`cached/${style}`,{gradient_style:style},{initial_gradient:colors});
+        gradientCase("gradient_style",`combined/${style}`,{gradient:colors,gradient_style:style});
+        for (let count=1;count<=9;count++) {
+          gradientCase("gradient",`${style}/${count}`,{
+            gradient:palette.slice(0,count),gradient_style:style,transition:count===1 ? 0 : 1.7,
+          });
+          // Philips2 stores each point as a pair of packed 12-bit XY values.
+          const points = Array.from({length:count},(_,i)=>[0x80+i,0x5a,0x70+i]).flat();
+          const blob = [0x40,0x01,4+3*count,count<<4,styleCode*2,0,0,...points,31,248];
+          for (const type of ["attributeReport","readResponse"]) {
+            for (const key of ["gradient","gradient_style"]) {
+              pushInbound({key,audit_property:JSON.stringify([null,key])},source,
+                wireAttribute(source,[blob.length,...blob],type==="readResponse"),
+                `${style}/${count}`,type,"philips_gradient_state");
+            }
+          }
+        }
       }
-      const gradientSamples = [
-        ["linear with two colors",[0x40,0x01,10,0x20,0,0,0,0x00,0x00,0x00,0xff,0xff,0xff,16,0]],
-        ["mirrored with scale and offset",[0x40,0x01,7,0x10,4,0,0,0x00,0x00,0x00,31,248]],
-      ];
-      for (const [name,blob] of gradientSamples) {
-        for (const type of ["attributeReport","readResponse"])
-          pushInbound({key:"gradient"},source,wireAttribute(source,[blob.length,...blob],type === "readResponse"),name,type,"sample");
+      gradientCase("gradient","default-style",{gradient:colors});
+      gradientCase("gradient","empty",{gradient:[]});
+      gradientCase("gradient","too-many",{gradient:[...palette,colors[0]]});
+      gradientCase("gradient","invalid-hex",{gradient:["#invalid"]});
+      gradientCase("gradient_style","invalid-style",{gradient_style:"unknown"},{initial_gradient:colors});
+      for (const key of ["gradient_scale","gradient_offset"]) {
+        for (let raw=0;raw<=248;raw++) {
+          gradientCase(key,`wire/${raw}`,{[key]:raw/8},{philips_options:{}});
+        }
+        gradientCase(key,"combined",{gradient_scale:1.125,gradient_offset:30.875},{philips_options:{}});
+        gradientCase(key,"native-light",{
+          state:"ON",brightness:120,color:{x:0.35,y:0.36},gradient_scale:2.5,gradient_offset:0.125,transition:1.7,
+        },{philips_options:{hue_native_control:true},capture_mqtt:true});
+        gradientCase(key,"native-effect",{effect:"candle",effect_speed:0.5,gradient_scale:2.5,gradient_offset:0.125},
+          {philips_options:{hue_native_control:true},capture_mqtt:true});
       }
+      for (const scene of schema.features.get(JSON.stringify([null,"gradient_scene"]))?.values ?? [])
+        gradientCase("gradient_scene",scene,{gradient_scene:scene});
+      gradientCase("gradient_scene","invalid-scene",{gradient_scene:"unknown"});
     }
     const effect = JSON.stringify([null,"effect"]);
     if (schema.features.has(effect)) {
@@ -361,19 +623,27 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard) {
   if (color && colorTypes?.has("attributeReport")) {
     const expectedXY = shapes.find(expose=>expose.path[0] === "color/color_xy" && !expose.endpoint);
     const expectedHS = shapes.find(expose=>expose.path[0] === "color/color_hs" && !expose.endpoint);
-    const sample = (kind,mode,attributes,type="attributeReport") => {
+    const sample = (kind,mode,attributes,type="attributeReport",label,sequence) => {
       const read = type === "readResponse";
       const payload = ([id,ty,value])=>[id&255,id>>8,...(read?[0]:[]),ty,value&255,...(ty===0x21?[value>>8]:[])];
-      pushInbound({key:kind},{endpoint:color.id,cluster:0x0300},
-        [0x18,0,read?1:0x0a,...[ [8,0x30,mode],...attributes].flatMap(payload)],kind,type,"color_contract");
+      const shape = kind==="color_xy" ? expectedXY : expectedHS;
+      pushInbound({key:kind,audit_property:shape && JSON.stringify([shape.endpoint??null,...shape.path])},
+        {endpoint:color.id,cluster:0x0300},
+        [0x18,0,read?1:0x0a,...[ [8,0x30,mode],...attributes].flatMap(payload)],label??kind,type,"color_contract");
+      if (label) inbound.at(-1).color_case=label;
+      if (sequence) {
+        inbound.at(-1).series=JSON.stringify([model,manufacturer,"color",label.split("/")[0]]);
+        inbound.at(-1).color_sync=true;
+      }
     };
     if (expectedXY) sample("color_xy",1,[[3,0x21,29491],[4,0x21,19661]]);
     if (expectedHS) sample("color_hs",0,[[0,0x20,90],[1,0x20,125]]);
     const referenceSet = mapped.toZigbee.find(converter=>converter.convertSet && converter.key?.includes("color"));
-    if (!mapped.ota && !mapped.onEvent && !mapped.meta?.omitOptionalLevelAndColorParams &&
-        [standard.light_color,standard.light_color_colortemp].includes(referenceSet) && referenceSet) {
+    if ((!isPhilips || expandPhilips) && !mapped.meta?.omitOptionalLevelAndColorParams &&
+        ([standard.light_color,standard.light_color_colortemp].includes(referenceSet) || usesPhilipsLight(referenceSet) || ikeaRestore) && referenceSet) {
+      const fullColor = ["Philips","IKEA","Innr","Tuya"].includes(mapped.vendor);
       const add = (expose,label,value,transition)=>outbound.push({...base,endpoint:color.id,clusters:color.in_clusters,
-        light:label!=="GET",domain:"color_contract",name:`${model}/${expose.path[0]}/${label}`,
+        light:label!=="GET",domain:"color_contract",color_case:label,name:`${model}/${expose.path[0]}/${label}`,
         audit_property:JSON.stringify([null,...expose.path]),color_range:colorRange,
         ...(label==="GET" ? {read_key:"color",message:{}} : {message:{color:value,transition}})});
       for (const type of ["attributeReport","readResponse"].filter(type=>colorTypes.has(type))) {
@@ -386,6 +656,41 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard) {
             sample("enhanced_hue",0,[[0,0x20,60],[0x4000,0x21,50000],[1,0x20,195]],type);
         }
       }
+      if (fullColor) {
+        const enhanced=profile.features.some(feature=>feature.source.cluster===0x0300 && feature.source.attribute===0x4000);
+        for (const type of ["attributeReport","readResponse"].filter(type=>colorTypes.has(type))) {
+          const check=(kind,mode,label,attributes,raw,sequence=false)=>{
+            sample(kind,mode,attributes,type,label,sequence);
+            const fixture=inbound.at(-1);
+            fixture.domain="philips_color_state";
+            fixture.color_raw=raw;
+            if (kind!=="color_xy") fixture.color_enhanced=enhanced;
+          };
+          if (expectedXY?.access&1) {
+            for (const [label,x,y] of [["zero",0,0],["x-max",0xfeff,0],["y-max",0,0xfeff],
+              ["x-round",32767,32768],["y-round",32768,32767],["mixed",257,64249]]) {
+              check("color_xy",1,`zcl/${label}`,[[3,0x21,x],[4,0x21,y]],[x,y]);
+            }
+            check("color_xy",1,`xy-split-${type}/seed`,[[3,0x21,21845],[4,0x21,21845]],[21845,21845],true);
+            check("color_xy",1,`xy-split-${type}/x`,[[3,0x21,21000]],[21000,21845],true);
+            check("color_xy",1,`xy-split-${type}/y`,[[4,0x21,23500]],[21000,23500],true);
+          }
+          if (expectedHS?.access&1) {
+            for (const [label,hue,sat] of [["zero",0,0],["hue-max",254,0],["sat-max",0,254],
+              ["midpoint",127,127],["edge",253,1],["mixed",89,196]]) {
+              check("color_hs",0,`zcl/${label}`,[[0,0x20,hue],[1,0x20,sat]],[hue,sat]);
+            }
+            check("color_hs",0,`hs-split-${type}/seed`,[[0,0x20,64],[1,0x20,127]],[64,127],true);
+            check("color_hs",0,`hs-split-${type}/hue`,[[0,0x20,91]],[91,127],true);
+            check("color_hs",0,`hs-split-${type}/sat`,[[1,0x20,203]],[91,203],true);
+            if (enhanced) {
+              for (const [label,hue,sat] of [["zero",0,0],["max",65535,254],["mixed",50000,195]]) {
+                check("enhanced_hue",0,`enhanced/${label}`,[[0,0x20,60],[0x4000,0x21,hue],[1,0x20,sat]],[hue,sat]);
+              }
+            }
+          }
+        }
+      }
       if (expectedXY) {
         if (expectedXY.access&4) add(expectedXY,"GET");
         if (expectedXY.access&2) {
@@ -393,6 +698,19 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard) {
           add(expectedXY,"rgb","#663399",0.15);
           add(expectedXY,"rgb-array",{r:255,g:120,b:40},2.5);
           add(expectedXY,"xy-min",{x:0,y:0},0);
+          if (fullColor) {
+            add(expectedXY,"xy-x-max",{x:1,y:0},6553.4);
+            add(expectedXY,"xy-reserved-transition",{x:1,y:0},6553.5);
+            add(expectedXY,"xy-y-max",{x:0,y:1},0.15);
+            add(expectedXY,"xy-negative",{x:-0.01,y:0.4},1);
+            add(expectedXY,"xy-overflow",{x:0.4,y:1.01},1);
+            add(expectedXY,"rgb-invalid","#invalid",0);
+            for (const [label,attrs] of [
+              ["xy-sequence/seed",[[3,0x21,21845],[4,0x21,21845]]],
+              ["xy-sequence/x-only",[[3,0x21,21000]]],
+              ["xy-sequence/y-only",[[4,0x21,23500]]],
+            ]) sample("color_xy",1,attrs,"attributeReport",label,true);
+          }
         }
       }
       if (expectedHS) {
@@ -402,9 +720,16 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard) {
           add(expectedHS,"hue",{hue:280},0.15);
           add(expectedHS,"saturation",{saturation:67},0);
           add(expectedHS,"hsv",{hue:240,saturation:77,value:43},1);
+          if (fullColor) {
+            add(expectedHS,"hs-min",{hue:0,saturation:0},0);
+            add(expectedHS,"hs-max",{hue:360,saturation:100},6553.4);
+            add(expectedHS,"hs-reserved-transition",{hue:360,saturation:100},6553.5);
+            add(expectedHS,"hs-negative",{hue:-1,saturation:50},1);
+            add(expectedHS,"hs-overflow",{hue:180,saturation:101},1);
+          }
         }
       }
     }
   }
-  return {inbound,outbound};
+  return {inbound,outbound,expandedTuya};
 }

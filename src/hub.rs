@@ -2140,10 +2140,7 @@ impl Hub {
 
     fn handle_tuya(&self, nwk: u16, ep: u8, ieee: Option<&str>, header: &zcl::Header, payload: &[u8]) {
         match header.command {
-            tuya::cmd::DATA_RESPONSE
-            | tuya::cmd::DATA_REPORT
-            | tuya::cmd::ACTIVE_STATUS_REPORT
-            | tuya::cmd::ACTIVE_STATUS_REPORT_ALT => {
+            command if tuya::cmd::carries_datapoints(command) => {
                 let Some(ieee) = ieee else {
                     return;
                 };
@@ -2204,6 +2201,10 @@ impl Hub {
             command,
             body,
         );
+        #[cfg(test)]
+        if self.capture_zcl(false, nwk, Some(ep), tuya::CLUSTER, &frame) {
+            return Ok(());
+        }
         self.send(nwk, HA_PROFILE, tuya::CLUSTER, HUB_ENDPOINT, ep, frame, true)
     }
 
@@ -2401,10 +2402,12 @@ impl Hub {
         let frame = zcl::manufacturer_frame(frame_control, manufacturer, seq, command, payload);
         #[cfg(test)]
         if self.capture_zcl(false, nwk, Some(ep), cluster_id, &frame) {
-            let reply = if frame_control & zcl::FC_CLUSTER_SPECIFIC == 0 && command == zcl::cmd::WRITE_ATTRIBUTES {
-                zcl::frame(zcl::FC_SERVER_TO_CLIENT, seq, zcl::cmd::WRITE_ATTRIBUTES_RSP, &[0])
-            } else {
-                zcl::frame(zcl::FC_SERVER_TO_CLIENT, seq, zcl::cmd::DEFAULT_RSP, &[command, 0])
+            let reply = match (frame_control & zcl::FC_CLUSTER_SPECIFIC, command) {
+                (0, zcl::cmd::WRITE_ATTRIBUTES) =>
+                    zcl::frame(zcl::FC_SERVER_TO_CLIENT, seq, zcl::cmd::WRITE_ATTRIBUTES_RSP, &[0]),
+                (0, zcl::cmd::CONFIGURE_REPORTING) =>
+                    zcl::frame(zcl::FC_SERVER_TO_CLIENT, seq, zcl::cmd::CONFIGURE_REPORTING_RSP, &[0]),
+                _ => zcl::frame(zcl::FC_SERVER_TO_CLIENT, seq, zcl::cmd::DEFAULT_RSP, &[command, 0]),
             };
             let (header, body) = zcl::Header::parse(&reply).unwrap();
             return Ok((header, body.to_vec()));
@@ -4094,6 +4097,7 @@ mod tests {
             application_version: Option<u8>,
             firmware: Option<String>,
             meter_factors: Option<[u16; 2]>,
+            meter_override: Option<BTreeMap<u16, u32>>,
             color_sync: Option<bool>,
         }
         let directory = std::path::PathBuf::from(std::env::var("ZHUB_DIFFERENTIAL_DIR")?);
@@ -4110,7 +4114,12 @@ mod tests {
             if let Some(sync) = fixture.color_sync {
                 device.options.insert("color_sync".into(),json!(sync));
             }
-            if let Some(factors) = fixture.meter_factors {
+            if let Some(factors) = fixture.meter_override {
+                for (attribute, value) in factors {
+                    let key = devices::meter::factor_key(fixture.endpoint.unwrap_or(1), fixture.cluster, attribute);
+                    device.metering_factors.insert(key, value);
+                }
+            } else if let Some(factors) = fixture.meter_factors {
                 for attribute in factors {
                     let key = devices::meter::factor_key(fixture.endpoint.unwrap_or(1), fixture.cluster, attribute);
                     device.metering_factors.insert(key, 10);
@@ -4125,7 +4134,7 @@ mod tests {
                 apply_tuya_firmware_response(&mut device, fixture.endpoint.unwrap_or(1), body);
                 results.push(json!({"firmware":device.firmware}));
                 continue;
-            } else if fixture.cluster == tuya::CLUSTER && header.command == 1 {
+            } else if fixture.cluster == tuya::CLUSTER && tuya::cmd::carries_datapoints(header.command) {
                 action = apply_tuya_frame(&mut device, &tuya::parse_datapoints(body)).1;
             } else if header.command == zcl::cmd::REPORT_ATTRIBUTES {
                 apply_zcl_records(&mut device, Some(fixture.endpoint.unwrap_or(1)), fixture.cluster, header.manufacturer, &zcl::parse_report(body));
@@ -4167,9 +4176,14 @@ mod tests {
         Ok(())
     }
 
-    #[test]
+    #[tokio::test]
     #[ignore = "run via the Zigbee2MQTT differential test harness"]
-    fn catalog_outbound_fixtures() -> Result<()> {
+    async fn catalog_outbound_fixtures() -> Result<()> {
+        #[derive(serde::Deserialize)]
+        struct IkeaRestore {
+            state: BTreeMap<String, Json>,
+            reporting: BTreeMap<String, reporting::ReportingIntervals>,
+        }
         #[derive(serde::Deserialize)]
         struct Fixture {
             model: String,
@@ -4198,6 +4212,10 @@ mod tests {
             topology: Option<Vec<Endpoint>>,
             read_key: Option<String>,
             cached_meter_factors: Option<bool>,
+            capture_mqtt: Option<bool>,
+            ikea_restore: Option<IkeaRestore>,
+            tuya_announce: Option<bool>,
+            tuya_snapshot: Option<String>,
         }
         let directory = std::path::PathBuf::from(std::env::var("ZHUB_DIFFERENTIAL_DIR")?);
         devices::catalog::load_local(&directory)?;
@@ -4224,6 +4242,81 @@ mod tests {
             }
             if let Some(colors) = fixture.initial_gradient {
                 device.state.insert("gradient".into(), colors);
+            }
+            let tuya_announce = fixture.tuya_announce == Some(true);
+            let tuya_snapshot = fixture.tuya_snapshot.as_deref();
+            if fixture.capture_mqtt == Some(true) || fixture.ikea_restore.is_some() || tuya_announce || tuya_snapshot.is_some() {
+                device.options.extend(fixture.philips_options.unwrap_or_default());
+                device.name = "Catalog fixture".into();
+                device.interviewed = true;
+                if let Some(scenario) = tuya_snapshot {
+                    device.interviewed = scenario != "cold";
+                    let features = devices::feature_snapshot(&device);
+                    let mut keys = features.iter()
+                        .filter(|feature| matches!(feature.source, Source::Tuya { .. }) && feature.key != "action")
+                        .map(|feature| feature.key.as_str().to_owned())
+                        .collect::<Vec<_>>();
+                    anyhow::ensure!(!keys.is_empty(), "missing Tuya snapshot fields");
+                    match scenario {
+                        "cold" => keys.clear(),
+                        "missing" => { keys.pop(); }
+                        "complete" => {}
+                        _ => bail!("unknown Tuya snapshot scenario"),
+                    }
+                    device.state.extend(keys.into_iter().map(|key| (key, json!(true))));
+                }
+                let is_ikea_restore = fixture.ikea_restore.is_some();
+                if let Some(restore) = fixture.ikea_restore {
+                    device.state.extend(restore.state);
+                    device.active_reporting = restore.reporting;
+                }
+                let dir = directory.join(format!("mqtt-{}", results.len()));
+                std::fs::create_dir_all(&dir)?;
+                let options = Options {
+                    device: "mock".into(), baudrate: 460_800, state_path: dir.join("state.json"),
+                    channel: 11, tx_power: 0, sniff: false, flow_control: crate::radio::Flow::None,
+                    logging: mock_logging(), ota: Default::default(), config_path: dir.join("zhub.toml"),
+                    startup_overrides: Vec::new(), log_override: false, default_log_filter: "off".into(),
+                };
+                let ieee = device.ieee.clone();
+                let saved = Persisted { devices: BTreeMap::from([(ieee.clone(), device)]), ..Persisted::default() };
+                let hub = Hub::start(options, saved, mock_radio().await).await?;
+                *hub.captured_zcl.lock().unwrap() = Some(Vec::new());
+                let result = if tuya_announce {
+                    hub.query_tuya_on_announce(&ieee);
+                    Ok(())
+                } else if tuya_snapshot.is_some() {
+                    let device = hub.device(&ieee).context("missing Tuya snapshot fixture")?;
+                    for (endpoint, command, body) in tuya_interview_commands(&device) {
+                        if command == tuya::cmd::DATA_QUERY {
+                            hub.queue_tuya_command(device.nwk, endpoint, command, body)?;
+                        }
+                    }
+                    Ok(())
+                } else if is_ikea_restore {
+                    hub.restore_ikea_on_announce(&ieee);
+                    // The real handler spawns a task. Captured reporting and writes have
+                    // immediate replies and never wait on the radio.
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    Ok(())
+                } else {
+                    crate::mqtt::apply_to(&hub, crate::mqtt::ControlTarget::Device(&ieee), fixture.message).await
+                };
+                let frames = hub.captured_zcl.lock().unwrap().take().unwrap().into_iter().map(|frame| {
+                    assert!(!frame.group);
+                    if is_ikea_restore {
+                        assert!(matches!(frame.command, zcl::cmd::WRITE_ATTRIBUTES | zcl::cmd::CONFIGURE_REPORTING));
+                    } else if !tuya_announce && tuya_snapshot.is_none() {
+                        assert_eq!((frame.cluster, frame.manufacturer), (0xfc03, Some(0x100b)));
+                    }
+                    json!({"endpoint":frame.endpoint,"frame_type":u8::from(!is_ikea_restore),"cluster":frame.cluster,
+                        "command":frame.command,"manufacturer":frame.manufacturer,"payload":frame.payload})
+                }).collect::<Vec<_>>();
+                results.push(match result {
+                    Ok(()) => json!({"frames":frames}),
+                    Err(error) => json!({"frames":frames,"rejected":true,"reason":format!("{error:#}")}),
+                });
+                continue;
             }
             let features = devices::features(&device);
             if fixture.cached_meter_factors.unwrap_or(false) {
@@ -4276,12 +4369,18 @@ mod tests {
                     let (frame, _, _) = devices::philips::effect_message(&fixture.message)?.context("expected combined Hue effect")?;
                     frames.push(json!({"endpoint":fixture.endpoint,"frame_type":1,"cluster":frame.cluster,
                         "command":frame.command,"manufacturer":frame.manufacturer,"payload":frame.payload}));
-                } else                 if let Some(capabilities) = fixture.philips_power_capabilities {
-                    frames.push(json!({"endpoint":fixture.endpoint,"frame_type":0,"cluster":cluster::COLOR,
-                        "command":zcl::cmd::READ_ATTRIBUTES,"manufacturer":null,"payload":[10,64]}));
-                    let plan = devices::philips::power_on(&fixture.message, true, capabilities)?;
+                } else if let Some(capabilities) = fixture.philips_power_capabilities {
+                    let color = device.endpoint_with(cluster::COLOR);
+                    if let Some(endpoint) = color {
+                        frames.push(json!({"endpoint":endpoint,"frame_type":0,"cluster":cluster::COLOR,
+                            "command":zcl::cmd::READ_ATTRIBUTES,"manufacturer":null,
+                            "payload":zcl::read_attributes_payload(&[0x400a])}));
+                    }
+                    let plan = devices::philips::power_on(&fixture.message, color.is_some(),
+                        if color.is_some() { capabilities } else { 0 })?;
                     for frame in plan.writes {
-                        frames.push(json!({"endpoint":fixture.endpoint,"frame_type":0,"cluster":frame.cluster,
+                        let endpoint = device.endpoint_with(frame.cluster).context("device has no Philips startup cluster")?;
+                        frames.push(json!({"endpoint":endpoint,"frame_type":0,"cluster":frame.cluster,
                             "command":frame.command,"manufacturer":frame.manufacturer,"payload":frame.payload}));
                     }
                 } else                 if let Some(options) = fixture.philips_options {

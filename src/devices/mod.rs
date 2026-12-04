@@ -175,8 +175,10 @@ pub enum Conv {
     /// Raw value ↔ name; several raw values may map to one name, writes use the first
     Enum(&'static [(i64, &'static str)]),
     CatalogEnum(std::sync::Arc<[(i64, Shared<str>)]>),
-    /// Battery in half-percent units; 0xFF means unknown
+    /// Legacy half-percent Tuya datapoint, with integer output.
     BatteryHalfPercent,
+    /// ZCL BatteryPercentageRemaining, excluding readings above 100%.
+    BatteryZclPercentage,
     Illuminance,
     Meter { scale: meter::Scale, report_change: Option<f64> },
     Transform {
@@ -205,6 +207,11 @@ impl Conv {
                 .map(|(_, name)| json!(name)),
             Self::CatalogEnum(ref map) => map.iter().find(|(value, _)| *value == raw).map(|(_, name)| json!(name)),
             Self::BatteryHalfPercent => (raw != 0xFF).then(|| json!((raw / 2).clamp(0, 100))),
+            Self::BatteryZclPercentage => match raw {
+                0..=200 if raw % 2 == 0 => Some(json!(raw / 2)),
+                0..=200 => Some(json!(raw as f64 / 2.0)),
+                _ => None,
+            },
             Self::Illuminance => match raw {
                 0 => Some(json!(0)),
                 1..=0xfffe => Some(json!(10_f64.powf((raw - 1) as f64 / 10_000.0))),
@@ -250,7 +257,7 @@ impl Conv {
             }
             Self::Transform { encode: Some(ref operations), .. } =>
                 transform::encode(operations, value.as_f64().context("expected a number")?),
-            Self::Meter { .. } | Self::Bit(_) | Self::InvertedBit(_) | Self::IasNotificationBit { .. } | Self::BatteryHalfPercent | Self::Illuminance | Self::Transform { encode: None, .. } | Self::Text => bail!("this feature is read-only"),
+            Self::Meter { .. } | Self::Bit(_) | Self::InvertedBit(_) | Self::IasNotificationBit { .. } | Self::BatteryHalfPercent | Self::BatteryZclPercentage | Self::Illuminance | Self::Transform { encode: None, .. } | Self::Text => bail!("this feature is read-only"),
         }
     }
 }
@@ -815,6 +822,11 @@ mod tests {
     #[test]
     fn battery_and_bits() {
         assert_eq!(Conv::BatteryHalfPercent.decode_int(200), Some(json!(100)));
+        assert_eq!(Conv::BatteryHalfPercent.decode_int(69), Some(json!(34)));
+        assert_eq!(Conv::BatteryZclPercentage.decode_int(69), Some(json!(34.5)));
+        assert_eq!(Conv::BatteryZclPercentage.decode_int(200), Some(json!(100)));
+        assert_eq!(Conv::BatteryZclPercentage.decode_int(201), None);
+        assert_eq!(Conv::BatteryZclPercentage.decode_int(0xff), None);
         assert_eq!(Conv::BatteryHalfPercent.decode_int(0xFF), None);
         assert_eq!(Conv::Illuminance.decode_int(0), Some(json!(0)));
         assert_eq!(Conv::Illuminance.decode_int(10_001).and_then(|v| v.as_f64()), Some(10.0));

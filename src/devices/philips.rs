@@ -940,6 +940,15 @@ mod tests {
     }
 
     #[test]
+    fn mqtt_effect_speed_preserves_uint8_thresholds() {
+        let device = crate::store::Device::new("00:00:00:00:00:00:00:01".into(), 1);
+        let message: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(r#"{"effect_speed":0.011764705882352941}"#).unwrap();
+        let result = atomic_light(&message, &device, (None, None)).unwrap();
+        assert_eq!(result.frames[0].payload, [0x80, 0, 3]);
+    }
+
+    #[test]
     fn rejects_truncated_gradient_and_preserves_the_wire_style() {
         let frame = gradient_frame(
             &json!({"colors":["#ff0000","#0000ff"],"style":"scattered","transition":1}),

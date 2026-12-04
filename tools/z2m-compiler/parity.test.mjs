@@ -1,3 +1,4 @@
+import { tuyaSteppedWrites } from "./parity-cases.mjs";
 import { compareSetup } from "./parity-setup.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -155,4 +156,386 @@ test("temperature exceptions remain attached to STATE when the reference emitted
   }],[]);
   assert.equal(behavior.coverage[0].directions.state.status,"unverified");
   assert.equal(behavior.status,"Partially validated");
+});
+
+test("temperature coverage needs every mired on both inbound message types and the startup sentinel", async () => {
+  const {temperatureComplete}=await import("./color-contract.mjs");
+  const key="color_temp_startup", feature={mqtt_property:key,value_min:150,value_max:152};
+  const cases=["attributeReport","readResponse"].flatMap(message_type=>[150,151,152,65535].map(input=>({
+    domain:"temperature_wire",feature:key,message_type,status:"matched",observed_properties:[key],input,
+  })));
+  assert.equal(temperatureComplete(feature,"state",cases),true);
+  assert.equal(temperatureComplete(feature,"state",cases.slice(0,-1)),false);
+  assert.equal(temperatureComplete(feature,"state",cases.filter(t=>t.input!==151)),false);
+  cases[0].observed_properties=[];
+  assert.equal(temperatureComplete(feature,"state",cases),false);
+});
+
+test("temperature writes require distinct ON/OFF frames, transitions, presets and rejections", async () => {
+  const {temperatureComplete,addStandardColorWrites}=await import("./color-contract.mjs");
+  const feature={path:["color_temp"],mqtt_property:"color_temp",value_min:150,value_max:154};
+  const cases=[];
+  addStandardColorWrites(cases,{},feature,{model:"fixture"},[150,154],true);
+  for (const t of cases) t.status=/\/(invalid|transition\/(-1|6553\.6))$/.test(t.color_case)?"matched_rejection":"matched";
+  for (const t of cases.filter(t=>t.color_case.includes("/mired/"))) {
+    const v=t.message.color_temp;
+    t.endpoint=1;
+    t.actual={frames:[{endpoint:1,cluster:768,manufacturer:null,frame_type:1,command:10,payload:[v&255,v>>8,0,0]}]};
+  }
+  assert.equal(temperatureComplete(feature,"set",cases),true);
+  for (const omitted of ["off/mired/152","on/neutral","dynamic-min","off/transition/-1"])
+    assert.equal(temperatureComplete(feature,"set",cases.filter(t=>t.color_case!==omitted)),false);
+  cases.find(t=>t.color_case==="on/mired/153").actual.frames[0].payload[0]=150;
+  assert.equal(temperatureComplete(feature,"set",cases),false);
+});
+
+test("an extra lifecycle handler or synthetic OTA selection cannot satisfy the full-support gate", async () => {
+  const {philipsLifecycle}=await import("./philips-parity.mjs");
+  const registration=()=>{}, other=()=>42;
+  const proof=await philipsLifecycle({extend:[{onEvent:[registration,other]}]}, {}, registration);
+  assert.equal(proof.verified,false);
+  const row={model:"test",source:"generated",setup:{status:"not_applicable"},
+    converters:{from:[],to:[],on_event:true,ota:true},lifecycle_validation:proof,ota_validation:{matched:10,total:10}};
+  const open=assessBehavior(row,[],[]).prerequisites;
+  assert.ok(open.some(s=>s.includes("onEvent")) && open.some(s=>s.includes("OTA")));
+});
+
+test("full temperature STATE coverage retains strict reference exceptions and blocks unproven errors", () => {
+  const key="color_temp";
+  const schema=normalizeExposes([{type:"numeric",property:key,access:1,value_min:150,value_max:152}]);
+  const row={source:"generated",exposes:compareExposes(schema,schema),setup:{status:"not_applicable"},
+    converters:{from:[],to:[]}};
+  const valid=["attributeReport","readResponse"].flatMap(message_type=>[150,151,152].map(input=>({
+    domain:"temperature_wire",feature:key,message_type,status:"matched",observed_properties:[key],input,
+  })));
+  const negative={cluster:0x0300,feature:key,temperature_domain:"invalid_zcl",input:0,status:"unverified",
+    diagnosis:{category:"reference_color_sync_error"},functional_validation:"reserved_temperature_not_published"};
+  const complete=assessBehavior(row,[...valid,negative],[]);
+  assert.equal(complete.status,"Fully Supported");
+  assert.equal(complete.coverage[0].directions.state.strict_status,"unverified");
+  assert.equal(complete.coverage[0].directions.state.reference_exceptions.length,1);
+  assert.equal(complete.cases.unverified,1);
+  for (const exception of [
+    {...negative,functional_validation:undefined},
+    {...negative,input:151,temperature_domain:"reported_mired"},
+    {...negative,status:"different"},
+  ]) assert.notEqual(assessBehavior(row,[...valid,exception],[]).status,"Fully Supported");
+  assert.notEqual(assessBehavior(row,[...valid.slice(1),negative],[]).status,"Fully Supported");
+});
+
+test("Philips OTA evidence requires a captured identity and hardware-compatible verified header", async () => {
+  const {auditPhilipsOta}=await import("./philips-ota-evidence.mjs");
+  const profiles=["lamp","other"].map(model=>({model,vendor:"Philips",converters:{ota:true}}));
+  const image={manufacturerCode:0x100b,imageType:0x114,fileVersion:7,hardwareVersionMin:2,sha512:"digest",url:"image"};
+  const firmware=new Map([["digest",{header:{minimum_hardware:2,maximum_hardware:4}}]]);
+  const device={model:"lamp",ota_file_version:6,state:{update:{update_available:true,installed_version:6,latest_version:7,source:"image"}}};
+  const audit=queries=>auditPhilipsOta(profiles,[image],firmware,[device],queries);
+  assert.equal(audit([])[0].observed_offers[0].status,"observed_offer_incomplete");
+  assert.equal(audit([])[0].status,"device_query_unverified");
+  const query={model:"lamp",source:"capture fixture",query_body:"010b101401070000000300"};
+  assert.equal(audit([query])[0].status,"observed_identity_header_verified");
+  assert.equal(audit([query])[1].status,"device_query_unverified");
+  for (const query_body of ["010b101401070000000500","000b10140107000000","010b101501070000000300"])
+    assert.equal(audit([{...query,query_body}])[0].status,"device_query_unverified");
+});
+
+test("completed OTA simulation satisfies only the OTA prerequisite without a physical installation", () => {
+  const schema=normalizeExposes([{type:"numeric",property:"temperature",access:1}]);
+  const row={source:"generated",exposes:compareExposes(schema,schema),setup:{status:"not_applicable"},
+    converters:{from:[],to:[],ota:true}};
+  const before=assessBehavior(row,[],[]);
+  assert.ok(before.blockers.includes("OTA behavior lacks completed simulation coverage"));
+  row.ota_validation={simulation_verified:true,physical_installation:"not_tested"};
+  const after=assessBehavior(row,[],[]);
+  assert.deepEqual(after.blockers,["Incomplete converter coverage"]);
+  assert.equal(after.physical_hardware,"not_tested");
+});
+
+test("StartUpOnOff STATE checks all raw values and suppresses reserved values", () => {
+  const key="power_on_behavior";
+  const modes={0:"off",1:"on",2:"toggle",255:"previous"};
+  const schema=normalizeExposes([{type:"enum",property:key,access:1,values:Object.values(modes)}]);
+  const row={source:"generated",exposes:compareExposes(schema,schema),setup:{status:"not_applicable"},
+    converters:{from:[{index:0,types:["attributeReport","readResponse"]}],to:[]}};
+  const cases=["attributeReport","readResponse"].flatMap(message_type=>Array.from({length:256},(_,input)=>({
+    feature:key,domain:"uint8_complete",message_type,input,status:"matched",converter_indices:[0],
+    observed_properties:modes[input] ? [key] : [],actual:modes[input] ? {[key]:modes[input]} : {},
+  })));
+  const status=tests=>assessBehavior(row,tests,[]).coverage[0].directions.state.status;
+  assert.equal(status(cases),"verified");
+  assert.equal(status(cases.slice(0,-1)),"sampled_match");
+  cases[2].actual[key]="on";
+  assert.equal(status(cases),"sampled_match");
+  cases[2].actual[key]="toggle";
+  cases[254].actual[key]="off";
+  assert.equal(status(cases),"sampled_match");
+});
+
+test("converter gap audit counts directions and features independently of blocker categories", async () => {
+  const {converterGaps}=await import("./converter-gaps.mjs");
+  const id='[null,"brightness"]';
+  const make=(model,directions,extension=false)=>({model,vendor:"Philips",manufacturer:null,behavior:{
+    blockers:["Incomplete converter coverage",...(extension ? ["Intentional extension"] : [])],
+    intentional_extensions:extension ? [{}] : [],coverage:[{id,property:"brightness",directions}],
+    differences:[],unexercised_converters:{from:[],to:[]},
+  }});
+  const match={status:"sampled_match",passed:2,unverified:0,failed:0};
+  const report=converterGaps({profiles:[make("one",{state:match}),make("two",{state:match,set:match}),
+    make("gradient",{state:match},true)]});
+  assert.equal(report.all.profiles,3);
+  assert.equal(report.priority.only_converter_coverage,2);
+  assert.equal(report.priority.single_feature.length,2);
+  assert.deepEqual(report.priority.single_direction.map(row=>row.model),["one"]);
+  assert.equal(report.priority.features[0].profiles,2);
+  assert.equal(report.priority.directions.find(row=>row.direction==="set").statuses.sampled_match,1);
+});
+
+test("Philips STATE requires both ZCL and Philips2 producer coverage", () => {
+  const key="state";
+  const schema=normalizeExposes([{type:"binary",property:key,access:1,value_on:"ON",value_off:"OFF"}]);
+  const row={vendor:"Philips",source:"generated",exposes:compareExposes(schema,schema),setup:{status:"not_applicable"},
+    converters:{from:["genOnOff","manuSpecificPhilips2"].map((cluster,index)=>({
+      cluster,index,types:["attributeReport","readResponse"],
+    })),to:[]}};
+  const cases=["boolean","philips2_wire"].flatMap((domain,index)=>
+    ["attributeReport","readResponse"].flatMap(message_type=>[0,1].map(input=>({
+      feature:key,domain,message_type,input,status:"matched",converter_indices:[index],
+      observed_properties:[key],property_producers:{state:[index]},
+    }))));
+  const state=tests=>assessBehavior(row,tests,[]).coverage[0].directions.state.status;
+  assert.equal(state(cases),"verified");
+  assert.equal(state(cases.slice(0,-1)),"sampled_match");
+  cases.at(-1).status="different";
+  assert.equal(state(cases),"different");
+});
+
+test("Philips temperature STATE requires the declared range from both wire producers", () => {
+  const key="color_temp";
+  const schema=normalizeExposes([{type:"numeric",property:key,access:1,value_min:150,value_max:151}]);
+  const row={source:"generated",vendor:"Philips",exposes:compareExposes(schema,schema),
+    setup:{status:"not_applicable"},converters:{from:[{index:0,cluster:"lightingColorCtrl"},
+      {index:1,cluster:"manuSpecificPhilips2"}],to:[]}};
+  const cases=["attributeReport","readResponse"].flatMap(message_type=>[
+    ...[150,151].map(input=>({feature:key,message_type,input,domain:"temperature_wire",
+      status:"matched",observed_properties:[key],converter_indices:[0]})),
+    ...[0,1,150,151,65535].map(input=>({feature:key,message_type,input,domain:"philips2_temperature_wire",
+      status:"matched",observed_properties:[key],actual:{color_temp:input},converter_indices:[1]})),
+  ]);
+  const state=tests=>assessBehavior(row,tests,[]).coverage[0].directions.state.status;
+  assert.equal(state(cases),"verified");
+  assert.equal(state(cases.slice(0,-1)),"sampled_match");
+});
+
+test("valid Philips color commands leave strict converter differences visible", async () => {
+  const {philipsColorValidSetComplete}=await import("./color-contract.mjs");
+  const {converterGaps}=await import("./converter-gaps.mjs");
+  const feature={path:["color/color_xy"],mqtt_property:"color",access:2,type:"composite"};
+  const id=JSON.stringify([null,feature.path[0]]);
+  const row={model:"Hue test",vendor:"Philips",source:"generated",exposes:{total:1,matching:[{id,feature}],missing:[],different:[],duplicates:{zhub:[]}},
+    setup:{status:"not_applicable"},converters:{from:[],to:[]}};
+  const state=[
+    ["xy",1.25,[1,2,3,4]],["rgb",0.15,[2,3,4,5]],["rgb-array",2.5,[3,4,5,6]],["xy-min",0,[0,0,0,0]],
+    ["xy-x-max",6553.4,[255,255,0,0]],["xy-y-max",0.15,[0,0,255,255]],
+  ].map(([color_case,transition,coordinates])=>{
+    const time=Math.trunc(transition*10);
+    return {domain:"color_contract",color_case,name:color_case,audit_property:id,endpoint:1,
+      message:{transition},status:"matched",actual:{frames:[{endpoint:1,frame_type:1,cluster:768,manufacturer:null,
+        command:7,payload:[...coordinates,time&255,time>>8,0,0]}]}};
+  });
+  for (const color_case of ["xy-negative","xy-overflow"]) state.push({
+    domain:"color_contract",color_case,name:color_case,audit_property:id,status:"matched_rejection",actual:{rejected:true,frames:[]},
+  });
+  assert.equal(philipsColorValidSetComplete(feature,state),true);
+  assert.equal(philipsColorValidSetComplete(feature,state.slice(1)),false);
+  state.push({domain:"color_contract",color_case:"rgb-invalid",name:"rgb-invalid",audit_property:id,status:"different"});
+  row.behavior=assessBehavior(row,[],state);
+  assert.equal(row.behavior.coverage[0].directions.set.valid_color_commands_verified,true);
+  assert.equal(row.behavior.coverage[0].directions.set.status,"different");
+  assert.notEqual(row.behavior.status,"Fully Supported");
+  assert.equal(converterGaps({profiles:[row]}).priority.only_converter_differences,1);
+});
+
+test("Philips HS STATE requires correct evidence for both wires and partial updates", async () => {
+  const {philipsColorStateComplete}=await import("./color-contract.mjs");
+  const feature={path:["color/color_hs"],mqtt_property:"color",access:1};
+  const pairs=[["zero",0,0,0,0],["hue-max",254,0,360,0],["sat-max",0,254,0,100],
+    ["midpoint",127,127,180,50],["edge",253,1,359,0],["mixed",89,196,126,77]];
+  const cases=["attributeReport","readResponse"].flatMap(message_type=>[
+    ...pairs.map(([name,...values])=>[`zcl/${name}`,...values]),
+    [`hs-split-${message_type}/seed`,64,127,91,50],
+    [`hs-split-${message_type}/hue`,91,127,129,50],
+    [`hs-split-${message_type}/sat`,91,203,129,80],
+  ].map(([color_case,h,s,hue,saturation])=>({
+    domain:"philips_color_state",message_type,color_case,color_raw:[h,s],cluster:0x0300,
+    status:"matched",property_producers:{color:[0]},actual:{color_mode:"hs",color:{hue,saturation}},
+  })));
+  const converters={from:[{cluster:"lightingColorCtrl"}]};
+  assert.equal(philipsColorStateComplete(feature,cases,converters),true);
+  assert.equal(philipsColorStateComplete(feature,cases.slice(0,-1),converters),false);
+  cases.at(-1).actual.color.hue=91;
+  assert.equal(philipsColorStateComplete(feature,cases,converters),false);
+});
+
+
+test("enumerates exact bounded Tuya decimal grids, including a declared off-grid maximum", () => {
+  const grid = (value_min,value_max,value_step) =>
+    tuyaSteppedWrites({type:"numeric",value_min,value_max,value_step});
+  assert.deepEqual(grid(-0.3,0.2,0.1),[-0.3,-0.2,-0.1,0,0.1,0.2]);
+  assert.deepEqual(grid(30,120,30),[30,60,90,120]);
+  assert.deepEqual(grid(10,32,10),[10,20,30,32]);
+  assert.equal(grid(1000,10000,100).length,91);
+  assert.equal(grid(0,2048,1).length,2049);
+  assert.deepEqual(grid(0,800,0.01),[]);
+  assert.deepEqual(grid(0,1,0),[]);
+  assert.deepEqual(grid(0,1,1/3),[]);
+  assert.deepEqual(grid(0,Infinity,1),[]);
+});
+
+test("expanded Tuya SET needs every declared value on the same endpoint and datapoint", () => {
+  const property="limit", id='[null,"limit"]', endpoint=2, dp=12, max=2049;
+  const expose={type:"numeric",property,access:2,value_min:0,value_max:max,value_step:1};
+  const schema=normalizeExposes([expose]);
+  const row={model:"TS0601",source:"generated",exposes:compareExposes(schema,schema),
+    setup:{status:"not_applicable"},converters:{from:[],to:[]},
+    coverage_expansion:[{property:id,endpoint,dp,generated:max+1}]};
+  const cases=Array.from({length:max+1},(_,value)=>({
+    name:`limit/${value}`,status:"matched",endpoint,audit_property:id,domain:"tuya_stepped_write",tuya_dp:dp,
+    message:{[property]:value},actual:{frames:[{endpoint,frame_type:1,cluster:0xef00,manufacturer:null,
+      command:0,payload:[dp,2,0,4,0,0,value>>8,value&255]}]},
+  }));
+  const result=cases=>assessBehavior(row,[],cases).coverage[0].directions.set;
+  assert.equal(result(cases).status,"verified");
+  assert.equal(result(cases.slice(1)).status,"sampled_match");
+  cases[0].endpoint=3;
+  cases[0].actual.frames[0].endpoint=3;
+  assert.equal(result(cases).status,"sampled_match");
+  cases[0].status="different";
+  assert.equal(result(cases).status,"different");
+});
+
+test("generates a new Tuya fingerprint's large SET grid from its profile", async () => {
+  const {buildCases}=await import("./parity-cases.mjs");
+  const expose={type:"numeric",property:"threshold",access:3,value_min:0,value_max:3000,value_step:1};
+  const schema=normalizeExposes([expose]);
+  const mapped={vendor:"Tuya",fromZigbee:[{cluster:"manuSpecificTuya",type:["commandDataReport"]}],toZigbee:[]};
+  const Zcl={Utils:{getCluster:()=>({ID:0xef00})}};
+  const run=(manufacturer,dp)=>buildCases({
+    model:"TS0601",manufacturer,exposes:[expose],
+    endpoints:[{id:2,in_clusters:[0xef00]}],
+    features:[{key:"threshold",access:"read_write",source:{kind:"tuya",endpoint:2,dp,dp_type:2}}],
+  },mapped,schema,"Router",Zcl,{});
+  for (const [manufacturer,dp] of [["_TZE200_existing",12],["_TZE200_new",17]]) {
+    const cases=run(manufacturer,dp);
+    const writes=cases.outbound.filter(item=>item.domain==="tuya_stepped_write");
+    assert.equal(writes.length,3001);
+    assert(writes.every((value,index)=>value.manufacturer===manufacturer && value.endpoint===2 &&
+      value.tuya_dp===dp && value.message.threshold===index));
+    assert.equal(cases.expandedTuya[0].generated,3001);
+    assert(cases.inbound.some(item=>item.domain==="tuya_dp_wire" && item.data[5]===dp));
+  }
+});
+
+test("compares new and existing Tuya fingerprints across different catalog versions", async () => {
+  const {compareExpandedCoverage}=await import("./parity-report.mjs");
+  const profile=(manufacturer,status,vendor="Tuya")=>({model:"TS0601",manufacturer,vendor,
+    behavior:{status,blockers:status==="Fully Supported"?[]:["Incomplete converter coverage"]}});
+  const baseline={catalog_version:"old",profiles:[
+    profile("same","Fully Supported"),profile("regressed","Fully Supported"),profile("removed","Fully Supported"),
+  ]};
+  const current={catalog_version:"new",profiles:[
+    profile("same","Fully Supported"),profile("regressed","Partially validated"),
+    profile("new-pass","Fully Supported"),profile("new-open","Partially validated"),
+    profile("other-vendor","Fully Supported","IKEA"),
+  ]};
+  const comparison=compareExpandedCoverage(baseline,current,"Tuya");
+  assert.deepEqual(comparison.added_profiles.map(row=>[row.manufacturer,row.status]),[
+    ["new-pass","Fully Supported"],["new-open","Partially validated"],
+  ]);
+  assert.deepEqual(comparison.removed_profiles.map(row=>row.manufacturer),["removed"]);
+  assert.deepEqual(comparison.gained.map(row=>row.manufacturer),["new-pass"]);
+  assert.deepEqual(comparison.lost.map(row=>row.manufacturer),["regressed","removed"]);
+});
+
+test("reports new catalog fingerprints with actual validation and blockers", async () => {
+  const {describeNewTuyaProfiles}=await import("./parity-report.mjs");
+  const row=(manufacturer,vendor,status,blockers)=>({model:"TS0601",manufacturer,vendor,behavior:{status,blockers}});
+  const profiles=[
+    row("old","Tuya","Fully Supported",[]),
+    row("supported","Tuya","Fully Supported",[]),
+    row("open","Tuya","Partially validated",["OTA behavior lacks completed simulation coverage"]),
+    row("other","IKEA","Fully Supported",[]),
+    {...row("oem","OEM","Fully Supported",[]),tuya_datapoints:true},
+  ];
+  const additions=profiles.slice(1).map(({model,manufacturer})=>({model,manufacturer}));
+  const results=describeNewTuyaProfiles(profiles,additions);
+  assert.deepEqual(results.map(row=>[row.manufacturer,row.status,row.blockers]),[
+    ["supported","Fully Supported",[]],
+    ["open","Partially validated",["OTA behavior lacks completed simulation coverage"]],
+    ["oem","Fully Supported",[]],
+  ]);
+});
+
+test("ZCL battery proof needs exact half percentages and preserves strict reserved-value differences", () => {
+  const schema=normalizeExposes([{type:"numeric",property:"battery",access:1}]);
+  const row={model:"new",source:"generated",exposes:compareExposes(schema,schema),setup:{status:"not_applicable"},
+    converters:{from:[{index:0,cluster:"genPowerCfg",types:["attributeReport","readResponse"]}],to:[]}};
+  const cases=["attributeReport","readResponse"].flatMap(message_type=>Array.from({length:256},(_,input)=>{
+    const read=message_type==="readResponse";
+    const reserved=input>200 && input<255;
+    return {name:`${message_type}/${input}`,domain:"zcl_battery_percent",feature:"battery",
+      audit_property:'[null,"battery"]',cluster:1,input,message_type,status:reserved?"different":"matched",
+      data:[0x18,0,read?1:10,0x21,0,...(read?[0]:[]),0x20,input],
+      actual:input<=200?{battery:input/2}:{},expected:input<255?{battery:input/2}:{},
+      property_producers:{battery:[0]}};
+  }));
+  const proof=assessBehavior(row,cases,[]).coverage[0].directions.state;
+  assert.equal(proof.status,"verified");
+  assert.equal(proof.strict_status,"different");
+  assert.equal(proof.reserved_battery_values_rejected,108);
+  cases[1].actual.battery=0;
+  assert.equal(assessBehavior(row,cases,[]).coverage[0].directions.state.status,"different");
+});
+
+
+test("Tuya binary enum and numeric datapoints exercise wire values and boundaries", async () => {
+  const {tuyaWireValues}=await import("./parity-cases.mjs");
+  const enumerated=tuyaWireValues(4,"binary");
+  assert.deepEqual(enumerated,Array.from({length:256},(_,value)=>value));
+  const numeric=tuyaWireValues(2,"binary");
+  for (const value of [0,1,2,255,256,-1,-2147483648,2147483647]) assert(numeric.includes(value));
+});
+
+test("Tuya STATE proof treats a full enum byte and sampled 32-bit values differently", async () => {
+  const {tuyaReportTypes,tuyaWireValues}=await import("./parity-cases.mjs");
+  const schema=normalizeExposes([{type:"binary",property:"presence",access:1,value_on:true,value_off:false}]);
+  const row={model:"test",source:"generated",exposes:compareExposes(schema,schema),setup:{status:"not_applicable"},
+    converters:{from:[{index:0,cluster:"manuSpecificTuya",types:[...tuyaReportTypes.keys()]}],to:[]}};
+  function cases(type) {
+    return [...tuyaReportTypes].flatMap(([message_type,command])=>tuyaWireValues(type,"binary").map(input=>({
+      name:`${message_type}/${input}`,domain:"tuya_dp_wire",cluster:0xef00,
+      data:[0x19,0,command,0,1,3,type],input,message_type,status:"matched",
+      audit_property:'[null,"presence"]',actual:{presence:input===1},property_producers:{presence:[0]},
+    })));
+  }
+  const state=fixtures=>assessBehavior(row,fixtures,[]).coverage[0].directions.state.status;
+  assert.equal(state(cases(4)),"verified");
+  assert.equal(state(cases(4).slice(1)),"sampled_match");
+  assert.equal(state(cases(2)),"sampled_match");
+});
+
+test("Tuya numeric boolean contract requires the same active value and unique datapoint mapping", async () => {
+  const {tuyaNumericBinaryContracts}=await import("./parity-setup.mjs");
+  const datapoints={cluster:"manuSpecificTuya"};
+  const trueFalse=valueTrue=>({from:(v) => v === valueTrue.valueOf()});
+  const trueFalse0=trueFalse(0);
+  const trueFalse1=trueFalse(1);
+  const tuya={fz:{datapoints},valueConverter:{trueFalse0,trueFalse1}};
+  const native={features:[{key:"presence",source:{kind:"tuya",dp_type:2,dp:3,endpoint:1,binary_on:1}}]};
+  const compare=entries=>tuyaNumericBinaryContracts({fromZigbee:[datapoints],meta:{tuyaDatapoints:entries}},native,tuya);
+  assert.deepEqual(compare([[3,"presence",trueFalse1]]),[{key:"presence",dp:3,endpoint:1,on:1,converter:0}]);
+  assert.deepEqual(compare([[3,"presence",trueFalse0]]),[]);
+  assert.deepEqual(compare([[3,"presence",trueFalse1],[3,"secondary",trueFalse1]]),[]);
+  assert.deepEqual(compare([[3,"presence",trueFalse1],[4,"presence",trueFalse1]]),[]);
+  trueFalse1.from=value=>value>=1;
+  assert.deepEqual(compare([[3,"presence",trueFalse1]]),[]);
 });

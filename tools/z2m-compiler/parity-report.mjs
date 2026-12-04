@@ -1,4 +1,7 @@
+import { philipsColorStateComplete, philipsColorValidSetComplete, temperatureComplete } from "./color-contract.mjs";
 import { fingerprint } from "./reference-context.mjs";
+import { expandedTuyaWriteLimit, tuyaSteppedWrites, tuyaReportTypes, tuyaWireValues } from "./parity-cases.mjs";
+import { tuyaSnapshotEndpoint } from "./parity-setup.mjs";
 
 const directionBits = [["state",1],["get",4],["set",2]];
 const number = value => value == null ? "n/a" : value.toFixed(2) + "%";
@@ -12,6 +15,15 @@ export const groupByFingerprint = rows => {
   }
   return grouped;
 };
+
+export function ikeaLifecycleResult(outbound) {
+  const cases=outbound.filter(test=>test.domain==="ikea_lifecycle");
+  if (!cases.length) return undefined;
+  const validated=cases.every(test=>test.status==="matched");
+  return {verified:validated && cases.some(test=>test.ikea_restore.variant==="defaults") &&
+    cases.some(test=>test.ikea_restore.variant==="configured" && test.actual?.frames?.length),
+    scenarios:cases.map(({name,status,expected,actual})=>({name,status,expected,actual}))};
+}
 
 export function brightnessContractComplete(cases) {
   const checks = new Map(cases.filter(test=>test.domain === "brightness_contract")
@@ -28,13 +40,325 @@ export function brightnessContractComplete(cases) {
   return required.every(name=>checks.get(name) === "matched");
 }
 
+// The reference has no strict result for these inputs. Require independent
+// wire evidence before letting them stop blocking a complete STATE contract.
+function provenTemperatureNegative(test) {
+  if (test.cluster !== 0x0300 || test.feature !== "color_temp" ||
+      test.diagnosis?.category !== "reference_color_sync_error") return false;
+  if (test.temperature_domain === "invalid_zcl" && [0, 0xffff].includes(test.input))
+    return test.functional_validation === "reserved_temperature_not_published";
+  return test.temperature_domain === "unphysical_mired" && test.input === 1 &&
+    test.functional_validation === "raw_temperature_preserved_without_inventing_color";
+}
+
+// Standard and Philips2 reports can both publish the same property. Require
+// an independent complete matrix for each producer before crediting STATE.
+function completePhilipsState(key,cases,converterIndices,converters) {
+  const kind=key==="state" ? "boolean" : key==="brightness" ? "uint8_complete" : null;
+  const contracts=[["philips2_wire",key==="state" ? 2 : 256,"manuSpecificPhilips2"]];
+  if (kind) contracts.push([kind,key==="state" ? 2 : 256,key==="state" ? "genOnOff" : "genLevelCtrl"]);
+  const covered=new Set();
+  for (const [domain,size,cluster] of contracts) {
+    const subset=cases.filter(test=>test.domain===domain && (domain==="boolean" || test.feature===key));
+    if (!subset.length || subset.some(test=>test.status!=="matched")) return false;
+    const producers=new Set(subset.flatMap(test=>test.property_producers?.[key]??[]));
+    if (producers.size!==1) return false;
+    const [producer]=producers;
+    if (converters?.from[producer]?.cluster!==cluster) return false;
+    covered.add(producer);
+    for (const type of ["attributeReport","readResponse"]) {
+      const seen=new Set(subset.filter(test=>test.message_type===type).map(test=>test.input));
+      for (let value=0;value<size;value++) if (!seen.has(value)) return false;
+    }
+  }
+  return covered.size===converterIndices.length && converterIndices.every(index=>covered.has(index));
+}
+
+function completePhilipsSpeed(cases) {
+  const byValue=new Map(cases.filter(test=>test.domain==="philips2_speed_write").map(test=>[test.message.effect_speed,test]));
+  for (const [value,wire] of [
+    ...Array.from({length:256},(_,raw)=>[raw/255,raw]),[-1,0],[2,255],["bad",0],
+  ]) {
+    const test=byValue.get(value);
+    const frame=test?.actual?.frames?.[0];
+    if (test?.status!=="matched" || test.actual.frames.length!==1 || frame.endpoint!==test.endpoint ||
+        frame.cluster!==0xfc03 || frame.manufacturer!==0x100b || frame.command!==0 ||
+        frame.payload.join(",")!==`128,0,${wire}`) return false;
+  }
+  return true;
+}
+
+// Effect color accepts several continuous encodings. A branch contract
+// verifies the boundaries of each encoding with no effect and every exposed
+// active effect, including the fallback for an unknown cached effect.
+function completePhilipsEffectColor(cases, effectExpose) {
+  const values = ["#ff4400","#000000","#ffffff","#ff0000","#00ff00","#0000ff",
+    {r:36,g:94,b:201},{x:0,y:0},{x:1,y:1},{x:0.61,y:0.3},
+    {hue:0,saturation:100},{hue:30,saturation:80},{hue:359,saturation:50}];
+  const modes=new Set([undefined,"none","unknown_0xfe",...(effectExpose?.values??[])]);
+  const byInput=new Map(cases.filter(test=>test.domain==="philips2_color_write")
+    .map(test=>[JSON.stringify([test.initial_effect,test.message.effect_color]),test]));
+  if (!effectExpose?.values?.length) return false;
+  for (const mode of modes) {
+    for (const value of values) {
+      const test=byInput.get(JSON.stringify([mode,value]));
+      const frame=test?.actual?.frames?.[0];
+      if (test?.status!=="matched" || test.actual.frames.length!==1 || frame.endpoint!==test.endpoint ||
+          frame.cluster!==0xfc03 || frame.manufacturer!==0x100b || frame.command!==0 ||
+          ![8,40].includes(frame.payload[0]) || frame.payload[1]!==0 ||
+          frame.payload.length!==(frame.payload[0]===8 ? 6 : 7)) return false;
+      if ([undefined,"none","unknown_0xfe"].includes(mode) && frame.payload[0]!==8) return false;
+    }
+    if (byInput.get(JSON.stringify([mode,"not-a-color"]))?.status!=="matched_rejection") return false;
+  }
+  return true;
+}
+
+function provenInvalidColorSet(test, kind) {
+  // ZCL §2.6.2.5 and Color Control command layouts (§5.2.2.3.9,
+  // §5.2.2.3.10 and §5.2.2.3.17) reserve uint16 0xffff as invalid
+  // unless the command defines a special meaning for that field.
+  if (test.domain !== "color_contract" || test.read_key || test.mock_error ||
+      test.actual?.rejected !== true || test.actual.frames?.length !== 0 ||
+      test.expected?.rejected || test.expected?.frames?.length !== 1) return undefined;
+  const [frame] = test.expected.frames;
+  if (frame.endpoint !== test.endpoint || frame.cluster !== 0x0300 ||
+      frame.manufacturer !== null || frame.frame_type !== 1) return undefined;
+
+  const xy = kind === "color/color_xy";
+  const viaColor = kind === "color_temp" && test.ikea_via_color===true && Number.isFinite(test.message?.color_temp);
+  if (xy && frame.command === 7 && frame.payload?.length === 8 &&
+      typeof test.message?.color === "string" && /^#[a-z0-9]+$/i.test(test.message.color) &&
+      /[^a-f0-9]/i.test(test.message.color.slice(1)) &&
+      Object.keys(test.message).every(key=>key==="color" || key==="transition")) {
+    // A hash-prefixed RGB token containing a non-hex digit is invalid even
+    // under the broader CSS hex grammar.
+    return {rule:"invalid_rgb_hex_digit",input:test.message.color,reference_frame:frame};
+  }
+  const hs = kind === "color/color_hs";
+  const offset = (xy || viaColor) && frame.command===7 ? 4 :
+    hs && frame.command===6 ? 2 : hs && frame.command===0x43 ? 3 : undefined;
+  if (offset!==undefined && typeof test.message?.transition==="number" &&
+      test.message.transition*10===0xffff && frame.payload?.length===offset+4 &&
+      frame.payload[offset]===0xff && frame.payload[offset+1]===0xff &&
+      Object.keys(test.message).every(key=>key===(viaColor ? "color_temp" : "color") || key==="transition"))
+    return {rule:"invalid_zcl_color_transition_uint16",input:test.message.transition,reference_frame:frame};
+}
+
+const gradientStyles = ["linear","scattered","mirrored"];
+
+function gradientCoverage(key,direction,cases) {
+  if (direction==="state" && ["gradient","gradient_style"].includes(key)) {
+    const byReport=new Map(cases.filter(test=>test.domain==="philips_gradient_state")
+      .map(test=>[JSON.stringify([test.message_type,test.input]),test]));
+    return ["attributeReport","readResponse"].every(type=>gradientStyles.every(style=>
+      Array.from({length:9},(_,i)=>i+1).every(count=>{
+        const test=byReport.get(JSON.stringify([type,`${style}/${count}`]));
+        return test?.status==="matched" && test.actual.gradient?.length===count &&
+          test.actual.gradient_xy?.length===count && test.actual.gradient_style===style;
+      })));
+  }
+  if (direction!=="set") return false;
+  const byLabel=new Map(cases.filter(test=>test.domain==="philips_gradient_set").map(test=>[test.gradient_case,test]));
+  const matched=label=>byLabel.get(label)?.status==="matched";
+  const tested=label=>byLabel.has(label);
+  if (key==="gradient")
+    return matched("default-style") && gradientStyles.every(style=>
+      Array.from({length:9},(_,i)=>i+1).every(count=>matched(`${style}/${count}`))) &&
+      byLabel.get("too-many")?.status==="matched_rejection" && tested("empty") && tested("invalid-hex");
+  if (key==="gradient_style")
+    return tested("invalid-style") && gradientStyles.every(style=>matched(`combined/${style}`) &&
+      byLabel.get(`cached/${style}`)?.extension?.category==="cached_gradient_style");
+  if (key==="gradient_scale" || key==="gradient_offset")
+    return matched("combined") && matched("native-light") &&
+      (matched("native-effect") || byLabel.get("native-effect")?.functional_equivalence?.category==="philips2_disjoint_effect_and_gradient_params") &&
+      Array.from({length:249},(_,raw)=>raw).every(raw=>matched(`wire/${raw}`));
+  return false;
+}
+
+function gradientNegative(test,key,feature) {
+  if (test.domain!=="philips_gradient_set" || test.mock_error || test.actual?.frames?.length!==0 ||
+      !test.expected || test.expected.rejected || Object.keys(test.message).length!==1) return;
+  const value=test.message[key];
+  if (key==="gradient" && Array.isArray(value)) {
+    if (test.gradient_case==="empty" && !value.length && test.expected.frames?.length===0 &&
+        test.converter_indices?.length===1 && test.status==="unverified")
+      return "empty_gradient_sends_no_frames";
+    const frame=test.expected.frames?.[0];
+    if (test.gradient_case==="invalid-hex" && value.length===1 && /^#[a-z0-9]+$/i.test(value[0]) &&
+        /[^a-f0-9]/i.test(value[0].slice(1)) && test.actual.rejected===true && test.expected.frames?.length===1 &&
+        frame.cluster===0xfc03 && frame.manufacturer===0x100b && frame.command===0 && frame.endpoint===test.endpoint)
+      return "invalid_gradient_rgb";
+  }
+  if (key==="gradient_style" && test.gradient_case==="invalid-style" && feature.values?.length &&
+      typeof value==="string" && !feature.values.includes(value.toLowerCase()) &&
+      test.actual.rejected===true && test.expected.frames?.length===0)
+    return "invalid_gradient_style";
+}
+
+function ikeaConfigComplete(row,feature,direction,cases) {
+  const key=feature.mqtt_property;
+  if (row.vendor!=="IKEA" || feature.endpoint!=null || !["level_config","color_options"].includes(key) || direction==="get")
+    return false;
+  const fields=row.exposes.matching.map(item=>item.feature).filter(child=>
+    child.endpoint==null && child.path.length===2 && child.path[0]===key &&
+    (direction==="state" || child.access&2));
+  return fields.length>0 && fields.every(child=>{
+    const field=child.path[1];
+    if (!["execute_if_off","current_level_startup","on_level"].includes(field)) return false;
+    const tests=cases.filter(test=>test.domain==="ikea_config_wire" && test.config_child===field && test.status==="matched");
+    if (direction==="state") {
+      return ["attributeReport","readResponse"].every(type=>{
+        const observed=new Map(tests.filter(test=>test.message_type===type).map(test=>[test.input,test.actual?.[key]?.[field]]));
+        return Array.from({length:256},(_,raw)=>raw).every(raw=>observed.get(raw)===(
+          field==="execute_if_off" ? Boolean(raw&1) : raw===255 ? "previous" :
+            raw===0 && field==="current_level_startup" ? "minimum" : raw));
+      });
+    }
+    const wire=Object.fromEntries(tests.map(test=>[test.message[key][field],test.actual?.frames]));
+    const values=child.type==="binary" ? [child.value_on,child.value_off] :
+      Number.isInteger(child.value_min) && child.value_min>=0 && child.value_max===254 && child.value_min<=child.value_max ?
+        [...Array.from({length:255-child.value_min},(_,i)=>i+child.value_min),...(child.presets??[]).map(p=>p.value)] : [];
+    return values.length>0 && values.every(value=>wire[value]?.length===1 &&
+      wire[value][0].frame_type===0 && wire[value][0].command===2 &&
+      wire[value][0].cluster===(key==="color_options" ? 0x0300 : 8));
+  });
+}
+
+function innrMeterComplete(row,feature,cases) {
+  const key=feature.mqtt_property;
+  const types={power:0x29,voltage:0x21,current:0x21,energy:0x25};
+  if (row.vendor!=="Innr" || feature.endpoint!=null || !Object.hasOwn(types,key)) return false;
+  const type=types[key];
+  const expectedProducer=type===0x25 ? "seMetering" : "haElectricalMeasurement";
+  const expectedCluster=type===0x25 ? 0x0702 : 0x0b04;
+  const rows=cases.filter(test=>test.domain==="meter_contract" && test.meter_data_type===type &&
+    test.cluster===expectedCluster && test.feature===key);
+  const fixed=rows.some(test=>test.meter_variant==="fixed");
+  const inputs=type===0x29 ? [-32767,-257,-1,0,1,257,32767] :
+    [0,1,257,(type===0x25 ? 2**48 : 2**16)-2];
+  const known=new Map(rows.map(test=>[JSON.stringify([test.message_type,test.meter_variant,test.input]),test]));
+  if (!fixed && !["attributeReport","readResponse"].every(messageType=>["unknown","zero"].every(variant=>
+    meterCalibrationNegative(known.get(JSON.stringify([messageType,variant,257])),key)))) return false;
+  return ["attributeReport","readResponse"].every(messageType=>
+    (fixed ? ["fixed"] : ["one","fractional"]).every(variant=>inputs.every(input=>{
+      const test=known.get(JSON.stringify([messageType,variant,input]));
+      const producer=test?.property_producers?.[key];
+      return test?.status==="matched" && Number.isFinite(test.actual?.[key]) && producer?.length===1 &&
+        (fixed || test.actual[key]===input*(variant==="one" ? 1 : 3/8)) &&
+        row.converters?.from[producer[0]]?.cluster===expectedProducer;
+    })));
+}
+
+function meterCalibrationNegative(test,key) {
+  if (test?.domain!=="meter_contract" || test.feature!==key || test.status!=="different" ||
+      !Number.isFinite(test.input) || test.expected?.[key]!==test.input ||
+      Object.keys(test.expected).length!==1 || !test.actual || Object.keys(test.actual).length!==0) return;
+  // A raw sample has no known unit scale without a supplied, non-zero divisor.
+  // The positive contract separately checks both 1:1 and non-integral scaling.
+  const multiplier={power:0x0604,voltage:0x0600,current:0x0602,energy:0x0301}[key];
+  const factors=test.meter_override;
+  if (multiplier===undefined || factors?.[multiplier]!==3) return;
+  if (test.meter_variant==="unknown" && Object.keys(factors).length===1)
+    return "withheld_measurement_without_divisor";
+  if (test.meter_variant==="zero" && Object.keys(factors).length===2 && factors[multiplier+1]===0)
+    return "withheld_measurement_with_zero_divisor";
+}
+
+function zclBatteryProof(cases, converters) {
+  const wire=cases.filter(test=>{
+    if (test.domain!=="zcl_battery_percent" || test.cluster!==1 ||
+        !Number.isInteger(test.input) || test.input<0 || test.input>255) return false;
+    const prefix=test.message_type==="readResponse" ? [0x18,0,1,0x21,0,0,0x20] : [0x18,0,10,0x21,0,0x20];
+    return test.data?.length===prefix.length+1 && test.data.at(-1)===test.input &&
+      prefix.every((byte,index)=>index===1 || test.data[index]===byte);
+  });
+  const reserved=[];
+  for (const type of ["attributeReport","readResponse"]) {
+    const tests=new Map(wire.filter(test=>test.message_type===type).map(test=>[test.input,test]));
+    for (let raw=0;raw<=255;raw++) {
+      const test=tests.get(raw);
+      if (!test) return;
+      if (raw<=200) {
+        const producer=test.property_producers?.battery;
+        if (test.status!=="matched" || test.actual?.battery!==raw/2 ||
+            producer?.length!==1 || converters?.from[producer[0]]?.cluster!=="genPowerCfg") return;
+      } else if (raw===255) {
+        if (test.status!=="matched" || !test.actual || Object.hasOwn(test.actual,"battery")) return;
+      } else {
+        if (test.status!=="different" || !test.actual || Object.keys(test.actual).length!==0 ||
+            Object.keys(test.expected ?? {}).length!==1 || test.expected.battery!==raw/2) return;
+        reserved.push(test);
+      }
+    }
+  }
+  return reserved;
+}
+
+function tuyaStateProof(feature,cases,converters,numericContracts) {
+  const wire=cases.filter(test=>test.domain==="tuya_dp_wire" && test.cluster===0xef00);
+  if (!wire.length) return;
+  const [first]=wire;
+  const type=first.data[6];
+  const numericBinary=type===2 && feature.type==="binary";
+  const contract=numericBinary && numericContracts?.find(item=>
+    item.key===feature.mqtt_property && item.dp===first.data[5] && item.endpoint===first.endpoint);
+  if (numericBinary && (!contract || feature.value_on!==true || feature.value_off!==false ||
+      wire.some(test=>test.endpoint!==contract.endpoint))) return;
+  const values=tuyaWireValues(type,feature.type);
+  if (!values.length || wire.some(test=>test.data[5]!==first.data[5] || test.data[6]!==type ||
+      test.data[2]!==tuyaReportTypes.get(test.message_type))) return;
+  const key=feature.mqtt_property;
+  const isRejected=test=>feature.type==="enum" && test.status==="unverified" &&
+    test.diagnosis?.category==="reference_rejects_raw_enum" && test.actual &&
+    Object.keys(test.actual).length===0;
+  const proof=new Map(wire.map(test=>[JSON.stringify([test.message_type,test.input]),test]));
+  for (const messageType of tuyaReportTypes.keys()) {
+    const outputs=new Set();
+    for (const value of values) {
+      const test=proof.get(JSON.stringify([messageType,value]));
+      if (!test) return;
+      if (isRejected(test)) continue;
+      const producer=test.property_producers?.[key];
+      if (test.status!=="matched" || !Object.hasOwn(test.actual ?? {},key) ||
+          producer?.length!==1 || converters?.from[producer[0]]?.cluster!=="manuSpecificTuya") return;
+      if (contract && (producer[0]!==contract.converter || test.actual[key]!==(value===contract.on))) return;
+      outputs.add(test.actual[key]);
+    }
+    if (feature.type==="enum" && !feature.values?.every(value=>outputs.has(value))) return;
+    if (feature.type==="binary" && ![feature.value_on,feature.value_off].every(value=>outputs.has(value))) return;
+    if (feature.type==="numeric" && [...outputs].some(value=>!Number.isFinite(value))) return;
+  }
+  return wire.filter(isRejected);
+}
+
+function tuyaSteppedSetProof(feature,cases, expansion) {
+  const values=tuyaSteppedWrites(feature,expansion ? expandedTuyaWriteLimit : undefined);
+  const key=feature.mqtt_property;
+  const wire=cases.filter(test=>test.domain==="tuya_stepped_write");
+  const dp=wire[0]?.tuya_dp;
+  if (!values.length || !Number.isInteger(dp) || wire.some(test=>test.tuya_dp!==dp) ||
+      expansion && (expansion.generated!==values.length || expansion.dp!==dp ||
+        wire.some(test=>test.endpoint!==expansion.endpoint))) return false;
+  const tested=new Set(wire.filter(test=>{
+    const frame=test.actual?.frames?.[0];
+    return test.status==="matched" && test.actual.frames.length===1 && frame.endpoint===test.endpoint &&
+      frame.cluster===0xef00 && frame.frame_type===1 && frame.command===0 && frame.manufacturer===null &&
+      frame.payload.length===8 && frame.payload.slice(0,4).join(",")===[dp,2,0,4].join(",");
+  }).map(test=>test.message[key]));
+  return values.every(value=>tested.has(value));
+}
+
 export function assessBehavior(row, inbound, outbound) {
   const differences = [], untested = [], coverage = [];
+  const provenRejections=new Set();
   const requirements = row.exposes ? [
     ...row.exposes.matching.map(item=>[item.id,item.feature]),
     ...row.exposes.missing.map(item=>[item.id,item.expected]),
     ...row.exposes.different.map(item=>[item.id,item.expected]),
   ].filter(([,feature])=>feature.path.length === 1) : [];
+  const expandedTuya = new Map((row.coverage_expansion ?? []).filter(item=>item.generated>0)
+    .map(item=>[item.property,item]));
   const rootsByWire = new Map();
   for (const [id,feature] of requirements) {
     const existing = rootsByWire.get(feature.mqtt_property) ?? [];
@@ -42,8 +366,9 @@ export function assessBehavior(row, inbound, outbound) {
   }
   for (const [id, feature] of requirements) {
     const key = feature.mqtt_property;
-    const commonInbound = inbound.filter(test => (test.observed_properties ?? []).includes(key) ||
-      test.feature === key && (test.domain === "uint8_complete" || test.temperature_domain));
+    const commonInbound = inbound.filter(test => test.audit_property ? test.audit_property===id :
+      (test.observed_properties ?? []).includes(key) ||
+      test.feature === key && (["uint8_complete","philips2_wire","philips2_temperature_wire"].includes(test.domain) || test.temperature_domain));
     const entry = {id,property:key,directions:{}};
     for (const [direction,bit] of directionBits) {
       if (!(feature.access & bit)) continue;
@@ -70,7 +395,10 @@ export function assessBehavior(row, inbound, outbound) {
           relevantProducer(test)?.length === 1 && relevantProducer(test)[0] === observedBy[0])));
       const uint8Domain = direction === "state" && ["enum","numeric"].includes(feature.type) && uniqueWireProperty &&
         inbound.filter(test=>test.domain === "uint8_complete" && test.feature === key);
-      const uint8Complete = Boolean(uint8Domain?.length) && uint8Domain.every(test=>test.status === "matched") &&
+      const startUpOnOff = {0:"off",1:"on",2:"toggle",255:"previous"};
+      const uint8Complete = Boolean(uint8Domain?.length) && uint8Domain.every(test=>test.status === "matched" &&
+        (feature.path[0] !== "power_on_behavior" || test.actual?.[key] ===
+          (feature.values?.includes(startUpOnOff[test.input]) ? startUpOnOff[test.input] : undefined))) &&
         observedBy.length === 1 && finiteProducer(observedBy[0]) &&
         ["attributeReport","readResponse"].every(type=>new Set(uint8Domain.filter(test=>test.message_type===type)
           .map(test=>test.input).filter(input=>Number.isInteger(input)&&input>=0&&input<256)).size === 256);
@@ -80,17 +408,126 @@ export function assessBehavior(row, inbound, outbound) {
         matched.some(test=>test.domain === "finite");
       const brightnessComplete = direction === "set" && key === "brightness" && uniqueWireProperty &&
         brightnessContractComplete(cases);
-      const getComplete = direction === "get" && uniqueWireProperty && matched.some(test=>test.domain === "get");
-      const status = failed.length ? "different" : unresolved.length ? "unverified" :
-        booleanComplete || uint8Complete || finiteSetComplete || brightnessComplete || getComplete ? "verified" : matched.length ? "sampled_match" : "untested";
-      entry.directions[direction] = {status,passed:matched.length,failed:failed.length,unverified:unresolved.length};
+      const colorContractVendor=["Philips","IKEA","Innr","Tuya"].includes(row.vendor);
+      const philipsColorState=direction==="state" && colorContractVendor &&
+        philipsColorStateComplete(feature,cases,row.converters,row.vendor==="Philips");
+      const philipsColorValidSet=direction==="set" && colorContractVendor &&
+        philipsColorValidSetComplete(feature,cases);
+      const philipsColorGet=direction==="get" && row.vendor==="Philips" &&
+        ["color/color_xy","color/color_hs"].includes(feature.path[0]) &&
+        matched.some(test=>test.domain==="color_contract" && test.read_key==="color" &&
+          test.audit_property===id && test.actual?.frames?.length===1 &&
+          test.actual.frames[0].endpoint===test.endpoint && test.actual.frames[0].cluster===0xfc03 &&
+          test.actual.frames[0].manufacturer===0x100b && test.actual.frames[0].command===0 &&
+          test.actual.frames[0].frame_type===0 && test.actual.frames[0].payload.join(",")==="2,0");
+      const standardColorGet=direction==="get" && colorContractVendor && row.vendor!=="Philips" &&
+        ["color/color_xy","color/color_hs"].includes(feature.path[0]) && matched.some(test=>{
+          const frame=test.actual?.frames?.[0];
+          if (test.domain!=="color_contract" || test.audit_property!==id || test.read_key!=="color" ||
+              test.actual?.frames?.length!==1 || frame.cluster!==0x0300 || frame.endpoint!==test.endpoint ||
+              frame.manufacturer!==null || frame.command!==0 || frame.frame_type!==0 || frame.payload.length%2) return false;
+          const attributes=new Set(Array.from({length:frame.payload.length/2},(_,i)=>frame.payload[i*2]+256*frame.payload[i*2+1]));
+          return attributes.has(8) && (feature.path[0]==="color/color_xy" ? attributes.has(3) && attributes.has(4) :
+            attributes.has(1) && (attributes.has(0) || attributes.has(0x4000)));
+        });
+      const getComplete = philipsColorGet || standardColorGet ||
+        direction === "get" && uniqueWireProperty && matched.some(test=>test.domain === "get");
+      const philipsState = direction==="state" && uniqueWireProperty && row.vendor==="Philips" &&
+        ["state","brightness","effect","effect_speed"].includes(key) &&
+        completePhilipsState(key,cases,observedBy,row.converters);
+      const philipsSpeed = direction==="set" && uniqueWireProperty && row.vendor==="Philips" &&
+        key==="effect_speed" && completePhilipsSpeed(cases);
+      const philipsEffectColor=direction==="set" && uniqueWireProperty && row.vendor==="Philips" &&
+        key==="effect_color" && completePhilipsEffectColor(cases,
+          requirements.find(([,expose])=>expose.mqtt_property==="effect" && expose.endpoint===feature.endpoint)?.[1]);
+      const philipsTemperatureState=direction==="state" && row.vendor==="Philips" && key==="color_temp" &&
+        row.converters?.from.some(converter=>converter.cluster==="manuSpecificPhilips2");
+      const philipsTemperatureComplete=!philipsTemperatureState || ["attributeReport","readResponse"].every(type=>{
+        if (!Number.isInteger(feature.value_min) || !Number.isInteger(feature.value_max) ||
+            feature.value_min<50 || feature.value_max>1000) return false;
+        const inputs=new Set(cases.filter(test=>test.domain==="philips2_temperature_wire" &&
+          test.message_type===type && test.status==="matched" && test.actual?.color_temp===test.input).map(test=>test.input));
+        for (let raw=feature.value_min;raw<=feature.value_max;raw++) if (!inputs.has(raw)) return false;
+        return [0,1,0xffff].every(raw=>inputs.has(raw));
+      });
+      const viaColorSet=direction==="set" && key==="color_temp" && row.vendor==="IKEA" &&
+        cases.some(test=>test.ikea_via_color===true);
+      const viaColorNegative=!viaColorSet || [false,true].every(initialOff=>failed.some(test=>
+        test.audit_property===id && test.initial_off===initialOff && provenInvalidColorSet(test,key)));
+      const temperature = uniqueWireProperty && philipsTemperatureComplete && viaColorNegative &&
+        temperatureComplete(feature,direction,cases);
+      const negativeEvidence = temperature && direction === "state" && key === "color_temp"
+        ? unresolved.filter(provenTemperatureNegative) : [];
+      const invalidSetEvidence = philipsColorValidSet || viaColorSet && temperature ? failed.flatMap(test=>{
+        if (test.audit_property!==id) return [];
+        const evidence=provenInvalidColorSet(test,feature.path[0]);
+        if (!evidence) return [];
+        provenRejections.add(test);
+        return [{name:test.name,...evidence}];
+      }) : [];
+      const gradientVerified=row.vendor==="Philips" && uniqueWireProperty && gradientCoverage(key,direction,cases);
+      const ikeaConfigVerified=uniqueWireProperty && ikeaConfigComplete(row,feature,direction,cases);
+      const meterVerified=direction==="state" && uniqueWireProperty && innrMeterComplete(row,feature,cases);
+      const iasWaterLeakVerified=direction==="state" && key==="water_leak" && row.vendor==="IKEA" &&
+        ["attributeReport","readResponse","commandStatusChangeNotification"].every(type=>{
+          const values=new Set(cases.filter(test=>test.domain==="ias_alarm1_contract" && test.message_type===type &&
+            test.cluster===0x0500 && test.status==="matched" && Number.isInteger(test.input) && test.input>=0 && test.input<=0xffff &&
+            test.actual?.water_leak===Boolean(test.input&1)).map(test=>test.input));
+          return values.size===65536;
+        });
+      const gradientEvidence=gradientVerified && direction==="set" ? [...failed,...unresolved].flatMap(test=>{
+        const rule=gradientNegative(test,key,feature);
+        if (!rule) return [];
+        provenRejections.add(test);
+        return [{name:test.name,rule,strict_status:test.status,expected:test.expected,actual:test.actual}];
+      }) : [];
+      const gradientEquivalence=gradientVerified && direction==="set" ? failed.flatMap(test=>{
+        if (!["gradient_scale","gradient_offset"].includes(key) || test.gradient_case!=="native-effect" ||
+            test.functional_equivalence?.category!=="philips2_disjoint_effect_and_gradient_params") return [];
+        provenRejections.add(test);
+        return [{name:test.name,...test.functional_equivalence,expected:test.expected,actual:test.actual}];
+      }) : [];
+      const meterNegativeEvidence=meterVerified ? failed.flatMap(test=>{
+        const rule=meterCalibrationNegative(test,key);
+        if (!rule) return [];
+        provenRejections.add(test);
+        return [{name:test.name,rule,expected:test.expected,actual:test.actual}];
+      }) : [];
+      const batteryProof=direction==="state" && key==="battery" && uniqueWireProperty &&
+        zclBatteryProof(cases,row.converters);
+      if (batteryProof) for (const test of batteryProof) provenRejections.add(test);
+      const blockingFailures = failed.filter(test=>!provenRejections.has(test));
+      const tuyaState=direction==="state" ? tuyaStateProof(feature,cases,row.converters,row.tuya_numeric_binary_contracts) : undefined;
+      const tuyaSet=direction==="set" && tuyaSteppedSetProof(feature,cases,expandedTuya.get(id));
+      const tuyaNegatives=new Set(tuyaState);
+      const blockingUnverified = unresolved.filter(test=>!provenRejections.has(test) && !tuyaNegatives.has(test)).length - negativeEvidence.length;
+      const status = blockingFailures.length ? "different" : blockingUnverified ? "unverified" :
+        booleanComplete || uint8Complete || finiteSetComplete || brightnessComplete || getComplete || temperature || philipsState || philipsSpeed || philipsEffectColor || philipsColorState || gradientVerified || ikeaConfigVerified || meterVerified || batteryProof || iasWaterLeakVerified || tuyaState || tuyaSet || philipsColorValidSet && invalidSetEvidence.length>0 ? "verified" : matched.length ? "sampled_match" : "untested";
+      entry.directions[direction] = {status,passed:matched.length,failed:failed.length,unverified:unresolved.length,
+        ...(temperature && {physical_range_verified:true}),
+        ...(philipsColorState && {color_wire_contract_verified:true}),
+        ...(philipsColorValidSet && {valid_color_commands_verified:true}),
+        ...(gradientVerified && {gradient_contract_verified:true}),
+        ...(gradientVerified && key==="gradient_style" && direction==="set" && {strict_extension:"cached_gradient_style"}),
+        ...(gradientEvidence.length && {strict_status:failed.length ? "different" : "unverified",gradient_negative_evidence:gradientEvidence}),
+        ...(gradientEquivalence.length && {strict_status:"different",functional_equivalence:gradientEquivalence}),
+        ...(meterNegativeEvidence.length && {strict_status:"different",meter_calibration_evidence:meterNegativeEvidence}),
+        ...(batteryProof && {strict_status:"different",zcl_battery_verified:true,
+          reserved_battery_values_rejected:batteryProof.length}),
+        ...(tuyaState && {tuya_wire_verified:true}),
+        ...(tuyaSet && {tuya_stepped_write_verified:true}),
+        ...(tuyaNegatives.size && {strict_status:"unverified",tuya_reference_rejections:tuyaNegatives.size}),
+        ...(invalidSetEvidence.length && {strict_status:"different",invalid_set_evidence:invalidSetEvidence}),
+        ...(negativeEvidence.length && {strict_status: "unverified",
+          reference_exceptions:negativeEvidence.map(test=>({name:test.name,input:test.input,message_type:test.message_type,
+            reason:test.reason,evidence:test.functional_validation}))})};
       if (status === "different")
-        differences.push({property:id,direction,cases:failed.map(test=>test.name)});
+        differences.push({property:id,direction,cases:blockingFailures.map(test=>test.name)});
       if (status !== "verified" && status !== "different") untested.push({property:id,direction,status});
     }
     coverage.push(entry);
   }
-  for (const test of [...inbound,...outbound].filter(test=>test.status==="different")) {
+  for (const test of [...inbound,...outbound].filter(test=>test.status==="different" && !provenRejections.has(test))) {
     if (!differences.some(item=>item.cases.includes(test.name)))
       differences.push({property:test.audit_property ?? test.feature ?? null,direction:test.read_key?"get":test.data?"state":"set",cases:[test.name]});
   }
@@ -99,16 +536,37 @@ export function assessBehavior(row, inbound, outbound) {
   const fromUntested = row.converters?.from.filter(converter=>!fromSeen.has(converter.index)) ?? [];
   const toUntested = row.converters?.to.filter(converter=>converter.required&&!toSeen.has(converter.index)) ?? [];
   const prerequisites = [];
+  const snapshotEndpoint=tuyaSnapshotEndpoint(row.setup);
+  const snapshots=outbound.filter(test=>test.tuya_snapshot);
+  const snapshotRead=(scenario)=>snapshots.some(test=>{
+    const frame=test.actual?.frames?.[0];
+    return test.tuya_snapshot===scenario && test.status==="intentional_extension" &&
+      test.extension?.category==="tuya_read_only_initial_snapshot" && test.actual.frames.length===1 &&
+      frame.endpoint===snapshotEndpoint && frame.cluster===0xef00 && frame.command===3 &&
+      frame.manufacturer===null && frame.frame_type===1 && frame.payload.length===0;
+  });
+  const requiredStates=coverage.filter(feature=>feature.directions.state);
+  const snapshotVerified=snapshotEndpoint!==undefined && row.lifecycle_validation?.scope==="tuya_dp_registry_only" &&
+    requiredStates.length>0 && requiredStates.every(feature=>feature.directions.state.status==="verified" &&
+      feature.directions.state.tuya_wire_verified) && snapshotRead("cold") && snapshotRead("missing") &&
+    snapshots.some(test=>test.tuya_snapshot==="complete" && test.status==="matched" && test.actual.frames.length===0);
   if (!row.exposes) prerequisites.push("Upstream definition or exposes unresolved");
   if (row.dynamic_exposes || row.context_conflict) prerequisites.push("Device-dependent exposes or matching require additional scenarios");
   if (row.source !== "generated") prerequisites.push("Packed profile is shadowed by another source");
-  if (!["sampled_match","not_applicable"].includes(row.setup?.status)) prerequisites.push("Configure/reporting/binding differ or remain incompletely simulated");
-  if (row.converters?.on_event) prerequisites.push("Manufacturer onEvent paths lack device-level validation");
-  if (row.converters?.ota) prerequisites.push("Device-specific OTA behavior lacks device-level validation");
+  if (!["sampled_match","not_applicable"].includes(row.setup?.status) && !snapshotVerified)
+    prerequisites.push("Configure/reporting/binding differ or remain incompletely simulated");
+  if (row.converters?.on_event && row.lifecycle_validation?.verified !== true) prerequisites.push("Manufacturer onEvent paths lack device-level validation");
+  if (row.converters?.ota && row.ota_validation?.simulation_verified !== true)
+    prerequisites.push("OTA behavior lacks completed simulation coverage");
   if (fromUntested.length || toUntested.length) prerequisites.push("One or more converters have no matched test case");
   const intentionalExtensions = outbound.filter(test=>test.status === "intentional_extension")
     .map(test=>({case:test.name,...test.extension}));
-  if (intentionalExtensions.length) prerequisites.push("Verified Zhub extension has no equivalent standalone reference behavior");
+  const verifiedGradientStyle=coverage.some(feature=>feature.id==='[null,"gradient_style"]' &&
+    feature.directions.set?.status==="verified" && feature.directions.set.gradient_contract_verified);
+  if (intentionalExtensions.some(extension=>
+    !(extension.category==="cached_gradient_style" && verifiedGradientStyle) &&
+    !(extension.category==="tuya_read_only_initial_snapshot" && snapshotVerified)))
+    prerequisites.push("Verified Zhub extension has no equivalent standalone reference behavior");
   const blockers = [
     ...(row.exposes && (row.exposes.matching.length !== row.exposes.total || row.exposes.duplicates.zhub.length) ? ["Exposes mismatch"] : []),
     ...prerequisites,
@@ -122,6 +580,8 @@ export function assessBehavior(row, inbound, outbound) {
   return {
     status, simulated:true, physical_hardware:"not_tested", prerequisites, blockers,
     coverage, untested, differences, intentional_extensions:intentionalExtensions, unexercised_converters:{from:fromUntested,to:toUntested},
+    ...(snapshotVerified && {configure_functional_validation:{scope:"tuya_read_only_initial_snapshot",
+      strict_status:"different",cases:snapshots.map(({name,status})=>({name,status}))}}),
     cases:{inbound:inbound.length,outbound:outbound.length,
       passed:[...inbound,...outbound].filter(test=>test.status==="matched").length,
       different:[...inbound,...outbound].filter(test=>test.status==="different").length,
@@ -187,7 +647,8 @@ export function summarize(rows) {
 }
 
 function cell(value) {
-  return String(value ?? "").replaceAll("|","\\|").replaceAll("<","&lt;").replace(/[\r\n]+/g," ");
+  return String(value ?? "").replaceAll("|","\\|").replaceAll("<","&lt;")
+    .replace(/[\u0000-\u001f\u007f]+/g," ");
 }
 const table = (headers,rows) => [
   "| "+headers.join(" | ")+" |",
@@ -195,10 +656,48 @@ const table = (headers,rows) => [
   ...rows.map(row=>"| "+row.map(cell).join(" | ")+" |"),
 ].join("\n");
 
+function profileResult(row) {
+  return {model:row.reference?.model ?? row.model,zigbee_model:row.model,
+    manufacturer:row.manufacturer,vendor:row.vendor,status:row.behavior.status,blockers:row.behavior.blockers};
+}
+
+export function describeNewTuyaProfiles(rows, additions) {
+  const newIds=new Set(additions.map(fingerprint));
+  return rows.filter(row=>(row.vendor==="Tuya" || row.tuya_datapoints) && newIds.has(fingerprint(row))).map(profileResult);
+}
+
+export function compareExpandedCoverage(baseline, current, vendor) {
+  const scoped = report=>report.profiles.filter(row=>row.vendor===vendor);
+  const beforeRows=scoped(baseline), afterRows=scoped(current);
+  const before=beforeRows.filter(row=>row.behavior.status==="Fully Supported");
+  const after=afterRows.filter(row=>row.behavior.status==="Fully Supported");
+  const priorIds=new Set(before.map(fingerprint)), currentIds=new Set(after.map(fingerprint));
+  const priorProfiles=new Set(beforeRows.map(fingerprint)), currentProfiles=new Set(afterRows.map(fingerprint));
+  const describe=row=>({model:row.reference?.model ?? row.model,
+    zigbee_model:row.model,manufacturer:row.manufacturer,vendor:row.vendor});
+  return {
+    before:before.length,after:after.length,
+    catalog_before:baseline.catalog_version,catalog_after:current.catalog_version,
+    added_profiles:afterRows.filter(row=>!priorProfiles.has(fingerprint(row)))
+      .map(profileResult),
+    removed_profiles:beforeRows.filter(row=>!currentProfiles.has(fingerprint(row))).map(describe),
+    gained:after.filter(row=>!priorIds.has(fingerprint(row))).map(describe),
+    lost:before.filter(row=>!currentIds.has(fingerprint(row))).map(describe),
+  };
+}
+
 export function markdown(report) {
   const {summary:s,profiles,provenance,case_totals:cases} = report;
+  const expansion=profiles.flatMap(row=>(row.coverage_expansion ?? []).map(gap=>({row,gap})));
+  const gradientProfiles=profiles.filter(row=>row.behavior.coverage.some(feature=>
+    feature.directions.set?.gradient_contract_verified));
+  const gradientCount=(field)=>gradientProfiles.reduce((count,row)=>count+row.behavior.coverage.reduce(
+    (total,feature)=>total+(feature.directions.set?.[field]?.length??0),0),0);
+  const ikeaValidated=profiles.filter(row=>row.vendor==="IKEA" &&
+    row.lifecycle_validation?.verified && row.lifecycle_validation.scenarios?.length).length;
   return [
     "# Exposes and converter validation",
+    ...(report.audit_vendor ? [`Scope: ${report.audit_vendor}. The packed catalog contains ${report.catalog_profile_count} profiles.`] : []),
     `Catalog ${report.catalog_version}. Upstream ${provenance.commit}, converters ${provenance.converter}, herdsman ${provenance.herdsman}.`,
     `**${s.compared}/${s.profiles}** profiles compared, **${s.matched_features}/${s.expected_features}** reference fields matched (${number(s.exposes_percentage)}). **${s.exact_exposes}** profiles have exact Exposes parity, **${s.fully_supported}** satisfy the modeled converter criteria, **0** physically tested.`,
     `Generated checks: ${cases.inbound} inbound and ${cases.outbound} outbound. ${cases.matched} matched, ${cases.different} differed and ${cases.unverified} were unverified. Both converters explicitly rejected ${cases.matched_rejection ?? 0} cases without sending frames. Zhub intentional extensions verified independently: ${cases.intentional_extension ?? 0}.`,
@@ -207,10 +706,83 @@ export function markdown(report) {
     "## Strict and functional evidence",
     table(["Category","Scenarios"],Object.entries(report.categories ?? {})),
     "Strict equality and independently verified extensions are separate. Invalid input, upstream faults and unanswered cases remain in the test denominator. Protocol contracts do not imply physical verification.",
+    ...(profiles.some(row=>row.behavior.configure_functional_validation) ? [
+      `Tuya startup snapshot: ${profiles.filter(row=>row.behavior.configure_functional_validation).length} profiles verified with cold, missing and complete state. The read-only extra query remains a strict Configure difference.`,
+    ] : []),
+    `Philips Gradient: ${gradientProfiles.length} profiles with verified write contracts. ${gradientCount("functional_equivalence")} command sequences agree on decoded field values but differ in strict parity. ${gradientCount("gradient_negative_evidence")} negative or no-op cases have individual evidence. IKEA announce restoration: ${ikeaValidated} profiles verified with captured ZCL frames.`,
+    ...(profiles.some(r=>r.lifecycle_validation || r.ota_validation) ? [
+      "## Lifecycle and OTA policy",
+      `Startup cluster registration and lifecycle verified for ${profiles.filter(r=>r.lifecycle_validation?.verified).length}/${profiles.filter(r=>r.lifecycle_validation).length} profiles with hooks.`,
+      `OTA simulation verified for ${profiles.filter(r=>r.ota_validation?.simulation_verified).length}/${profiles.filter(r=>r.ota_validation).length} audited profiles. Physical firmware installation is tracked independently.`,
+      `OTA selection with simulated queries: ${profiles.reduce((n,r)=>n+(r.ota_validation?.matched??0),0)}/${profiles.reduce((n,r)=>n+(r.ota_validation?.total??0),0)} matching decisions. Public manifest entries and synthetic index entries are distinguished per profile.`,
+      table(["Model", "Feature", "Direction", "Declared mired range tested", "Functional result", "Strict result", "Reference exceptions"],
+        profiles.flatMap(r=>r.behavior.coverage.flatMap(f=>Object.entries(f.directions)
+          .filter(([,d])=>d.physical_range_verified)
+          .map(([direction,d])=>[r.model,f.property,direction,"yes",d.status,d.strict_status ?? d.status,d.reference_exceptions?.length ?? 0])))),
+    ] : []),
     ...(report.functional_color ? [
       "## Functional color evidence",
       table(["Behavior proven independently","Scenarios"],Object.entries(report.functional_color)),
-      `${report.strict_color_reference_exceptions ?? 0} reference color-sync exceptions remain unverified in strict parity. The separate raw-wire checks do not change any Fully Supported decision.`,
+      `${report.strict_color_reference_exceptions ?? 0} reference color-sync exceptions remain unverified in strict parity. A complete STATE contract can satisfy functional coverage when these negative inputs have independent wire evidence. Strict comparison results retain every exception.`,
+    ] : []),
+    ...(report.temperature_scenarios ? [
+      "## Color temperature reports",
+      table(["Input domain","Scenarios","Matched","Different","Unverified"],
+        report.temperature_scenarios.map(row=>[row.domain,row.total,row.matched,row.different,row.unverified])),
+      "Reported ranges come from profile metadata. Physical device limits require hardware confirmation; negative tests remain in strict coverage.",
+    ] : []),
+    ...(report.philips_power ? [
+      "## Philips power-on behavior",
+      table(["Checks","Matched","Different","Unverified"],Object.entries(report.philips_power)
+        .map(([key,outcome])=>[key,outcome.matched??0,outcome.different??0,outcome.unverified??0])),
+    ] : []),
+    ...(() => {
+      const evidence=profiles.flatMap(row=>row.behavior.coverage.flatMap(entry=>entry.directions.set?.invalid_set_evidence??[]));
+      if (!evidence.length) return [];
+      return [
+        "## Independently verified SET rejections",
+        "The functional assessment accepts these protocol or syntax rejections. Strict parity still counts each reference frame as a difference.",
+        table(["Rule","Cases"],Object.entries(Object.groupBy(evidence,item=>item.rule)).map(([rule,items])=>[rule,items.length])),
+      ];
+    })(),
+    "## Philips XY/HS checks",
+    table(["Feature","STATE wire contract verified","Valid SET matrix verified","Strict SET differs"],
+      ["color/color_xy","color/color_hs"].map(key=>{
+        const entries=profiles.filter(row=>row.vendor==="Philips").flatMap(row=>row.behavior.coverage)
+          .filter(entry=>JSON.parse(entry.id)[1]===key);
+        return [key,entries.filter(entry=>entry.directions.state?.color_wire_contract_verified).length,
+          entries.filter(entry=>entry.directions.set?.valid_color_commands_verified).length,
+          entries.filter(entry=>(entry.directions.set?.strict_status ?? entry.directions.set?.status)==="different").length];
+      })),
+    ...(report.focused_validation ? [
+      "## Focused validation",
+      "These runs apply additional cases by the number of open directions in the baseline. A profile may appear in more than one run.",
+      table(["Baseline open directions","Profiles","Scope"],report.focused_validation.map(row=>[
+        row.baseline_open_directions.join(", "),row.profiles,row.scope])),
+    ] : []),
+    ...(expansion.length || report.coverage_comparison ? [
+      "## Automated Tuya SET coverage",
+      `Generated ${expansion.reduce((total,{gap})=>total+gap.generated,0)} extra cases across ${expansion.filter(({gap})=>gap.generated>0).length} matrices. ${expansion.filter(({gap})=>gap.generated===0).length} matrices could not be expanded.`,
+      ...(report.coverage_comparison ? [
+        `Fully Supported in simulation: ${report.coverage_comparison.before} → ${report.coverage_comparison.after}. Newly supported: ${report.coverage_comparison.gained.length}. Regressions: ${report.coverage_comparison.lost.length}.`,
+        `Added Tuya fingerprints: ${report.coverage_comparison.added_profiles?.length ?? 0}. Removed: ${report.coverage_comparison.removed_profiles?.length ?? 0}.`,
+        ...(report.coverage_comparison.added_profiles?.length ? [
+          table(["New model","Manufacturer","Validation","Blocking checks"],
+            report.coverage_comparison.added_profiles.map(row=>[row.model,row.manufacturer,row.status,row.blockers.join(", ")])),
+        ] : []),
+      ] : []),
+      table(["Model","Manufacturer","Feature","Direction","Endpoint","DP","Generated","Result","Open reason"],
+        expansion.map(({row,gap})=>[row.reference?.model ?? row.model,row.manufacturer,featureName(gap.property),
+          gap.direction,gap.endpoint,gap.dp,gap.generated,gap.result?.status ?? "untested",gap.reason])),
+    ] : []),
+    ...(report.new_tuya_profiles?.length ? [
+      "## New Tuya fingerprints in this build",
+      table(["Model","Manufacturer","Validation","Blocking checks"],report.new_tuya_profiles.map(row=>
+        [row.model,row.manufacturer,row.status,row.blockers.join(", ")])),
+    ] : []),
+    ...(report.newly_fully_supported ? [
+      "## Newly Fully Supported in simulation",
+      table(["Model","Manufacturer","Vendor"],report.newly_fully_supported.map(row=>[row.model,row.manufacturer??"",row.vendor])),
     ] : []),
     "## Work by affected profiles",
     table(["Finding","Profiles"],s.priorities.slice(0,25).map(p=>[p.issue,p.affected_profiles])),

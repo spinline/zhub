@@ -16,8 +16,22 @@ const exposes = {
   "e.humidity": { key: "humidity", label: "Humidity", unit: "%" },
   "e.illuminance": { key: "illuminance", label: "Illuminance", unit: "lx" },
   "e.presence": { key: "presence", label: "Presence", binary: true },
+  "e.occupancy": { key: "occupancy", label: "Occupancy", binary: true },
+  "e.co2": { key: "co2", label: "CO2", unit: "ppm" },
+  "e.pressure": { key: "pressure", label: "Pressure", unit: "hPa" },
+  "e.power": { key: "power", label: "Power", unit: "W" },
+  "e.current": { key: "current", label: "Current", unit: "A" },
+  "e.voltage": { key: "voltage", label: "Voltage", unit: "V" },
+  "e.energy": { key: "energy", label: "Energy", unit: "kWh" },
+  "e.voc": { key: "voc", label: "VOC", unit: "µg/m³" },
+  "e.pm1": { key: "pm1", label: "PM1", unit: "µg/m³" },
+  "e.pm10": { key: "pm10", label: "PM10", unit: "µg/m³" },
+  "e.pm25": { key: "pm25", label: "PM2.5", unit: "µg/m³" },
+  "e.formaldehyd": { key: "formaldehyd", label: "Formaldehyde", unit: "mg/m³" },
   "e.soil_moisture": { key: "soil_moisture", label: "Soil moisture", unit: "%" },
   "e.battery": { key: "battery", label: "Battery", unit: "%", place: "diagnostic" },
+  "e.vibration": { key: "vibration", label: "Vibration", binary: true, description: "Indicates whether the device detected vibration" },
+  "e.tilt": { key: "tilt", label: "Tilt", binary: true, description: "Indicates whether the device detected tilt" },
   "e.contact": { key: "contact", label: "Contact", binary: true },
   "e.switch": { key: "state", localKey: "on", label: "State", binary: true, writable: true },
   "tuya.exposes.switchType": { key: "switch_type", label: "Switch type", place: "config", writable: true, enumValues: ["toggle", "state", "momentary"] },
@@ -332,8 +346,11 @@ function standaloneExpose(node) {
   const description = methods.has("withDescription") ? literal(methods.get("withDescription"), "description") : undefined;
   methods.delete("withDescription");
   if (Object.hasOwn(exposes, name)) {
+    const preset = exposes[name];
+    const override = methods.get("withUnit");
+    if (override && preset.unit !== undefined && !preset.writable) methods.delete("withUnit");
     requireThat(node.arguments.length === 0 && methods.size === 0, `unsupported expose ${name}`);
-    return { ...exposes[name], description };
+    return { ...preset, ...(override && {unit:literal(override,"unit").replace("℃","°C")}), description:description ?? preset.description };
   }
   requireThat(name === "e.numeric" || name === "e.binary" || name === "e.enum", `unsupported expose ${name}`);
   const [propertyName, access, on, off] = node.arguments;
@@ -342,7 +359,9 @@ function standaloneExpose(node) {
   const mode = access?.getText();
   requireThat(mode === "ea.STATE" || mode === "ea.STATE_SET", `unsupported access for ${key}`);
   const writable = mode === "ea.STATE_SET";
-  const label = key.replaceAll("_", " ").replace(/^./, (initial) => initial.toUpperCase());
+  const label = methods.has("withLabel") ? literal(methods.get("withLabel"), "feature label")
+    : key.replaceAll("_", " ").replace(/^./, (initial) => initial.toUpperCase());
+  methods.delete("withLabel");
   const feature = { key, label, description, writable, place: writable ? "config" : "card" };
   if (name === "e.binary") {
     requireThat(node.arguments.length === 4 && literal(on, "on value") === "ON"
@@ -375,11 +394,39 @@ function standaloneExpose(node) {
   return { ...feature, unit, limits };
 }
 
+function announceQuery(option, manufacturer) {
+  if (!option) return false;
+  if (option.kind === ts.SyntaxKind.TrueKeyword) return true;
+  // Specialize a single literal manufacturer comparison for the exact fingerprint.
+  // Other closures may depend on device state, firmware or the clock.
+  requireThat(manufacturer && ts.isArrowFunction(option) && option.parameters.length === 1 &&
+    ts.isIdentifier(option.parameters[0].name) && !option.parameters[0].initializer &&
+    !option.parameters[0].dotDotDotToken && !option.modifiers?.length, "unsupported Tuya announce predicate");
+  const body = option.body;
+  requireThat(ts.isBinaryExpression(body) &&
+    [ts.SyntaxKind.EqualsEqualsEqualsToken, ts.SyntaxKind.ExclamationEqualsEqualsToken].includes(body.operatorToken.kind) &&
+    ts.isPropertyAccessExpression(body.left) && !body.left.questionDotToken &&
+    ts.isIdentifier(body.left.expression) && body.left.expression.text === option.parameters[0].name.text &&
+    body.left.name.text === "manufacturerName" && ts.isStringLiteral(body.right),
+    "unsupported Tuya announce predicate");
+  return (manufacturer === body.right.text) === (body.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken);
+}
+
 function convert(definition, manufacturer, zigbeeModel) {
-  const allowed = new Set(["fingerprint", "model", "vendor", "description", "whiteLabel", "extend", "exposes", "meta", "ota", "endpoint"]);
+  const allowed = new Set(["fingerprint", "zigbeeModel", "model", "vendor", "description", "whiteLabel", "extend", "exposes", "meta", "ota", "endpoint", "version"]);
   for (const entry of definition.properties) {
     const key = entry.name?.getText();
     requireThat(ts.isPropertyAssignment(entry) && allowed.delete(key), `unsupported or duplicate definition field ${key}`);
+  }
+  const revision = property(definition, "version");
+  requireThat(!revision || ts.isStringLiteral(revision) && /^\d+\.\d+\.\d+$/.test(revision.text),
+    "dynamic Tuya definition version");
+  const aliases = property(definition, "zigbeeModel");
+  if (aliases) {
+    items(aliases, "zigbeeModel").forEach(node => literal(node, "Zigbee model alias"));
+    // Keep Tuya DP profiles specific to one manufacturer. A model-only
+    // alias has no manufacturer constraint to protect its writable DPs.
+    requireThat(manufacturer != null, "Tuya datapoint alias requires an exact fingerprint");
   }
   const endpointMap = property(definition, "endpoint");
   const relays = endpointMap ? sharedRelayEndpoint(endpointMap) : null;
@@ -390,7 +437,8 @@ function convert(definition, manufacturer, zigbeeModel) {
   for (const arg of config.properties) {
     const name = arg.name?.getText();
     requireThat(ts.isPropertyAssignment(arg) && (
-      (["dp", "queryOnConfigure", "queryOnDeviceAnnounce"].includes(name) && arg.initializer.kind === ts.SyntaxKind.TrueKeyword)
+      (["dp", "queryOnConfigure"].includes(name) && arg.initializer.kind === ts.SyntaxKind.TrueKeyword)
+      || name === "queryOnDeviceAnnounce"
       || (name === "timeStart" && ts.isStringLiteral(arg.initializer) && ["1970", "2000"].includes(arg.initializer.text))
     ), `unsupported Tuya setup option ${name}`);
   }
@@ -443,7 +491,7 @@ function convert(definition, manufacturer, zigbeeModel) {
     card: relays || features.some((feature) => feature.key === "on") ? "outlet" : "sensor",
     ...(relays ? { tuya_endpoint: relays.endpoint } : {}),
     ...(property(config, "timeStart")?.text === "1970" ? { tuya_time_since_2000: false } : {}),
-    ...(property(config, "queryOnDeviceAnnounce")?.kind === ts.SyntaxKind.TrueKeyword ? { query_on_announce: true } : {}),
+    ...(announceQuery(property(config, "queryOnDeviceAnnounce"), manufacturer) ? { query_on_announce: true } : {}),
     features,
   };
 }

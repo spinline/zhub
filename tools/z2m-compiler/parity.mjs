@@ -1,6 +1,8 @@
+import {converterGaps,converterGapMarkdown} from "./converter-gaps.mjs";
+import {philipsLifecycle,compareOtaPolicies} from "./philips-parity.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -8,19 +10,44 @@ import { isDeepStrictEqual } from "node:util";
 import { createDevice, fingerprint, openReference } from "./reference-context.mjs";
 import { pack } from "./pack.mjs";
 import { compareExposes, normalizeExposes } from "./parity-schema.mjs";
-import { captureConfigure, compareSetup } from "./parity-setup.mjs";
+import { captureConfigure, compareSetup, ikeaLifecycleContract, tuyaRegistryContract, tuyaSnapshotEndpoint, tuyaNumericBinaryContracts } from "./parity-setup.mjs";
 import { buildCases } from "./parity-cases.mjs";
-import { assessBehavior, groupByFingerprint, markdown, summarize } from "./parity-report.mjs";
+import { assessBehavior, groupByFingerprint, ikeaLifecycleResult, markdown, summarize, compareExpandedCoverage, describeNewTuyaProfiles } from "./parity-report.mjs";
 
-const [packagePath, upstreamPath, output] = process.argv.slice(2);
-if (!packagePath || !upstreamPath || !output)
-  throw new Error("usage: parity.mjs <device-catalog.zpc> <built upstream checkout> <output directory>");
+const [packagePath, upstreamPath, output, ...args] = process.argv.slice(2);
+const options = new Map();
+for (let i=0;i<args.length;i+=2) {
+  const [key,value]=args.slice(i,i+2);
+  if (!["--vendor","--coverage-baseline","--catalog-report"].includes(key) || !value || value.startsWith("--") || options.has(key))
+    throw new Error(`Invalid parity option ${key}`);
+  options.set(key,value);
+}
+const vendor=options.get("--vendor");
+const coverageBaseline=options.get("--coverage-baseline");
+if (!packagePath || !upstreamPath || !output || coverageBaseline && vendor && vendor!=="Tuya")
+  throw new Error("usage: parity.mjs <device-catalog.zpc> <built upstream checkout> <output directory> [--vendor <vendor>] [--coverage-baseline <parity.json>] [--catalog-report <report.json>]");
 const {reference,upstream,require,Zcl,provenance,metadata,count,addCustomCluster,readManufacturerCode} = openReference(packagePath,upstreamPath);
 const standard = require(join(upstream,"dist/converters/toZigbee.js"));
 const read = path => JSON.parse(readFileSync(path,"utf8"));
 const {version,profiles} = read(join(dirname(packagePath),"catalog.json"));
 assert(version === 1 && profiles.length === count, "catalog inventory differs from the package");
 assert(pack(profiles,metadata).equals(readFileSync(packagePath)), "catalog JSON does not reproduce the packed artifact");
+const catalogReportPath=options.get("--catalog-report");
+const catalogReport=catalogReportPath ? read(catalogReportPath) : null;
+if (catalogReport) {
+  assert.deepEqual(catalogReport.metadata,metadata,"Compiler report uses another catalog");
+  assert.equal(catalogReport.profiles,count,"Compiler report has another profile count");
+  const packedIds=new Set(profiles.map(fingerprint));
+  assert(Array.isArray(catalogReport.changes?.added) &&
+    catalogReport.changes.added.every(profile=>packedIds.has(fingerprint(profile))),
+    "Compiler report contains an unknown new fingerprint");
+}
+const coverageReference=coverageBaseline ? read(coverageBaseline) : null;
+if (coverageReference) {
+  assert.deepEqual(coverageReference.provenance,provenance,"Coverage baseline uses another upstream reference");
+  assert(!coverageReference.audit_vendor || coverageReference.audit_vendor==="Tuya",
+    "Coverage baseline uses another vendor");
+}
 mkdirSync(output,{recursive:true});
 const work = mkdtempSync(join(tmpdir(),"zhub-parity-"));
 try {
@@ -32,6 +59,22 @@ try {
   execFileSync("cargo",["+nightly-2026-10-16","test","--locked","--bin","zhub","hub::parity::protocol_contracts",
     "--","--ignored","--exact"],{env:{...process.env,ZHUB_DIFFERENTIAL_DIR:work},stdio:"inherit"});
   const nativeProtocol = read(join(work,"protocol.json"));
+  const philips = require(join(upstream,"dist/lib/philips.js"));
+  const ikea = require(join(upstream,"dist/lib/ikea.js"));
+  const tuya = require(join(upstream,"dist/lib/tuya.js"));
+  const registered = new Map();
+  const device = {addCustomCluster(name,definition) { registered.set(name,definition); }};
+  for (const [extend,expected] of [
+    [philips.m.light({colorTemp:{range:[153,500]}}),["manuSpecificPhilips2","manuSpecificPhilips3"]],
+    [philips.m.onOff(),["manuSpecificPhilips2"]],
+  ]) {
+    registered.clear();
+    for (const handler of extend.onEvent ?? []) await handler({type:"start",data:{device,state:{},options:{}}});
+    for (const name of expected) assert(registered.has(name),`Philips startup did not register ${name}`);
+    const native = registered.get("manuSpecificPhilips2");
+    assert.equal(native.ID,nativeProtocol.philips_effect_cluster);
+    assert.equal(native.manufacturerCode,nativeProtocol.philips_manufacturer);
+  }
   const ias = Zcl.Utils.getCluster("ssIasZone");
   const frame = (type,command,data,sequence=0,disableDefaultResponse=false) =>
     Zcl.Frame.create(type,Zcl.Direction.CLIENT_TO_SERVER,disableDefaultResponse,undefined,sequence,command,ias,data,{});
@@ -67,16 +110,40 @@ try {
       if (!mapped) return {error:"No upstream fingerprint match",deviceType};
       const endpointMap = mapped.endpoint?.(adapter) ?? {};
       const exposes = typeof mapped.exposes === "function" ? mapped.exposes(adapter,{}) : mapped.exposes;
-      return {mapped,schema:normalizeExposes(exposes,endpointMap),endpointMap,deviceType,errors:[...new Set(errors)]};
+      return {adapter,mapped,schema:normalizeExposes(exposes,endpointMap),endpointMap,deviceType,errors:[...new Set(errors)]};
     } catch (failure) {
       return {error:failure.message,deviceType};
     }
   }
 
-  const rows = [], cases = {inbound:[],outbound:[],custom_clusters:{},meter_attributes:{}};
+  const otaRows=[];
+  const otaManufacturers={Philips:Zcl.ManufacturerCode.SIGNIFY_NETHERLANDS_B_V,
+    IKEA:Zcl.ManufacturerCode.IKEA_OF_SWEDEN,Innr:Zcl.ManufacturerCode.INNR_LIGHTING_BV};
+  const philipsLight=philips.m.light().toZigbee.find(converter=>converter.key?.includes("effect_speed"));
+  const focus=process.env.ZHUB_PHILIPS_COVERAGE_GROUP;
+  if (focus && (!/^[1-9]\d*$/.test(focus) || !process.env.ZHUB_PHILIPS_COVERAGE_BASELINE))
+    throw new Error("Staged Philips coverage requires a positive gap count and a parity baseline");
+  const prior=focus ? read(process.env.ZHUB_PHILIPS_COVERAGE_BASELINE) : null;
+  if (prior) assert.equal(prior.catalog_version,metadata.version,"Staged baseline uses another catalog");
+  const focusModels=prior && new Set(prior.profiles.filter(row=>row.vendor==="Philips" &&
+    !row.behavior.intentional_extensions.length && row.behavior.untested.length===Number(focus)).map(fingerprint));
+  const registration=philips.m.addManuSpecificPhilips2Cluster().onEvent[0];
+  if (focusModels) assert(focusModels.size>0,`No Philips profiles with ${focus} open directions`);
+  const rows=[], shards=[];
+  const metadataByProfile={custom_clusters:{},meter_attributes:{}};
+  const generatedCounts={inbound:0,outbound:0};
+  let pending={inbound:[],outbound:[],identities:[]};
+  function flushCases() {
+    const path=join(work,`cases-${shards.length}.json`);
+    const {identities,...cases}=pending;
+    writeFileSync(path,JSON.stringify(cases));
+    shards.push({path,identities,inbound:cases.inbound.length,outbound:cases.outbound.length});
+    pending={inbound:[],outbound:[],identities:[]};
+  }
   for (const [index, native] of inventory.entries()) {
     const profile = profiles[index];
     assert.equal(fingerprint(native),fingerprint(profile), "mismatched Rust identity");
+    if (vendor && (profile.vendor ?? "Tuya")!==vendor) continue;
     const router = await resolveDefinition(native,"Router");
     const end = await resolveDefinition(native,"EndDevice");
     const options = [router,end].filter(context=>context.mapped);
@@ -91,10 +158,16 @@ try {
       continue;
     }
     const {mapped,schema,endpointMap,deviceType} = primary;
+    // findByDevice overlays the recognized white label on the base definition.
+    const base=profile.name && mapped.model!==profile.name && mapped.model===alternate.mapped?.model
+      ? await reference.findDefinition(primary.adapter) : undefined;
+    const whiteLabelMatch=base?.model===profile.name && base.whiteLabel?.some(label=>
+      label.model===mapped.model && label.fingerprint?.some(fp=>fp.modelID===native.model &&
+        fp.manufacturerName===native.manufacturer));
     row.reference = {model:mapped.model,vendor:mapped.vendor,device_type:deviceType,endpoint_map:endpointMap};
     row.context_conflict = !alternate.mapped || mapped.model !== alternate.mapped.model ||
       !isDeepStrictEqual(schema.features,alternate.schema.features) || alternate.errors?.length > 0 ||
-      Boolean(profile.name && mapped.model !== profile.name);
+      Boolean(profile.name && mapped.model !== profile.name && !whiteLabelMatch);
     row.dynamic_exposes = typeof mapped.exposes === "function";
     row.resolution_errors = [...new Set([...primary.errors,...(alternate.errors ?? []),...(alternate.error ? [alternate.error] : [])])];
     if (primary.errors.length) continue;
@@ -107,10 +180,24 @@ try {
       const name = Object.keys(endpointMap).find(name => feature.key.endsWith("_"+name));
       if (name && id !== undefined && id !== null) localMap[name] ??= id;
     }
+    if (row.vendor==="Philips") {
+      if (mapped.onEvent) {
+        const raw=await reference.findDefinition(primary.adapter);
+        row.lifecycle_validation=await philipsLifecycle(raw,mapped,registration,primary.adapter,Zcl,nativeProtocol);
+      }
+    }
+    if (native.features.some(feature=>feature.source.kind==="tuya")) {
+      row.tuya_datapoints=true;
+      const binaryContracts=tuyaNumericBinaryContracts(mapped,native,tuya);
+      if (binaryContracts.length) row.tuya_numeric_binary_contracts=binaryContracts;
+      const lifecycle=await tuyaRegistryContract(reference,primary.adapter,mapped,native,tuya);
+      if (lifecycle) row.lifecycle_validation=lifecycle;
+    }
+    if (mapped.ota && (row.vendor==="Tuya" || Object.hasOwn(otaManufacturers,row.vendor))) otaRows.push({row,mapped,native});
     row.exposes = compareExposes(schema,normalizeExposes(native.exposes,localMap,"zhub"));
     const referenceSetup = await captureConfigure(mapped,{...native,deviceType},native.endpoints,Zcl,addCustomCluster,readManufacturerCode,false,profile.features);
     if (Object.keys(referenceSetup.customClusters).length)
-      cases.custom_clusters[fingerprint(native)] = referenceSetup.customClusters;
+      metadataByProfile.custom_clusters[fingerprint(native)] = referenceSetup.customClusters;
     const populatedSetup = await captureConfigure(mapped,{...native,deviceType},native.endpoints,Zcl,addCustomCluster,readManufacturerCode,true,profile.features);
     row.setup = compareSetup(referenceSetup,native.configuration,Zcl);
     const populated = compareSetup(populatedSetup,native.configuration,Zcl);
@@ -130,72 +217,178 @@ try {
       on_event:Boolean(mapped.onEvent),ota:Boolean(mapped.ota),configure:Boolean(mapped.configure),
     };
     if (!populatedSetup.error && Object.keys(populatedSetup.meterAttributes).length) {
-      cases.meter_attributes[fingerprint(native)] = populatedSetup.meterAttributes;
+      metadataByProfile.meter_attributes[fingerprint(native)] = populatedSetup.meterAttributes;
     }
-    const generated = buildCases(native,mapped,schema,deviceType,Zcl,standard);
+    const ikeaLifecycle=await ikeaLifecycleContract(reference,primary.adapter,mapped,ikea,Zcl);
+    if (ikeaLifecycle==="empty_cluster_registration")
+      row.lifecycle_validation={verified:true,scope:ikeaLifecycle};
+    const generated = buildCases(native,mapped,schema,deviceType,Zcl,standard,
+      {philipsLight,ikeaRestore:ikeaLifecycle==="announce",
+        expandPhilips:!focusModels || focusModels.has(fingerprint(native)) || native.model==="Xi InterAct"});
+    if (generated.expandedTuya.length) row.coverage_expansion=generated.expandedTuya;
+    if (row.lifecycle_validation?.scope==="tuya_dp_announce_query") {
+      const endpoint=native.endpoints.find(ep=>ep.in_clusters.includes(0xef00));
+      if (endpoint) generated.outbound.push({model:native.model,manufacturer:native.manufacturer,deviceType,
+        topology:native.endpoints,endpoint:endpoint.id,clusters:endpoint.in_clusters,catalogAudit:true,generated:true,
+        name:`${native.model}/Tuya/deviceAnnounce`,message:{},light:false,tuya_announce:true});
+    }
+    const snapshot=tuyaSnapshotEndpoint(row.setup);
+    const snapshotEndpoint=native.endpoints.find(ep=>ep.id===snapshot && ep.in_clusters.includes(0xef00));
+    if (row.lifecycle_validation?.scope==="tuya_dp_registry_only" && snapshotEndpoint) {
+      for (const scenario of ["cold","missing","complete"]) generated.outbound.push({
+        model:native.model,manufacturer:native.manufacturer,deviceType,topology:native.endpoints,
+        endpoint:snapshotEndpoint.id,clusters:snapshotEndpoint.in_clusters,catalogAudit:true,generated:true,
+        name:`${native.model}/Tuya/initial-state/${scenario}`,message:{},light:false,tuya_snapshot:scenario,
+      });
+    }
+    const count=generated.inbound.length+generated.outbound.length;
+    if (pending.identities.length && pending.inbound.length+pending.outbound.length+count>400_000) flushCases();
+    pending.identities.push(fingerprint(native));
     for (const direction of ["inbound","outbound"]) {
-      for (const fixture of generated[direction]) cases[direction].push(fixture);
+      generatedCounts[direction]+=generated[direction].length;
+      for (const fixture of generated[direction]) pending[direction].push(fixture);
     }
   }
-  const input = join(work,"audit-cases.json");
-  writeFileSync(input,JSON.stringify(cases));
-  console.log(`Compared ${rows.filter(row=>row.exposes).length}/${rows.length} expose schemas. Generated ${cases.inbound.length} inbound and ${cases.outbound.length} outbound cases.`);
-  const differential = fileURLToPath(new URL("./differential.mjs",import.meta.url));
-  const results = join(work,"results");
-  mkdirSync(results);
-  const existing = join(results,"differential.json");
-  // A baseline failure remains fatal to CI, but keep its parity report for diagnosis.
-  let baselineFailed = false;
-  try {
-    execFileSync(process.execPath,[differential,resolve(packagePath),existing,upstreamPath,input],{stdio:"inherit"});
-  } catch (error) {
-    if (error.status !== 1) throw error;
-    baselineFailed = true;
-  }
-  const inbound = read(join(results,"parity-inbound.json"));
-  const outbound = read(join(results,"parity-outbound.json"));
-  assert.equal(inbound.length,cases.inbound.length,"incomplete inbound audit");
-  assert.equal(outbound.length,cases.outbound.length,"incomplete outbound audit");
-  const byInbound = groupByFingerprint([...read(existing),...inbound]);
-  const byOutbound = groupByFingerprint([...read(join(results,"differential-outbound.json")),...outbound]);
-  for (const row of rows)
-    row.behavior = assessBehavior(row,byInbound.get(fingerprint(row)) ?? [],byOutbound.get(fingerprint(row)) ?? []);
-  const tests = [...inbound,...outbound];
+  if (!rows.length) throw new Error(`No catalog profiles for ${vendor}`);
+  if (pending.identities.length || !shards.length) flushCases();
+  const otaReportPath=join(work,"differential-ota.json");
+  const otaDifferential=fileURLToPath(new URL("./differential-ota.mjs",import.meta.url));
+  execFileSync(process.execPath,[otaDifferential,upstreamPath,otaReportPath],{stdio:"inherit"});
+  const otaProtocol=read(otaReportPath);
+  const protocolVerified=otaProtocol.version===provenance.herdsman && otaProtocol.results.length>0 &&
+    otaProtocol.results.every(test=>test.passed===true);
+  const protocolByVendor=Object.fromEntries([["Philips","Signify Hue"],["IKEA","IKEA"],["Innr","Innr"],["Tuya","Tuya soil"]]
+    .map(([vendor,label])=>[vendor,protocolVerified && otaProtocol.results.some(test=>test.name===`${label} block size and payload`)]));
+  await compareOtaPolicies(otaRows,work,require(join(dirname(require.resolve("zigbee-herdsman")),"controller/model/device.js")).Device,
+    protocolByVendor,otaManufacturers);
   const classify = test => {
     if (test.status === "matched") return "strict_match";
     if (test.status === "matched_rejection") return "both_rejected";
     if (test.status === "intentional_extension") return "intentional_extension";
+    if (test.functional_equivalence) return "functional_equivalence";
     const diagnosis = test.diagnosis?.category;
-    if (["reference_color_sync_error","reference_publishes_invalid_zcl_sentinel","reference_rejects_raw_enum"].includes(diagnosis))
+    if (diagnosis === "reference_color_sync_error" && test.temperature_domain === "reported_mired")
+      return "unverified";
+    if (["reference_color_sync_error","reference_publishes_invalid_zcl_sentinel","reference_publishes_out_of_range_battery","reference_rejects_raw_enum","reference_transmits_reserved_color_transition",
+        "reference_transmits_invalid_rgb"].includes(diagnosis))
       return "invalid_input";
     if (diagnosis === "reference_color_sync_error_after_transmit" || diagnosis === "reference_advertises_get_without_converter")
       return "upstream_bug";
     return test.status === "different" ? "actual_mismatch" : "unverified";
   };
-  const categories = Object.fromEntries(Object.entries(Object.groupBy(tests,classify)).map(([key,rows])=>[key,rows.length]));
-  const functionalColor = Object.groupBy(inbound.filter(test=>test.functional_validation),test=>test.functional_validation);
-  const report = {report_version:1,catalog_version:metadata.version,provenance,
-    functional_color:Object.fromEntries(Object.entries(functionalColor).map(([key, tests])=>[key,tests.length])),
-    strict_color_reference_exceptions:inbound.filter(test=>test.diagnosis?.category==="reference_color_sync_error").length,
-    case_totals:{inbound:inbound.length,outbound:outbound.length,
-      matched:tests.filter(test=>test.status==="matched").length,
-      matched_rejection:tests.filter(test=>test.status==="matched_rejection").length,
-      intentional_extension:tests.filter(test=>test.status==="intentional_extension").length,different:tests.filter(test=>test.status==="different").length,
-      unverified:tests.filter(test=>test.status==="unverified").length},
-    categories, protocol_contracts:nativeProtocol, diagnoses:Object.fromEntries(Object.entries(Object.groupBy(tests.filter(test=>test.diagnosis),test=>test.diagnosis.category))
-      .map(([category,cases])=>[category,cases.length])),
+  console.log(`Compared ${rows.filter(row=>row.exposes).length}/${rows.length} expose schemas. Generated ${generatedCounts.inbound} inbound and ${generatedCounts.outbound} outbound cases.`);
+  const differential=fileURLToPath(new URL("./differential.mjs",import.meta.url));
+  const results=join(work,"results");
+  const directions=["inbound","outbound"];
+  const destinations=directions.map(direction=>join(output,`parity-${direction}.json`));
+  const totals={inbound:0,outbound:0,matched:0,matched_rejection:0,intentional_extension:0,different:0,unverified:0};
+  const categories={}, diagnoses={}, functionalColor={}, temperatureScenarios=new Map(),powerState={},startup={};
+  let strictColorExceptions=0;
+  const bump=(counts,key)=>{counts[key]=(counts[key]??0)+1;};
+  const rowsByIdentity=new Map(rows.map(row=>[fingerprint(row),row]));
+  for (const target of destinations) writeFileSync(target,"[");
+  let baselineFailed=false;
+  let regression={};
+  for (const [index,shard] of shards.entries()) {
+    const directory=index===0 ? results : join(work,`results-${index}`);
+    mkdirSync(directory,{recursive:true});
+    const input=join(work,"audit-cases.json");
+    writeFileSync(input,JSON.stringify({...read(shard.path),...metadataByProfile}));
+    rmSync(shard.path);
+    const existing=join(directory,"differential.json");
+    try {
+      execFileSync(process.execPath,[differential,resolve(packagePath),existing,upstreamPath,input],{stdio:"inherit"});
+    } catch (error) {
+      if (error.status!==1) throw error;
+      baselineFailed=true;
+    }
+    if (index===0) regression={
+      inbound:groupByFingerprint(read(existing)),
+      outbound:groupByFingerprint(read(join(results,"differential-outbound.json"))),
+    };
+    const current={};
+    for (const [n,direction] of directions.entries()) {
+      const bytes=readFileSync(join(directory,`parity-${direction}.json`));
+      const part=JSON.parse(bytes);
+      assert.equal(part.length,shard[direction],`Incomplete ${direction} shard ${index+1}`);
+      current[direction]=groupByFingerprint(part);
+      if (part.length) {
+        if (totals[direction]) appendFileSync(destinations[n],",");
+        appendFileSync(destinations[n],bytes.subarray(1,bytes.lastIndexOf(93)));
+      }
+      totals[direction]+=part.length;
+      for (const test of part) {
+        bump(totals,test.status);
+        bump(categories,classify(test));
+        if (test.diagnosis) bump(diagnoses,test.diagnosis.category);
+        if (test.functional_validation) bump(functionalColor,test.functional_validation);
+        if (direction==="inbound" && test.diagnosis?.category==="reference_color_sync_error") strictColorExceptions++;
+        if (test.temperature_domain) {
+          const domain=test.temperature_domain;
+          const counts=temperatureScenarios.get(domain)??{domain,total:0,matched:0,different:0,unverified:0};
+          counts.total++;
+          bump(counts,test.status);
+          temperatureScenarios.set(domain,counts);
+        }
+        if (test.domain==="uint8_complete" && test.feature==="power_on_behavior" &&
+            rowsByIdentity.get(fingerprint(test))?.vendor==="Philips") bump(powerState,test.status);
+        if (test.domain==="philips_startup") bump(startup,test.status);
+      }
+    }
+    // Keep a profile together across both directions, including stateful case sequences.
+    for (const key of shard.identities) {
+      const row=rowsByIdentity.get(key);
+      const outbound=[...(regression.outbound.get(key)??[]),...(current.outbound.get(key)??[])];
+      const lifecycle=ikeaLifecycleResult(outbound);
+      if (lifecycle) row.lifecycle_validation=lifecycle;
+      if (row.lifecycle_validation?.scope==="tuya_dp_announce_query") {
+        const test=outbound.find(test=>test.tuya_announce===true);
+        const frame=test?.actual?.frames?.[0];
+        row.lifecycle_validation.verified=test?.status==="matched" && test.actual.frames.length===1 &&
+          frame.endpoint===test.endpoint && frame.cluster===0xef00 && frame.command===3 &&
+          frame.frame_type===1 && frame.manufacturer===null && frame.payload.length===0;
+        if (test) row.lifecycle_validation.announce={status:test.status,expected:test.expected,actual:test.actual};
+      }
+      row.behavior=assessBehavior(row,[...(regression.inbound.get(key)??[]),...(current.inbound.get(key)??[])],outbound);
+    }
+    if (index>0) rmSync(directory,{recursive:true,force:true});
+  }
+  for (const target of destinations) appendFileSync(target,"]\n");
+  for (const direction of directions) assert.equal(totals[direction],generatedCounts[direction],`Incomplete ${direction} audit`);
+  for (const row of rows) if (!row.behavior) {
+    const key=fingerprint(row);
+    row.behavior=assessBehavior(row,regression.inbound.get(key)??[],regression.outbound.get(key)??[]);
+  }
+  for (const row of rows) for (const gap of row.coverage_expansion ?? []) {
+    gap.result=row.behavior.coverage.find(feature=>feature.id===gap.property)?.directions[gap.direction] ??
+      {status:"untested"};
+  }
+  const report={philips_power:{state:powerState,startup},report_version:1,catalog_version:metadata.version,provenance,
+    catalog_profile_count:count,...(vendor && {audit_vendor:vendor}),
+    temperature_scenarios:[...temperatureScenarios.values()],functional_color:functionalColor,
+    strict_color_reference_exceptions:strictColorExceptions,case_totals:totals,
+    categories,ota_protocol:otaProtocol,protocol_contracts:nativeProtocol,diagnoses,
     summary:summarize(rows),profiles:rows,limitations:[
       "Synthetic endpoints are inferred from the selected Zhub profile. Actual endpoint descriptors and firmware variants were not read.",
       "Configure matches compare captured operations, not radio timing or verified hardware effects.",
       "Existing regression fixtures remain the catalog-release gate. New parity findings are reported without dropping profiles.",
       "No physical devices were tested.",
     ]};
-  for (const file of ["differential.json","differential-outbound.json","coverage.json","parity-inbound.json","parity-outbound.json"])
+  if (catalogReport) report.new_tuya_profiles=describeNewTuyaProfiles(rows,catalogReport.changes.added);
+  if (coverageReference) {
+    report.coverage_comparison=compareExpandedCoverage(coverageReference,report,"Tuya");
+    report.newly_fully_supported=report.coverage_comparison.gained;
+  }
+  for (const file of ["differential.json","differential-outbound.json","coverage.json"])
     copyFileSync(join(results,file),join(output,file));
   writeFileSync(join(output,"parity.json"),JSON.stringify(report)+"\n");
   writeFileSync(join(output,"parity.md"),markdown(report));
+  const gaps=converterGaps(report,vendor);
+  gaps.other_brands=Object.fromEntries((vendor ? [] : ["IKEA","Innr","Tuya"]).map(brand=>[brand,converterGaps(report,brand)]));
+  writeFileSync(join(output,"converter-gaps.json"),JSON.stringify(gaps,null,2)+"\n");
+  writeFileSync(join(output,"converter-gaps.md"),[gaps,...Object.values(gaps.other_brands)].map(converterGapMarkdown).join("\n"));
   console.log(`${report.summary.matched_features}/${report.summary.expected_features} Exposes fields match. ${report.summary.fully_supported} profiles satisfy all validation criteria.`);
-  if (baselineFailed) process.exitCode = 1;
+  if (baselineFailed || report.coverage_comparison?.lost.length) process.exitCode = 1;
 } finally {
   rmSync(work,{recursive:true,force:true});
 }

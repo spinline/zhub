@@ -294,11 +294,18 @@ async function runReference(fixture, options = {}) {
   reference.clearGlobalStore();
   if (fixture.color_sync != null) options = {color_sync:fixture.color_sync,...options};
   const attributes = fixture.series ? (seriesAttrs.get(fixture.series) ?? {}) : {};
-  const cachedMeter = fixture.meter_case ? audit.meter_attributes?.[fingerprint(fixture)] : undefined;
+  // Static scale factors are also saved by configure() in Herdsman's
+  // endpoint cache. Restore them for electrical reports on fixed profiles.
+  const cachedMeter = fixture.meter_case || fixture.catalogAudit && [0x0702,0x0b04].includes(fixture.cluster)
+    ? audit.meter_attributes?.[fingerprint(fixture)] : undefined;
   const hooks = {getClusterAttributeValue(cluster,key) {
     if (fixture.color_range && (cluster === "lightingColorCtrl" || cluster === 0x0300)) {
       if (key === "colorTempPhysicalMin") return fixture.color_range[0];
       if (key === "colorTempPhysicalMax") return fixture.color_range[1];
+    }
+    if (fixture.meter_override) {
+      const definition=Zcl.Utils.getCluster(cluster);
+      if (definition.ID===fixture.cluster) return fixture.meter_override[definition.attributes[key]?.ID];
     }
     if (cachedMeter || fixture.meter_factors) {
       const definition = Zcl.Utils.getCluster(cluster);
@@ -369,7 +376,7 @@ async function runReference(fixture, options = {}) {
       }
       Object.assign(state,value);
     };
-    publish(await item.convert(mapped, msg, publish, options, { device, state: colorModels.has(fixture.model) ? {...state} : {}, mapped }));
+    publish(await item.convert(mapped, msg, publish, options, { device, state: colorModels.has(fixture.model) || fixture.series && fixture.color_sync != null ? {...state} : {}, mapped }));
   }
   if (fixture.catalogAudit) fixture.property_producers = producers;
   if (type === "commandMcuVersionResponse") {
@@ -679,6 +686,26 @@ async function outboundReference(fixture) {
     mapped = await reference.findByDevice(device);
   }
   if (!mapped) throw new Error(`Missing outbound Zigbee2MQTT definition: ${fixture.model}`);
+  if (fixture.tuya_snapshot) {
+    // The resolved Configure run has no query. Serialize the independent
+    // wire contract separately so this frame never becomes a strict match.
+    if (fixture.tuya_snapshot!=="complete") await endpoint.command("manuSpecificTuya","dataQuery",{});
+    return {frames:[],snapshot_contract:frames};
+  }
+  if (fixture.tuya_announce) {
+    await mapped.onEvent({type:"deviceAnnounce",data:{device,state:{},options:{}}});
+    return {frames};
+  }
+  if (fixture.ikea_restore) {
+    const {reports,reference_state}=fixture.ikea_restore;
+    for (const endpoint of device.endpoints) endpoint.configuredReportings=reports.filter(report=>report.endpoint===endpoint.ID).map(report=>({
+      cluster:clusterDefinition(report.cluster),attribute:{name:report.attribute},
+      minimumReportInterval:report.minimum_report_interval,maximumReportInterval:report.maximum_report_interval,
+      reportableChange:report.reportable_change,
+    }));
+    await mapped.onEvent({type:"deviceAnnounce",data:{device,state:reference_state,options:{}}});
+    return {frames};
+  }
   if (fixture.reporting) {
     if (!mapped.configure) throw new Error("Missing Zigbee2MQTT reporting setup");
     await mapped.configure(device,{ID:1},mapped);
@@ -793,6 +820,10 @@ try {
         !Object.hasOwn(actual,"illuminance") && Number.isFinite(expected?.illuminance)) {
       diagnosis = {category:"reference_publishes_invalid_zcl_sentinel"};
     }
+    if (!matched && !error && fixture.domain==="zcl_battery_percent" && fixture.input>200 && fixture.input<255 &&
+        Object.keys(actual).length===0 && Object.keys(expected ?? {}).length===1 && expected.battery===fixture.input/2) {
+      diagnosis = {category:"reference_publishes_out_of_range_battery"};
+    }
     const {topology, reference_ieee, ...details} = fixture;
     (fixture.catalogAudit ? auditIncoming : comparisons).push({ ...details, expected:expected ?? null, actual, matched,
       status:error ? "unverified" : matched ? "matched" : "different",
@@ -819,6 +850,10 @@ try {
     const explicitRejection = matched && actual.rejected === true && expected?.rejected === true &&
       !actual.frames.length && !expected.frames?.length;
     let extension;
+    if (fixture.tuya_snapshot && !matched && !actual.rejected && expected?.snapshot_contract?.length===1 &&
+        isDeepStrictEqual(actual.frames,expected.snapshot_contract)) {
+      extension={category:"tuya_read_only_initial_snapshot",validated_frames:expected.snapshot_contract};
+    }
     if (fixture.catalogAudit && !matched && !expected?.rejected && expected?.frames?.length === 0 &&
         fixture.initial_gradient && Object.keys(fixture.message).length === 1) {
       const styles = {linear:0,scattered:2,mirrored:4};
@@ -833,13 +868,47 @@ try {
         }
       }
     }
+    const verifiedDefaultRestore=(fixture.ikea_restore?.variant==="defaults" || fixture.tuya_snapshot==="complete") && matched &&
+      !actual.rejected && !expected?.rejected && !actual.frames.length && expected?.frames?.length===0;
     const status = fixture.mock_error || !expected ? "unverified" : extension ? "intentional_extension" :
       explicitRejection ? "matched_rejection" :
-      matched && !expected.frames?.length ? "unverified" : matched ? "matched" : "different";
+      matched && !expected.frames?.length && !verifiedDefaultRestore ? "unverified" : matched ? "matched" : "different";
     if (fixture.mock_error) reason = fixture.mock_error;
     else if (fixture.catalogAudit && status === "different") reason = "Different Zigbee command sequence";
-    if (extension) reason = "Reference sends no command; cached colors re-encoded with independently verified Philips2 payload";
+    if (extension) reason = extension.category==="tuya_read_only_initial_snapshot"
+      ? "Configure sends no query; the emitted read-only query matches the independent ZCL serializer"
+      : "Reference sends no command; cached colors re-encoded with independently verified Philips2 payload";
+    let equivalence;
+    if (status==="different" && fixture.capture_mqtt && fixture.gradient_case==="native-effect" &&
+        !actual.rejected && !expected?.rejected && actual.frames.length===2 && expected?.frames?.length===2 &&
+        [...actual.frames,...expected.frames].every(frame=>frame.endpoint===fixture.endpoint &&
+          frame.frame_type===1 && frame.cluster===0xfc03 && frame.command===0 &&
+          frame.manufacturer===Zcl.ManufacturerCode.SIGNIFY_NETHERLANDS_B_V)) {
+      const [localParams,localEffect]=actual.frames.map(frame=>Buffer.from(frame.payload));
+      const [referenceEffect,referenceParams]=expected.frames.map(frame=>Buffer.from(frame.payload));
+      if (localParams.length===4 && localParams.readUInt16LE()===0x40 &&
+          localEffect.length===5 && localEffect.readUInt16LE()===0xa1 &&
+          localEffect.equals(referenceEffect) && referenceParams.length===5 && referenceParams.readUInt16LE()===0xc0) {
+        const local=philips.DecodeManuSpecificPhilips2(localParams);
+        const ref=philips.DecodeManuSpecificPhilips2(referenceParams);
+        const effect=philips.DecodeManuSpecificPhilips2(referenceEffect);
+        if (effect.onOff===true && ref.effectSpeed===effect.effectSpeed &&
+            isDeepStrictEqual(local.gradientParams,ref.gradientParams)) {
+          equivalence={category:"philips2_disjoint_effect_and_gradient_params",
+            effect,gradient_parameters:local.gradientParams};
+        }
+      }
+    }
     let diagnosis;
+    if (status==="different" && fixture.catalogAudit && actual.rejected && !actual.frames.length &&
+        expected?.frames?.some(frame=>frame.cluster===0x0300)) {
+      if ((fixture.color_case?.endsWith("reserved-transition") || fixture.ikea_via_color) &&
+          fixture.message.transition===6553.5 &&
+          actual.reason==="color transition outside its range")
+        diagnosis={category:"reference_transmits_reserved_color_transition"};
+      if (fixture.color_case==="rgb-invalid" && actual.reason==="expected a six-digit RGB color")
+        diagnosis={category:"reference_transmits_invalid_rgb"};
+    }
     if (explicitRejection && Object.values(fixture.message).includes("TOGGLE") && expected.reason?.includes("Key 'TOGGLE' not found in: [ON, OFF]")) {
       diagnosis = {category:"reference_advertises_but_rejects_toggle"};
     } else if (fixture.read_key && !expected && reason?.startsWith("No GET converter")) {
@@ -849,7 +918,7 @@ try {
       diagnosis = {category:"reference_color_sync_error_after_transmit"};
     }
     (fixture.catalogAudit ? auditOutgoing : outgoing).push({...details,expected:expected ?? null,actual,matched,status,reason,
-      ...(extension && {extension}), ...(diagnosis && {diagnosis})});
+      ...(extension && {extension}), ...(equivalence && {functional_equivalence:equivalence}), ...(diagnosis && {diagnosis})});
     if (!matched && !fixture.catalogAudit) console.error(fixture.name,{reason,zigbee2mqtt:expected,zhub:actual});
   }
   if (auditPath) {

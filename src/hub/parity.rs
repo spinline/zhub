@@ -35,6 +35,7 @@ fn inventory(device: &Device, features: &[Feature]) -> Vec<Json> {
             Source::Tuya { dp, dp_type, ref conv } => json!({
                 "kind": "tuya", "endpoint": tuya_endpoint(device), "dp": dp, "dp_type": dp_type,
                 "text": matches!(conv, devices::Conv::Text),
+                "binary_on": match conv { devices::Conv::Bool { on, .. } => Some(*on), _ => None },
             }),
             Source::RemoteOnOff(_) => json!({"kind":"remote_on_off"}),
             Source::Command(command @ (devices::Command::Identify | devices::Command::StandardEffect |
@@ -174,8 +175,20 @@ fn catalog_inventory() -> Result<()> {
             offline: false,
             device,
         };
+        let mut ota_device = view.device.clone();
+        let no_client_rejected = Hub::ota_route_for_test(&ota_device).is_none();
+        let ota_client = endpoint(&mut ota_device, 240);
+        ota_client.in_clusters.push(cluster::OTA);
+        let server_only_rejected = Hub::ota_route_for_test(&ota_device).is_none();
+        endpoint(&mut ota_device, 240).out_clusters.push(cluster::OTA);
+        let ota_route = Hub::ota_route_for_test(&ota_device);
         rows.push(json!({
+            "ota_route":{"client_endpoint":ota_route,"missing_client_rejected":no_client_rejected,
+                "server_only_rejected":server_only_rejected},
             "model":view.device.model,"manufacturer":view.device.manufacturer,"source":view.definition.as_ref().unwrap().source,
+            "allows_ota":devices::catalog::allows_ota(&view.device),
+            "tuya_query_on_announce":devices::catalog::query_on_announce(&view.device),
+            "ikea_via_color":devices::catalog::ikea_via_color(&view.device),
             "endpoints":view.device.endpoints,"exposes":crate::mqtt::exposes(&view),
             "features":feature_sources,"configuration":configuration,
         }));
@@ -191,7 +204,19 @@ fn protocol_contracts() -> Result<()> {
     let values: Vec<_> = [0, 1, 153, 250, 500, 0xfeff, 0xff00, 0xffff]
         .into_iter().map(|raw| json!([raw, crate::light_color::valid_reported_color_temp(raw)])).collect();
     let directory = PathBuf::from(std::env::var("ZHUB_DIFFERENTIAL_DIR")?);
+    let sign = Some(crate::devices::philips::SIGNIFY);
+    let effect = crate::devices::philips::effect_frames("stop_hue_effect")?.remove(0);
+    let hue_commands: Vec<_> = [1, 2, 3, 4, 7].into_iter().map(|command|
+        zcl::manufacturer_frame(1, sign, 7, command, &[0x5a, 0x81])).collect();
     let data = json!({
+        "hue_multi": zcl::manufacturer_frame(1, effect.manufacturer, 7, effect.command, &effect.payload),
+        "hue_multi_payload": effect.payload,
+        "hue_raw_commands": hue_commands,
+        "hue_state_read": zcl::manufacturer_frame(0, sign, 7, 0, &zcl::read_attributes_payload(&[2])),
+        "hue_state_write": zcl::manufacturer_frame(0, sign, 7, 2, &zcl::write_attribute_payload(2, 0x41, &[2, 0x5a, 0x81])),
+
+        "philips_effect_cluster": crate::devices::philips::HUE_EFFECT_CLUSTER,
+        "philips_manufacturer": crate::devices::philips::SIGNIFY,
         "ias_read": zcl::read_attributes_payload(IAS_ENROLLMENT_ATTRIBUTES),
         "ias_write": ias_cie_write(&address),
         "ias_response": ias_enroll_frame(14, 23),

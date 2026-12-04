@@ -1022,6 +1022,29 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "invoked by the per-profile OTA parity audit"]
+    fn parity_image_selection() -> Result<()> {
+        let dir = PathBuf::from(std::env::var("ZHUB_DIFFERENTIAL_DIR")?);
+        #[derive(Deserialize)]
+        struct Case {
+            model: String,
+            manufacturer: Option<String>,
+            query: Query,
+        }
+        let input: Vec<Case> = serde_json::from_reader(File::open(dir.join("ota-queries.json"))?)?;
+        let index = std::fs::read(dir.join("ota-index.json"))?;
+        let mut selected = Vec::with_capacity(input.len());
+        for case in input {
+            let candidate = Select {
+                query: case.query, model: Some(&case.model), manufacturer: case.manufacturer.as_deref(),
+            }.deserialize(&mut serde_json::Deserializer::from_slice(&index))?;
+            selected.push(candidate.map(|candidate| candidate.identity()));
+        }
+        serde_json::to_writer(File::create(dir.join("ota-selected.json"))?, &selected)?;
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "invoked by differential-ota.mjs"]
     fn differential_ota_fixtures() -> Result<()> {
         use serde_json::json;
@@ -1096,7 +1119,10 @@ mod tests {
         let mut vendors = Vec::new();
         for (manufacturer, image_type, label) in [
             (4299, 1, "Philips"),
+            (0x100b, 0x0114, "Signify Hue"),
             (4476, 1, "IKEA"),
+            (4454, 1, "Innr"),
+            (4417, 54179, "Tuya soil"),
             (4742, 1, "SONOFF standard"),
             (4742, 8199, "SONOFF image 8199"),
             (4474, 1, "Insta"),

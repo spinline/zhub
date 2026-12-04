@@ -343,7 +343,7 @@ pub const BATTERY: Feature = Feature::new(
     "Battery",
     numeric("%", None, None, None),
     Place::Card,
-    attr(cluster::POWER_CONFIG, 0x0021, types::UINT8, Conv::BatteryHalfPercent, Write::No, report(3600, 21600, 2)),
+    attr(cluster::POWER_CONFIG, 0x0021, types::UINT8, Conv::BatteryZclPercentage, Write::No, report(3600, 21600, 2)),
 )
 .describe("Remaining battery in %, can take up to 24 hours before reported");
 

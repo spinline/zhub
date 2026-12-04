@@ -75,6 +75,7 @@ impl Transition {
 
 pub(crate) fn color_temperature_payload(mired: f64, transition: u16) -> anyhow::Result<Vec<u8>> {
     use anyhow::Context;
+    anyhow::ensure!(transition != u16::MAX, "color transition outside its range");
     let (x, y) = crate::light_color::temperature_xy(mired)
         .context("temperature outside the XY conversion table")?;
     let mut payload = Vec::with_capacity(8);
@@ -142,6 +143,14 @@ mod tests {
         assert!(!move_level.needs_stop(memory, now));
         assert!(!brightness.needs_stop(memory, now + Duration::from_secs(6)));
         assert!(brightness.after_success(now).is_none());
+    }
+
+    #[test]
+    fn xy_temperature_rejects_the_reserved_transition() {
+        let payload = color_temperature_payload(300.0, u16::MAX - 1).unwrap();
+        assert_eq!(payload[4..6], [0xfe, 0xff]);
+        assert!(color_temperature_payload(300.0, u16::MAX).is_err());
+        assert!(convert_temperature_command(&[0x2c, 1, 0xff, 0xff, 0, 0]).is_err());
     }
 
     #[test]

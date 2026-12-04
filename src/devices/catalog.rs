@@ -15,7 +15,7 @@ use serde::Deserialize;
 use super::{Card, Conv, Definition, Feature, Kind, Place, Report, Source, TimeBase, Write, Shared, EnumLabels};
 use crate::store::Device;
 use crate::tuya::dp_type;
-use crate::zcl::types;
+use crate::zcl::{cluster, types};
 
 const BUNDLED: &str = include_str!("../../profiles/default.json");
 const PHILIPS: &str = include_str!("../../profiles/philips.json");
@@ -669,6 +669,16 @@ impl Field {
                 conv,
             },
         };
+        // Older generated catalogs expressed BatteryPercentageRemaining as a
+        // numeric divisor. Keep those profiles on the standard ZCL decoder too.
+        let standard_battery = self.key == "battery"
+            && !self.writable
+            && self.zcl.as_ref().is_some_and(|zcl| {
+                zcl.cluster == cluster::POWER_CONFIG
+                    && zcl.attribute == 0x0021
+                    && zcl.data_type == types::UINT8
+                    && zcl.manufacturer.is_none()
+            });
         let (kind, source) = match &self.kind {
             FieldKind::Number {
                 unit,
@@ -690,9 +700,10 @@ impl Field {
                 },
                 source(
                     dp_type::VALUE,
-                    Conv::Number {
-                        divisor: *divisor,
-                        invalid: *invalid,
+                    if standard_battery && *divisor == 2.0 && invalid.is_none_or(|raw| raw == 0xff) {
+                        Conv::BatteryZclPercentage
+                    } else {
+                        Conv::Number { divisor: *divisor, invalid: *invalid }
                     },
                 ),
             ),
@@ -737,7 +748,11 @@ impl Field {
             FieldKind::Text => (Kind::Text, source(dp_type::STRING, Conv::Text)),
             FieldKind::BatteryHalfPercent => (
                 super::common::numeric("%", None, None, None),
-                source(dp_type::VALUE, Conv::BatteryHalfPercent),
+                source(dp_type::VALUE, if standard_battery {
+                    Conv::BatteryZclPercentage
+                } else {
+                    Conv::BatteryHalfPercent
+                }),
             ),
             FieldKind::Bit { bit } => (
                 Kind::Binary,
@@ -1422,6 +1437,33 @@ mod tests {
         assert!(serde_json::from_value::<Profile>(input.clone()).unwrap().validate().is_err());
         input["extends"][0]["color_temp"]["min"] = json!(600);
         assert!(serde_json::from_value::<Profile>(input).unwrap().validate().is_err());
+    }
+
+    #[test]
+    fn existing_numeric_battery_profiles_enforce_zcl_percentage_range() {
+        let input = json!({
+            "key": "battery",
+            "label": "Battery",
+            "place": "diagnostic",
+            "kind": {"type":"number","unit":"%","divisor":2,"invalid":255,"min":0,"max":100},
+            "zcl": {"cluster":1,"attribute":33,"data_type":32}
+        });
+        let field: Field = serde_json::from_value(input.clone()).unwrap();
+        field.validate().unwrap();
+        let Source::Attr { conv, .. } = field.compile().source else {
+            panic!("expected a ZCL attribute");
+        };
+        assert_eq!(conv.decode_int(69), Some(json!(34.5)));
+        assert_eq!(conv.decode_int(200), Some(json!(100)));
+        assert_eq!(conv.decode_int(201), None);
+
+        let mut private = input;
+        private["zcl"]["manufacturer"] = json!(0x1234);
+        let field: Field = serde_json::from_value(private).unwrap();
+        let Source::Attr { conv, .. } = field.compile().source else {
+            panic!("expected a manufacturer-specific attribute");
+        };
+        assert!(matches!(conv, Conv::Number { .. }));
     }
 
     fn packed_fixture(profile: &serde_json::Value, version: &str) -> Vec<u8> {

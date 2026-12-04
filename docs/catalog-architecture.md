@@ -312,3 +312,31 @@ successful translation. **Fully Supported** is reserved for profiles that
 meet the separate Exposes and converter criteria. The established differential
 fixtures continue to gate releases. New audit mismatches remain in the report
 so existing profiles can keep shipping while gaps are fixed.
+
+### Automatic Tuya coverage for every catalog build
+
+The normal audit, including the catalog workflow, automatically generates
+SET cases for eligible numeric Tuya datapoints on every fingerprint that uses
+them, including newly added profiles under other brand names. Each case
+exercises Zhub and the pinned upstream converter with the fingerprint's
+endpoint and datapoint. The normal GET, SET and STATE checks, plus Configure,
+OTA and lifecycle requirements, continue to apply.
+
+The exhaustive SET generator is limited to 100,001 values per feature and
+350,000 extra values per profile. Unexpanded grids are reported with a reason.
+The catalog workflow supplies the compiler report via `--catalog-report` to
+list newly added Tuya fingerprints with their validation results and blockers,
+including when the upstream revision changed.
+The audit does not treat samples as full coverage.
+
+Use `--vendor Tuya` for a Tuya-only audit. An optional `--coverage-baseline`
+from the same upstream build compares support across catalog versions. It
+does not influence which cases are generated. New fingerprints have their own
+results and remaining blockers. The comparison fails if any previously Fully
+Supported Tuya fingerprint regresses or disappears.
+
+```sh
+node tools/z2m-compiler/parity.mjs catalog-artifacts/device-catalog.zpc \
+  /path/to/zigbee-herdsman-converters tuya-expanded \
+  --vendor Tuya --coverage-baseline previous-artifacts/parity.json
+```

@@ -77,7 +77,8 @@ jobs:
           (cd catalog-artifacts && sha256sum -c device-catalog.zpc.sha256)
           cargo +nightly-2026-10-16 run --locked -- --catalog-validate catalog-artifacts/device-catalog.zpc
           node tools/z2m-compiler/prepare-reference.mjs "$RUNNER_TEMP/herdsman"
-          node tools/z2m-compiler/parity.mjs catalog-artifacts/device-catalog.zpc "$RUNNER_TEMP/herdsman" catalog-artifacts
+          node tools/z2m-compiler/parity.mjs catalog-artifacts/device-catalog.zpc "$RUNNER_TEMP/herdsman" catalog-artifacts \
+            --catalog-report catalog-artifacts/report.json
           node tools/z2m-compiler/differential-ota.mjs "$RUNNER_TEMP/herdsman" catalog-artifacts/differential-ota.json
           jq -e '.changes.removed == []' catalog-artifacts/report.json >/dev/null
       - if: always() && steps.upstream.outputs.build == 'true'
@@ -108,4 +109,4 @@ jobs:
           jq -c '{version:.metadata.version, compatibility:.metadata.compatibility, added:(.changes.added|length), changed:(.changes.changed|length), removed:(.changes.removed|length)}' report.json > release-notes.json
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
             --title "Device catalog $TAG" --notes-file release-notes.json \
-            device-catalog.zpc device-catalog.zpc.sha256 catalog.json report.json differential.json differential-outbound.json differential-ota.json coverage.json parity.json parity.md parity-inbound.json parity-outbound.json LICENSE.upstream
+            device-catalog.zpc device-catalog.zpc.sha256 catalog.json report.json differential.json differential-outbound.json differential-ota.json coverage.json parity.json parity.md converter-gaps.json converter-gaps.md parity-inbound.json parity-outbound.json LICENSE.upstream

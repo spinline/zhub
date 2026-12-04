@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { importProfiles, inventory } from "./import.mjs";
+import { convertTuyaDefinition, importProfiles, inventory, ts } from "./import.mjs";
 
 const fixture = `
 const supported = {
@@ -14,6 +14,27 @@ const supported = {
 };
 `;
 const empty = { version: 1, profiles: [] };
+
+test("accepts literal definition metadata while keeping datapoint routing fingerprint-specific", () => {
+  const source = fixture.replace("  description", '  zigbeeModel: ["old_alias"],\n  version: "0.0.1",\n  description');
+  assert.deepEqual(importProfiles(source, empty, ["_TZE_example"]), importProfiles(fixture, empty, ["_TZE_example"]));
+  const parse = text => ts.createSourceFile("device.ts", text, ts.ScriptTarget.Latest, true)
+    .statements[0].declarationList.declarations[0].initializer;
+  assert.throws(() => convertTuyaDefinition(parse(source), undefined, "old_alias"), /requires an exact fingerprint/);
+  assert.throws(() => convertTuyaDefinition(parse(source.replace('"0.0.1"', "currentVersion")), "_TZE_example", "TS0601"),
+    /dynamic Tuya definition version/);
+});
+
+test("specializes an announce predicate for each exact manufacturer", () => {
+  const source=fixture.replace('["_TZE_example"]','["_TZE_example", "_TZE_no_query"]')
+    .replace("queryOnDeviceAnnounce: true",
+      'queryOnDeviceAnnounce: (device) => device.manufacturerName !== "_TZE_no_query"');
+  const {profiles}=importProfiles(source,empty,["_TZE_example","_TZE_no_query"]);
+  assert.equal(profiles[0].query_on_announce,true);
+  assert.equal(profiles[1].query_on_announce,undefined);
+  assert.throws(()=>importProfiles(source.replace("device.manufacturerName","device.softwareBuildID"),
+    empty,["_TZE_no_query"]),/unsupported Tuya announce predicate/);
+});
 
 test("imports only the requested fingerprint and preserves the base catalog", () => {
   const base = { version: 1, profiles: [{ model: "TS0601", manufacturer: "_TZE_other" }] };
@@ -174,4 +195,23 @@ test("preserves literal, sparse Tuya enum wire values and rejects mixed encoding
     type: "enum", wire: "enum", options: [{raw:7,value:"celsius"},{raw:99,value:"fahrenheit"}],
   });
   assert.throws(() => importProfiles(input.replace("tuya.enum(99)", "99"), empty, ["_TZE_example"]), /mixed lookup wire types/);
+});
+
+test("imports read-only Tuya motion flags and signed accelerometer metadata", () => {
+  const source=fixture.replace("e.temperature(), tuya.exposes.temperatureUnit()", `
+    e.vibration(),
+    e.tilt(),
+    e.numeric("x", ea.STATE).withLabel("Accel. X Component").withValueMin(-128).withValueMax(127).withValueStep(1)
+  `).replace('[1, "temperature", tuya.valueConverter.divideBy10], [9, "temperature_unit", tuya.valueConverter.temperatureUnitEnum]',
+    '[1, "vibration", tuya.valueConverter.trueFalseEnum1], [7, "tilt", tuya.valueConverter.trueFalseEnum1], [101, "x", tuya.valueConverter.twosComplement8Bit]');
+  const {profiles:[{features}]}=importProfiles(source,empty,["_TZE_example"]);
+  const [vibration,tilt,x]=features;
+  assert.deepEqual([vibration.key,tilt.key,x.key],["vibration","tilt","x"]);
+  assert.deepEqual([vibration.dp,tilt.dp,x.dp],[1,7,101]);
+  assert.deepEqual([vibration.kind,tilt.kind],Array(2).fill({type:"binary",wire:"enum",on:1,off:0}));
+  assert.equal(vibration.description,"Indicates whether the device detected vibration");
+  assert.equal(x.label,"Accel. X Component");
+  assert.equal(x.writable,undefined);
+  assert.deepEqual(x.kind,{type:"transform",unit:"",min:-128,max:127,step:1,
+    operations:[{op:"signed",width:8},{op:"scale",multiply:1,divide:1,offset:0}]});
 });

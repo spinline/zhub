@@ -68,6 +68,11 @@ impl Drop for BlockSend<'_> {
 }
 
 impl Hub {
+    #[cfg(test)]
+    pub(super) fn ota_route_for_test(device: &Device) -> Option<u8> {
+        Self::ota_endpoint(device).ok().map(|target| target.ep)
+    }
+
     fn ota_endpoint(device: &Device) -> Result<Destination> {
         let ep = device
             .endpoints

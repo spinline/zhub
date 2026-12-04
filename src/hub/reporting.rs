@@ -107,7 +107,7 @@ pub(super) fn reporting_fields(
         let endpoint = feature.attribute_endpoint(device, cluster)?;
         let scale = zcl::is_analog(ty).then(|| match conv {
             devices::Conv::Number { divisor, .. } => Some(*divisor),
-            devices::Conv::BatteryHalfPercent => Some(2.0),
+            devices::Conv::BatteryHalfPercent | devices::Conv::BatteryZclPercentage => Some(2.0),
             devices::Conv::Meter { scale, .. } => scale.factor(device, endpoint, cluster).map(f64::recip),
             _ => Some(1.0),
         }).flatten();

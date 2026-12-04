@@ -10,6 +10,7 @@ pub mod cmd {
     pub const DATA_REQUEST: u8 = 0x00;
     pub const DATA_RESPONSE: u8 = 0x01;
     pub const DATA_REPORT: u8 = 0x02;
+    pub const DATA_REPORT_ALT: u8 = 0x0a;
     pub const DATA_QUERY: u8 = 0x03;
     pub const MCU_VERSION_REQUEST: u8 = 0x10;
     pub const MCU_VERSION_RESPONSE: u8 = 0x11;
@@ -17,6 +18,11 @@ pub mod cmd {
     pub const ACTIVE_STATUS_REPORT: u8 = 0x06;
     pub const MCU_SYNC_TIME: u8 = 0x24;
     pub const GATEWAY_CONNECTION_STATUS: u8 = 0x25;
+
+    pub fn carries_datapoints(command: u8) -> bool {
+        matches!(command, DATA_RESPONSE | DATA_REPORT | DATA_REPORT_ALT |
+            ACTIVE_STATUS_REPORT | ACTIVE_STATUS_REPORT_ALT)
+    }
 }
 
 // ZCL UINT16 transaction payload (independent of the frame sequence).

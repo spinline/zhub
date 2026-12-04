@@ -1,6 +1,78 @@
 import { isDeepStrictEqual } from "node:util";
 import { createDevice } from "./reference-context.mjs";
 
+export function tuyaNumericBinaryContracts(mapped, native, tuya) {
+  // Match the actual datapoint converter and equality predicate. The
+  // signedness of a 32-bit value cannot change equality to zero or one.
+  const datapoints=mapped.meta?.tuyaDatapoints;
+  if (!Array.isArray(datapoints)) return [];
+  const index=mapped.fromZigbee.indexOf(tuya.fz.datapoints);
+  if (index<0) return [];
+  return native.features.flatMap(({key,source})=>{
+    if (source.kind!=="tuya" || source.dp_type!==2 || ![0,1].includes(source.binary_on)) return [];
+    const entries=datapoints.filter(entry=>entry[0]===source.dp || entry[1]===key);
+    const expected=source.binary_on===0 ? tuya.valueConverter.trueFalse0 : tuya.valueConverter.trueFalse1;
+    if (entries.length!==1 || entries[0].length!==3 || entries[0][0]!==source.dp ||
+        entries[0][1]!==key || entries[0][2]!==expected ||
+        expected?.from?.toString()!=="(v) => v === valueTrue.valueOf()") return [];
+    return [{key,dp:source.dp,endpoint:source.endpoint,on:source.binary_on,converter:index}];
+  });
+}
+
+export async function tuyaRegistryContract(reference, device, mapped, native, tuya) {
+  if (!mapped.onEvent || typeof native.tuya_query_on_announce!=="boolean" ||
+      !native.features.length || native.features.some(feature=>feature.source.kind!=="tuya") ||
+      mapped.fromZigbee.some(converter=>converter.cluster!=="manuSpecificTuya")) return;
+  const raw=await reference.findDefinition(device);
+  const announce=native.tuya_query_on_announce;
+  const options=announce ? {dp:true,queryOnDeviceAnnounce:true} : {dp:true};
+  const known=tuya.modernExtend.tuyaBase(options).onEvent;
+  const handlers=[raw?.onEvent,...(raw?.extend ?? []).flatMap(extend=>extend.onEvent ?? [])].filter(Boolean);
+  if (handlers.length!==known.length || handlers.some((handler,index)=>handler.toString()!==known[index].toString())) return;
+  const clusters=[], expected=[];
+  const deviceFor=registrations=>({...device,addCustomCluster(name,definition){registrations.push({name,definition});}});
+  const data=dev=>({device:dev,state:{},options:{},from:{},to:{},deviceExposesChanged(){
+    throw new Error("Unexpected Tuya onEvent expose change");
+  }});
+  const probe=deviceFor(clusters);
+  try {
+    for (const handler of known) await handler({type:"start",data:data(deviceFor(expected))});
+    await mapped.onEvent({type:"start",data:data(probe)});
+    if (!isDeepStrictEqual(clusters,expected)) return;
+    // These registrations contain no wire actions. The profile exclusively
+    // consumes the main Tuya DP cluster, which these extensions never replace.
+    if (clusters.some(({definition})=>definition.ID===0xef00)) return;
+    const events=["deviceJoined","deviceNetworkAddressChanged","deviceOptionsChanged","deviceInterview","stop"];
+    if (!announce) events.push("deviceAnnounce");
+    for (const type of events)
+      await mapped.onEvent({type,data:data(probe)});
+    if (!isDeepStrictEqual(clusters,expected)) return;
+    return {verified:!announce,scope:announce ? "tuya_dp_announce_query" : "tuya_dp_registry_only",
+      clusters:clusters.map(({name,definition})=>[name,definition.ID])};
+  } catch { return undefined; }
+}
+
+export async function ikeaLifecycleContract(reference, device, mapped, ikea, Zcl) {
+  if (mapped.vendor!=="IKEA" || !mapped.onEvent) return;
+  const raw=await reference.findDefinition(device);
+  const bulb=ikea.ikeaLight().onEvent[0];
+  const register=ikea.addCustomClusterManuSpecificIkeaUnknown().onEvent[0];
+  const handlers=[raw?.onEvent,...(raw?.extend ?? []).flatMap(e=>e.onEvent ?? [])].filter(Boolean);
+  const startup=handlers.filter(handler=>handler!==bulb);
+  const announce=handlers.filter(handler=>handler===bulb);
+  if (!handlers.length || announce.length>1 || startup.length>1 ||
+      startup.some(handler=>handler.toString()!==register.toString())) return;
+  const clusters=[];
+  const probe={...device,addCustomCluster(name,cluster){clusters.push({name,cluster});}};
+  await mapped.onEvent({type:"start",data:{device:probe,state:{},options:{}}});
+  // A registration without attributes or commands adds no wire behavior.
+  const verified=clusters.length===startup.length && clusters.every(({name,cluster})=>
+    name==="manuSpecificIkeaUnknown" && cluster.ID===0xfc7c &&
+    cluster.manufacturerCode===Zcl.ManufacturerCode.IKEA_OF_SWEDEN &&
+    [cluster.attributes,cluster.commands,cluster.commandsResponse].every(entries=>entries && !Object.keys(entries).length));
+  if (verified) return announce.length ? "announce" : "empty_cluster_registration";
+}
+
 export async function captureConfigure(mapped, fixture, topology, Zcl, addCustomCluster, readManufacturerCode, populated = false, profileFields = []) {
   const operations = [], unknownReads = [];
   const customClusters = {};
@@ -187,4 +259,15 @@ export function compareSetup(expected, native, Zcl) {
   return {status,matched:matched.map(([,operation])=>operation),missing,additional,order_differences:orderDifferences,
     redundant_reference_bindings:redundantBindings,classified_additional:classified,
     upstream_operations:expected.operations,native_operations:native,unknown_reads:expected.unknownReads,error:expected.error ?? null};
+}
+
+export function tuyaSnapshotEndpoint(setup) {
+  if (setup?.status!=="different" || setup.error || setup.unknown_reads?.length!==0 ||
+      setup.missing?.length!==0 || setup.order_differences?.length!==0 || setup.classified_additional?.length!==1) return;
+  const [{operation,category}]=setup.classified_additional;
+  if (category!=="zhub_initial_state_query" || operation.kind!=="command" ||
+      operation.cluster!==0xef00 || operation.command!==3 || operation.manufacturer!==null ||
+      Object.keys(operation.payload).length || !Number.isInteger(operation.endpoint)) return;
+  if (setup.populated && tuyaSnapshotEndpoint(setup.populated)!==operation.endpoint) return;
+  return operation.endpoint;
 }
