@@ -62,10 +62,12 @@ node tools/z2m-compiler/compiler.mjs build /path/to/zigbee-herdsman-converters c
 zhub --catalog-validate catalog-artifacts/device-catalog.zpc
 ```
 
-The reference revision is in `tools/tuya-catalog/selection.json`. The CI workflow
-checks for an upstream revision without a catalog release. It compares the new
-catalog with the last published one when available. Manual dispatch can publish
-the verified package, checksum, source license and detailed conversion report.
+The workflow uses the `Z2M_CONVERTERS_REVISION` pinned in
+`.github/workflows/device-catalog.yml`. It checks for an unpublished catalog
+version on relevant pushes to `main` and on the weekly schedule. Once validation
+passes, the workflow publishes the package, checksum, source license and reports.
+The full inbound and outbound comparison reports are published as gzip files.
+Use `publish: false` in a manual dispatch to run validation without a release.
 
 The compiler reads the TypeScript AST without executing converter code. The
 automatic path covers recognized Tuya datapoint mappings and a conservative

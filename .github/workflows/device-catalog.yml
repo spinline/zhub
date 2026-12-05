@@ -1,6 +1,17 @@
 name: Device catalog
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/device-catalog.yml'
+      - 'profiles/**'
+      - 'tools/z2m-compiler/**'
+      - 'tools/tuya-catalog/**'
+      - 'src/devices/**'
+      - 'src/light_color.rs'
+      - 'src/light_color_xy.bin'
+      - 'src/z2m_light.rs'
   schedule:
     - cron: '29 4 * * 1'
   workflow_dispatch:
@@ -8,7 +19,7 @@ on:
       publish:
         description: Publish the verified package as a catalog release
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -31,6 +42,7 @@ jobs:
       - id: upstream
         env:
           GH_TOKEN: ${{ github.token }}
+          PUBLISH_CATALOG: ${{ inputs.publish }}
           # Bump after verifying the protected fingerprints and converter suite.
           Z2M_CONVERTERS_REVISION: '0d298966f58bc0701657e3b369582c948f9ea6f3'
         run: |
@@ -43,7 +55,9 @@ jobs:
           printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
           gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,isDraft \
             --jq 'map(select(.isDraft == false and (.tagName | startswith("catalog-")))) | .[0].tagName // ""' > "$RUNNER_TEMP/previous-catalog-tag"
-          if [[ "$GITHUB_EVENT_NAME" == schedule ]] && gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || "$PUBLISH_CATALOG" == true ]] &&
+             gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft | grep -qx false; then
+            printf 'Catalog %s is already published.\n' "$tag"
             echo 'build=false' >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -102,10 +116,13 @@ jobs:
           if-no-files-found: ignore
     outputs:
       tag: ${{ steps.upstream.outputs.tag }}
+      build: ${{ steps.upstream.outputs.build }}
 
   release:
     needs: catalog
-    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    if: >-
+      needs.catalog.outputs.build == 'true' && github.ref == 'refs/heads/main' &&
+      (github.event_name != 'workflow_dispatch' || inputs.publish)
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -117,8 +134,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.catalog.outputs.tag }}
         run: |
+          set -euo pipefail
           sha256sum -c device-catalog.zpc.sha256
+          gzip -1 parity-inbound.json parity-outbound.json
           jq -c '{version:.metadata.version, compatibility:.metadata.compatibility, added:(.changes.added|length), changed:(.changes.changed|length), removed:(.changes.removed|length)}' report.json > release-notes.json
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
             --title "Device catalog $TAG" --notes-file release-notes.json \
-            device-catalog.zpc device-catalog.zpc.sha256 catalog.json report.json differential.json differential-outbound.json differential-ota.json coverage.json parity.json parity.md converter-gaps.json converter-gaps.md parity-inbound.json parity-outbound.json LICENSE.upstream
+            device-catalog.zpc device-catalog.zpc.sha256 catalog.json report.json differential.json differential-outbound.json differential-ota.json coverage.json parity.json parity.md converter-gaps.json converter-gaps.md parity-inbound.json.gz parity-outbound.json.gz LICENSE.upstream
