@@ -4102,7 +4102,8 @@ mod tests {
         }
         let directory = std::path::PathBuf::from(std::env::var("ZHUB_DIFFERENTIAL_DIR")?);
         devices::catalog::load_local(&directory)?;
-        let fixtures: Vec<Fixture> = serde_json::from_reader(std::fs::File::open(directory.join("fixtures.json"))?)?;
+        let input = std::io::BufReader::new(std::fs::File::open(directory.join("fixtures.json"))?);
+        let fixtures: Vec<Fixture> = serde_json::from_reader(input)?;
         let mut results = Vec::with_capacity(fixtures.len());
         let mut series = BTreeMap::new();
         for fixture in fixtures {
@@ -4172,7 +4173,9 @@ mod tests {
             }
             results.push(state);
         }
-        serde_json::to_writer(std::fs::File::create(directory.join("results.json"))?, &results)?;
+        let mut output = std::io::BufWriter::new(std::fs::File::create(directory.join("results.json"))?);
+        serde_json::to_writer(&mut output, &results)?;
+        std::io::Write::flush(&mut output)?;
         Ok(())
     }
 
@@ -4219,7 +4222,8 @@ mod tests {
         }
         let directory = std::path::PathBuf::from(std::env::var("ZHUB_DIFFERENTIAL_DIR")?);
         devices::catalog::load_local(&directory)?;
-        let fixtures: Vec<Fixture> = serde_json::from_reader(std::fs::File::open(directory.join("outbound.json"))?)?;
+        let input = std::io::BufReader::new(std::fs::File::open(directory.join("outbound.json"))?);
+        let fixtures: Vec<Fixture> = serde_json::from_reader(input)?;
         let mut results = Vec::new();
         for fixture in fixtures {
             let mut device = Device::new("00:12:4b:00:00:00:00:01".into(), 1);
@@ -4524,7 +4528,9 @@ mod tests {
                 Err(error) => json!({"rejected":true,"reason":format!("{error:#}"),"frames":frames}),
             });
         }
-        serde_json::to_writer(std::fs::File::create(directory.join("outbound-results.json"))?, &results)?;
+        let mut output = std::io::BufWriter::new(std::fs::File::create(directory.join("outbound-results.json"))?);
+        serde_json::to_writer(&mut output, &results)?;
+        std::io::Write::flush(&mut output)?;
         Ok(())
     }
 

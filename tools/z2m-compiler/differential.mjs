@@ -414,10 +414,11 @@ commandCases("TS0601",[0xef00],[{temperature_unit:"celsius"},{temperature_unit:"
 commandCases(transformModel,[0xef00],[{temperature:-12.8},{temperature:0},{temperature:12.7}],{manufacturer:transformVendor});
 commandCases(privateModel,[0x0402],[{private_offset:-12.5},{private_offset:1.2},{private_offset:9000}]);
 commandCases(endpointModel,[0x0402],[{threshold_remote:1},{threshold_remote:100}]);
+const fixtureFingerprints = new Set(fixtures.filter(fixture => fixture.manufacturer !== null).map(fingerprint));
 const writableProfiles = new Set();
 for (const profile of entries) {
   if (writableProfiles.size >= 4) break;
-  if (!fixtures.some(f => f.model === profile.model && f.manufacturer === (profile.manufacturer ?? undefined))) continue;
+  if (!fixtureFingerprints.has(fingerprint(profile))) continue;
   const feature = profile.features?.find(f => f.writable && f.zcl?.attribute >= 0x100 && !f.zcl.manufacturer &&
     !f.zcl.endpoint && [0x21, 0x29].includes(f.zcl.data_type) && f.kind.type === "number" && f.kind.divisor === 1 &&
     Number.isInteger(f.kind.min) && Number.isInteger(f.kind.max));

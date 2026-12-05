@@ -28,6 +28,12 @@ if (!packagePath || !upstreamPath || !output || coverageBaseline && vendor && ve
   throw new Error("usage: parity.mjs <device-catalog.zpc> <built upstream checkout> <output directory> [--vendor <vendor>] [--coverage-baseline <parity.json>] [--catalog-report <report.json>]");
 const {reference,upstream,require,Zcl,provenance,metadata,count,addCustomCluster,readManufacturerCode} = openReference(packagePath,upstreamPath);
 const standard = require(join(upstream,"dist/converters/toZigbee.js"));
+require("zigbee-herdsman").setLogger({
+  debug() {},
+  info(message, namespace) { console.info(namespace, message); },
+  warning(message, namespace) { console.warn(namespace, message); },
+  error(message, namespace) { console.error(namespace, message); },
+});
 const read = path => JSON.parse(readFileSync(path,"utf8"));
 const {version,profiles} = read(join(dirname(packagePath),"catalog.json"));
 assert(version === 1 && profiles.length === count, "catalog inventory differs from the package");
@@ -259,6 +265,7 @@ try {
     otaProtocol.results.every(test=>test.passed===true);
   const protocolByVendor=Object.fromEntries([["Philips","Signify Hue"],["IKEA","IKEA"],["Innr","Innr"],["Tuya","Tuya soil"]]
     .map(([vendor,label])=>[vendor,protocolVerified && otaProtocol.results.some(test=>test.name===`${label} block size and payload`)]));
+  console.log(`Comparing OTA image selection for ${otaRows.length} profiles.`);
   await compareOtaPolicies(otaRows,work,require(join(dirname(require.resolve("zigbee-herdsman")),"controller/model/device.js")).Device,
     protocolByVendor,otaManufacturers);
   const classify = test => {
@@ -290,6 +297,9 @@ try {
   let baselineFailed=false;
   let regression={};
   for (const [index,shard] of shards.entries()) {
+    const batchLabel = `Parity batch ${index+1}/${shards.length}`;
+    const started = Date.now();
+    console.log(`${batchLabel} started (${shard.inbound} inbound, ${shard.outbound} outbound).`);
     const directory=index===0 ? results : join(work,`results-${index}`);
     mkdirSync(directory,{recursive:true});
     const input=join(work,"audit-cases.json");
@@ -352,6 +362,7 @@ try {
       row.behavior=assessBehavior(row,[...(regression.inbound.get(key)??[]),...(current.inbound.get(key)??[])],outbound);
     }
     if (index>0) rmSync(directory,{recursive:true,force:true});
+    console.log(`${batchLabel} finished in ${((Date.now()-started)/1000).toFixed(1)} s.`);
   }
   for (const target of destinations) appendFileSync(target,"]\n");
   for (const direction of directions) assert.equal(totals[direction],generatedCounts[direction],`Incomplete ${direction} audit`);
