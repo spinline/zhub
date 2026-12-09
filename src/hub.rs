@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,20 +16,17 @@ use tracing::{debug, info, warn};
 
 use ziggurat_driver::runtime::{TokioRuntime, TokioSpawner};
 use ziggurat_driver::zigbee_stack::{
-    ApsAck, DeviceLeaveReason, NetworkConfig, NwkDeviceType, RouteDirective, Tunables,
+    ApsAck, DeviceLeaveReason, NwkDeviceType, RouteDirective, Tunables,
     TxPriority, ZigbeeNotification, ZigbeeStack,
 };
-use ziggurat_driver::ziggurat_ieee_802154::{Psdu, types::{Eui64, Nwk, PanId}};
-use ziggurat_driver::ziggurat_zigbee::constants::WELL_KNOWN_LINK_KEY;
+use ziggurat_driver::ziggurat_ieee_802154::{Psdu, types::{Eui64, Nwk}};
 use ziggurat_driver::ziggurat_zigbee::zcl::application::Application;
 use ziggurat_phy::{ExclusiveRadio, RadioPhy, TxFrame};
-use ziggurat_protocol as proto;
 
 use crate::devices::{self, Card, CommandFrame, Feature, Kind, Source, TimeBase, Write};
 use crate::radio::RcpPhy;
 use crate::store::{
-    self, Child, Device, LinkKey, NetworkData, Persisted, eui64_to_string, key_to_string,
-    parse_eui64, parse_key,
+    self, Device, Persisted, eui64_to_string, parse_eui64,
 };
 use crate::zcl::{self, ReportConfig, Value, cluster, types};
 use crate::{tuya, zdo};
@@ -37,6 +34,7 @@ use crate::{tuya, zdo};
 pub mod reporting;
 mod scenes;
 mod ota;
+mod network;
 
 /// The coordinator's own endpoint; bindings and reports arrive here
 pub const HUB_ENDPOINT: u8 = 1;
@@ -46,12 +44,8 @@ const GREEN_POWER_PROFILE: u16 = 0xA1E0;
 const GREEN_POWER_ENDPOINT: u8 = 242;
 /// NWK radius; 0 would make the first relay drop the frame
 const RADIUS: u8 = 30;
-/// The stack reports the frame counter every 100 frames. This much is added to the
-/// saved value on restart so the counter never goes backwards.
-const FRAME_COUNTER_MARGIN: u32 = 1000;
 const INTERVIEW_BASIC_ATTRIBUTES: &[u16] = &[0x0004, 0x0000, 0x0001, 0x0005, 0x0007, 0xFFFE, 0x4000];
 const SAVE_DELAY: Duration = Duration::from_secs(5);
-const TABLE_SNAPSHOT_INTERVAL: Duration = Duration::from_secs(300);
 const AVAILABILITY_CHECK: Duration = Duration::from_secs(30);
 // A repeated Device_annce should not make a sleepy sensor send its whole state twice.
 const TUYA_ANNOUNCE_DEBOUNCE: Duration = Duration::from_secs(5);
@@ -195,6 +189,7 @@ pub struct Hub {
     state_path: PathBuf,
     data: Mutex<Persisted>,
     save_lock: Mutex<()>,
+    deferred_network_save: AtomicBool,
     dirty: Notify,
     reporting_write: tokio::sync::Mutex<()>,
     pending: Mutex<HashMap<PendingKey, oneshot::Sender<Vec<u8>>>>,
@@ -329,26 +324,6 @@ fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
-}
-
-fn network_config(network: &NetworkData) -> Result<NetworkConfig> {
-    Ok(NetworkConfig {
-        role: NwkDeviceType::Coordinator,
-        channel: network.channel,
-        update_id: network.update_id,
-        pan_id: PanId(network.pan_id),
-        extended_pan_id: parse_eui64(&network.extended_pan_id)?,
-        network_address: Nwk(0x0000),
-        ieee_address: parse_eui64(&network.ieee)?,
-        network_key: parse_key(&network.network_key)?,
-        network_key_seq_number: network.network_key_seq,
-        network_key_tx_counter: network.nwk_frame_counter,
-        tc_link_key: WELL_KNOWN_LINK_KEY,
-        tclk_seed: None,
-        tx_power: network.tx_power,
-        concentrator: false,
-        depth: 0,
-    })
 }
 
 /// Drops the written value from the queue if it is still the queued one; a newer value
@@ -953,52 +928,21 @@ impl Hub {
                 network
             }
         };
-        network.nwk_frame_counter = network.nwk_frame_counter.saturating_add(FRAME_COUNTER_MARGIN);
-        network.aps_frame_counter = network.aps_frame_counter.saturating_add(FRAME_COUNTER_MARGIN);
-        data.network = Some(network.clone());
-        // Counters hit the disk before use, so even a crash loop cannot rewind them
-        data.save(&opts.state_path)?;
-
+        network::reserve_legacy_margin(&mut network);
         let ieee = parse_eui64(&network.ieee)?;
-        let stack = ZigbeeStack::new(
+        let tx_power = network.tx_power;
+        data.network = Some(network);
+        let persisted = network::entries(&data)?;
+        let stack = ZigbeeStack::restored(
             phy.clone(),
-            network_config(&network)?,
+            persisted,
             // The hub handles coordinator ZCL and ZDO in its existing handlers.
             Application::default(),
             Tunables::default(),
             TokioSpawner::default(),
-        );
-        stack
-            .state
-            .core
-            .lock()
-            .aib
-            .aps_security
-            .restore_outgoing_frame_counter(network.aps_frame_counter);
-        restore_tables(&stack, &data);
-
-        stack
-            .start_network()
-            .await
-            .map_err(|e| anyhow!("cannot start the network: {e}"))?;
-        stack.spawn_tracked(|stack| async move {
-            stack.run().await;
-        });
-        if opts.sniff {
-            // Disable the radio's filter so frames without a destination or for another
-            // PAN show too. Ziggurat restores the setting if the radio resets.
-            spinel
-                .prop_value_set(ziggurat_spinel::SpinelPropertyId::MacPromiscuousMode, &[2])
-                .await
-                .map_err(|e| anyhow!("cannot enable promiscuous mode: {e:?}"))?;
-            warn!("DIAGNOSTICS: radio in promiscuous mode, logging MAC command frames");
-        }
-        info!(
-            "Network up: channel {}, PAN 0x{:04x}, {} devices",
-            network.channel,
-            network.pan_id,
-            data.devices.len()
-        );
+            Arc::new(AtomicU8::new(store::random_bytes::<1>()[0])),
+            Arc::new(ziggurat_driver::sync::Mutex::new(tx_power)),
+        ).context("missing Zigbee coordinator state")?;
 
         apply_default_names(&mut data);
         let recovered_ota = data.recover_interrupted_ota();
@@ -1031,6 +975,7 @@ impl Hub {
             state_path: opts.state_path,
             data: Mutex::new(data),
             save_lock: Mutex::new(()),
+            deferred_network_save: AtomicBool::new(false),
             dirty: Notify::new(),
             reporting_write: tokio::sync::Mutex::new(()),
             pending: Mutex::new(HashMap::new()),
@@ -1073,12 +1018,45 @@ impl Hub {
             scene_lock: tokio::sync::Mutex::new(()),
         });
 
-        tokio::spawn(hub.clone().notification_loop());
+        hub.save_now().await?;
+        let handler = Arc::downgrade(&hub);
+        hub.stack.spawn_notifier(move |notification| {
+            if let Some(hub) = handler.upgrade() {
+                hub.handle_notification(notification);
+            }
+        });
+        hub.stack.spawn_nvram(network::Store::new(&hub), |_| {});
+        let started = tokio::time::timeout(Duration::from_secs(30), hub.stack.start_network())
+            .await.context("timed out starting the Zigbee network")
+            .and_then(|result| result.map_err(|error| anyhow!("cannot start the network: {error}")));
+        if let Err(error) = started {
+            hub.stop_stack().await;
+            return Err(error);
+        }
+        hub.stack.spawn_tracked(|stack| async move { stack.run().await; })?;
+        if opts.sniff {
+            // Disable the radio's filter so frames without a destination or for another PAN show too.
+            if let Err(error) = hub.phy.client()
+                .prop_value_set(ziggurat_spinel::SpinelPropertyId::MacPromiscuousMode, &[2])
+                .await
+            {
+                hub.stop_stack().await;
+                bail!("cannot enable promiscuous mode: {error:?}");
+            }
+            warn!("DIAGNOSTICS: radio in promiscuous mode, logging MAC command frames");
+        }
+        {
+            let data = hub.data.lock().unwrap();
+            let network = data.network.as_ref().unwrap();
+            info!(
+                "Network up: channel {}, PAN 0x{:04x}, {} devices",
+                network.channel, network.pan_id, data.devices.len()
+            );
+        }
         tokio::spawn(hub.clone().saver());
         if reporting_reads_added || recovered_ota {
             hub.dirty.notify_one();
         }
-        tokio::spawn(hub.clone().table_snapshots());
         tokio::spawn(hub.clone().availability());
         tokio::spawn(hub.clone().poll_electrical_measurements());
 
@@ -1692,14 +1670,6 @@ impl Hub {
 
     // ---- Incoming traffic ----
 
-    async fn notification_loop(self: Arc<Self>) {
-        loop {
-            for notification in self.stack.next_notifications().await {
-                self.handle_notification(notification);
-            }
-        }
-    }
-
     fn handle_notification(self: &Arc<Self>, notification: ZigbeeNotification) {
         match notification {
             ZigbeeNotification::ReceivedApsCommand {
@@ -1726,30 +1696,6 @@ impl Hub {
                 } else {
                     self.handle_zcl(source.0, src_ep, dst_ep, cluster_id, &data, group);
                 }
-            }
-            ZigbeeNotification::FrameCounterUpdate { frame_counter } => {
-                if let Some(network) = self.data.lock().unwrap().network.as_mut() {
-                    network.nwk_frame_counter = frame_counter;
-                }
-                self.dirty.notify_one();
-            }
-            ZigbeeNotification::ApsFrameCounterUpdate { frame_counter } => {
-                if let Some(network) = self.data.lock().unwrap().network.as_mut() {
-                    network.aps_frame_counter = frame_counter;
-                }
-                self.dirty.notify_one();
-            }
-            ZigbeeNotification::LinkKeyUpdate { ieee, key } => {
-                let ieee = eui64_to_string(&ieee);
-                let mut data = self.data.lock().unwrap();
-                data.link_keys.retain(|k| k.ieee != ieee);
-                data.link_keys.push(LinkKey {
-                    ieee,
-                    key: key_to_string(&key),
-                    rx_counter: 0,
-                });
-                drop(data);
-                self.dirty.notify_one();
             }
             ZigbeeNotification::DeviceJoined {
                 nwk,
@@ -1782,10 +1728,25 @@ impl Hub {
                     eui64_to_string(&source_ieee)
                 );
             }
-            ZigbeeNotification::RouteRecord { .. } => {}
-            // Green Power commissioning/security and device decoding are not
-            // implemented by zhub yet; these are not normal APS device reports.
-            ZigbeeNotification::ReceivedGpdf { .. } => {}
+            // Persistence is handled by the NVRAM adapter. Green Power device
+            // commissioning and decoding are outside the hub's APS event path.
+            ZigbeeNotification::FrameCounterUpdate { .. }
+            | ZigbeeNotification::ApsFrameCounterUpdate { .. }
+            | ZigbeeNotification::LinkKeyUpdate { .. }
+            | ZigbeeNotification::LinkKeyRemoved { .. }
+            | ZigbeeNotification::ChannelChanged { .. }
+            | ZigbeeNotification::UpdateIdChanged { .. }
+            | ZigbeeNotification::NetworkManagerChanged { .. }
+            | ZigbeeNotification::ChannelMaskChanged { .. }
+            | ZigbeeNotification::NwkAddressChanged { .. }
+            | ZigbeeNotification::PanIdChanged { .. }
+            | ZigbeeNotification::NetworkKeyChanged { .. }
+            | ZigbeeNotification::DepthChanged { .. }
+            | ZigbeeNotification::ChildChanged { .. }
+            | ZigbeeNotification::ChildRemoved { .. }
+            | ZigbeeNotification::RouteRecord { .. }
+            | ZigbeeNotification::RouteRecordRemoved { .. }
+            | ZigbeeNotification::ReceivedGpdf { .. } => {}
         }
     }
 
@@ -3709,21 +3670,7 @@ impl Hub {
                         NwkDeviceType::EndDevice => 2,
                     },
                     rx_on_when_idle: u8::from(e.rx_on_when_idle),
-                    relationship: {
-                        use ziggurat_driver::ziggurat_zigbee::nwk::neighbors::Relationship as R;
-                        match e.relationship {
-                            R::Parent => 0,
-                            R::Child => 1,
-                            R::Sibling => 2,
-                            R::NoneOfTheAbove => 3,
-                            R::PreviousChild => 4,
-                            R::UnauthenticatedChild => 5,
-                            R::UnauthorizedChildWithRelayAllowed => 6,
-                            R::LostChild => 7,
-                            R::AddressConflictChild => 8,
-                            R::BackboneMeshSibling => 9,
-                        }
-                    },
+                    relationship: e.relationship as u8,
                     permit_joining: 2,
                     // The coordinator is at depth 0, its neighbors at 1
                     depth: 1,
@@ -3922,9 +3869,18 @@ impl Hub {
     // ---- Persistence ----
 
     async fn saver(self: Arc<Self>) {
+        let mut flush_network = tokio::time::interval(Duration::from_secs(300));
+        flush_network.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        flush_network.tick().await;
         loop {
-            self.dirty.notified().await;
-            tokio::time::sleep(SAVE_DELAY).await;
+            tokio::select! {
+                _ = self.dirty.notified() => tokio::time::sleep(SAVE_DELAY).await,
+                _ = flush_network.tick() => {
+                    if !self.deferred_network_save.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                }
+            }
             if let Err(e) = self.save_now().await {
                 warn!("State not saved: {e:#}");
             }
@@ -3932,7 +3888,6 @@ impl Hub {
     }
 
     pub fn backup_state(&self) -> Persisted {
-        self.refresh_tables();
         self.snapshot()
     }
 
@@ -3945,11 +3900,6 @@ impl Hub {
             .iter()
             .map(|(ieee, values)| (ieee.clone(), values.clone()))
             .collect();
-        if let Some(network) = &mut snapshot.network {
-            let core = self.stack.state.core.lock();
-            network.nwk_frame_counter = network.nwk_frame_counter.max(core.nib.nwk_security.outgoing_frame_counter());
-            network.aps_frame_counter = network.aps_frame_counter.max(core.aib.aps_security.outgoing_frame_counter());
-        }
         snapshot
     }
 
@@ -3959,117 +3909,21 @@ impl Hub {
             // Take the snapshot after acquiring the lock so a later write cannot
             // replace a newer snapshot while the service is shutting down.
             let _guard = hub.save_lock.lock().unwrap();
-            hub.snapshot().save(&hub.state_path)
+            let deferred = hub.deferred_network_save.swap(false, Ordering::Relaxed);
+            let result = hub.snapshot().save(&hub.state_path);
+            if result.is_err() && deferred {
+                hub.deferred_network_save.store(true, Ordering::Relaxed);
+            }
+            result
         }).await??;
         Ok(())
     }
 
-    async fn table_snapshots(self: Arc<Self>) {
-        loop {
-            tokio::time::sleep(TABLE_SNAPSHOT_INTERVAL).await;
-            if self.refresh_tables() {
-                self.dirty.notify_one();
-            }
+    pub async fn stop_stack(&self) {
+        if tokio::time::timeout(Duration::from_secs(5), self.stack.shutdown()).await.is_err() {
+            warn!("Zigbee stack did not finish shutting down");
         }
     }
-
-    /// Takes the link keys and the child table from the stack; `true` if they changed
-    pub fn refresh_tables(&self) -> bool {
-        let link_keys: Vec<LinkKey> = proto::key_entries(&self.stack)
-            .into_iter()
-            .map(|entry| LinkKey {
-                ieee: eui64_to_string(&entry.partner_ieee),
-                key: key_to_string(&entry.key),
-                rx_counter: entry.rx_counter,
-            })
-            .collect();
-        let children: Vec<Child> = proto::child_entries(&self.stack)
-            .into_iter()
-            .map(|entry| Child {
-                ieee: eui64_to_string(&entry.ieee),
-                nwk: entry.nwk.0,
-                rx_on_when_idle: entry.flags.rx_on_when_idle,
-                router: matches!(entry.flags.device_type, proto::ChildDeviceType::Router),
-            })
-            .collect();
-
-        let mut data = self.data.lock().unwrap();
-        let changed = data.link_keys != link_keys || data.children != children;
-        data.link_keys = link_keys;
-        data.children = children;
-        changed
-    }
-}
-
-/// Restores the link keys, children and address mappings of the previous run into the
-/// stack. Without the child table, sleepy sensors drop off on restart.
-fn restore_tables(stack: &ZigbeeStack<RcpPhy, TokioRuntime>, data: &Persisted) {
-    let keys: Vec<proto::KeyEntry> = data
-        .link_keys
-        .iter()
-        .filter_map(|k| {
-            Some(proto::KeyEntry {
-                key: parse_key(&k.key).ok()?,
-                tx_counter: 0,
-                rx_counter: k.rx_counter,
-                seq: 0,
-                partner_ieee: parse_eui64(&k.ieee).ok()?,
-            })
-        })
-        .collect();
-    let children: Vec<proto::ChildEntry> = data
-        .children
-        .iter()
-        .filter_map(|c| {
-            Some(proto::ChildEntry {
-                ieee: parse_eui64(&c.ieee).ok()?,
-                nwk: Nwk(c.nwk),
-                flags: proto::ChildFlags {
-                    rx_on_when_idle: c.rx_on_when_idle,
-                    device_type: if c.router {
-                        proto::ChildDeviceType::Router
-                    } else {
-                        proto::ChildDeviceType::EndDevice
-                    },
-                },
-            })
-        })
-        .collect();
-    let addresses: Vec<proto::AddressEntry> = data
-        .devices
-        .values()
-        .filter_map(|d| {
-            Some(proto::AddressEntry {
-                ieee: parse_eui64(&d.ieee).ok()?,
-                nwk: Nwk(d.nwk),
-            })
-        })
-        .collect();
-
-    info!(
-        "Restoring {} link keys, {} children, {} addresses",
-        keys.len(),
-        children.len(),
-        addresses.len()
-    );
-    proto::apply_key_table(
-        stack,
-        proto::LoadKeyTablePayload {
-            entries: keys,
-        },
-    );
-    proto::apply_children(
-        stack,
-        proto::LoadChildrenPayload {
-            entries: children,
-        },
-    );
-    proto::apply_address_cache(
-        stack,
-        proto::LoadAddressCachePayload {
-            entries: addresses,
-        },
-    );
 }
 
 #[cfg(test)]
@@ -5057,6 +4911,105 @@ mod tests {
         let ieee = phy.hw_address().await.unwrap();
 
         crate::radio::Radio { phy, ieee }
+    }
+
+    #[tokio::test]
+    async fn legacy_zigbee_network_survives_restart_with_durable_counter_reservations() -> Result<()> {
+        let suffix = u64::from_le_bytes(store::random_bytes());
+        let dir = std::env::temp_dir().join(format!("zhub-network-restart-{suffix:016x}"));
+        let path = dir.join("state.json");
+        let options = || Options {
+            device: "mock".into(),
+            baudrate: 460_800,
+            state_path: path.clone(),
+            channel: 11,
+            tx_power: 0,
+            sniff: false,
+            flow_control: crate::radio::Flow::None,
+            logging: mock_logging(),
+            ota: Default::default(),
+            config_path: dir.join("zhub.toml"),
+            startup_overrides: Vec::new(),
+            log_override: false,
+            default_log_filter: "off".into(),
+        };
+
+        let mut initial_radio = Some(mock_radio().await);
+        let mut sensor = device_with(&[cluster::TEMPERATURE]);
+        sensor.router = false;
+        sensor.rx_on_when_idle = false;
+        sensor.interviewed = true;
+        let sensor_ieee = parse_eui64(&sensor.ieee)?;
+        let mut network = store::new_network(&initial_radio.as_ref().unwrap().ieee, 20, -7);
+        network.nwk_frame_counter = 12_000;
+        network.aps_frame_counter = 10_000;
+        let link_key = ziggurat_driver::ziggurat_ieee_802154::types::Key([0xab; 16]);
+        let group = store::Group {
+            id: 8, name: "Existing group".into(), members: Vec::new(), matter: true,
+        };
+        let device_name = sensor.ieee.clone();
+        let mut legacy = json!(Persisted {
+            network: Some(network.clone()),
+            devices: BTreeMap::from([(device_name.clone(), sensor.clone())]),
+            groups: vec![group.clone()],
+            matter_endpoints: BTreeMap::from([(device_name.clone(), 42)]),
+            link_keys: vec![store::LinkKey {
+                ieee: device_name.clone(),
+                key: store::key_to_string(&link_key),
+                rx_counter: 21,
+            }],
+            children: vec![store::Child {
+                ieee: device_name.clone(),
+                nwk: sensor.nwk,
+                rx_on_when_idle: false,
+                router: false,
+                timeout_seconds: None,
+            }],
+            ..Default::default()
+        });
+        legacy["network"].as_object_mut().unwrap().remove("counter_reservations");
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(&path, serde_json::to_vec(&legacy)?)?;
+
+        let mut previous_nwk = network.nwk_frame_counter;
+        let mut previous_aps = network.aps_frame_counter;
+        for boot in 0..2 {
+            let radio = match initial_radio.take() {
+                Some(radio) => radio,
+                None => mock_radio().await,
+            };
+            let hub = Hub::start(options(), Persisted::load(&path)?, radio).await?;
+            let emitted_counter = hub.stack.next_nwk_frame_counter().await;
+            let state = Persisted::load(&path)?;
+            let saved_network = state.network.as_ref().unwrap();
+            assert!(saved_network.counter_reservations);
+            assert_eq!(saved_network.network_key, network.network_key);
+            assert_eq!(saved_network.ieee, network.ieee);
+            assert_eq!(saved_network.pan_id, network.pan_id);
+            assert_eq!(saved_network.extended_pan_id, network.extended_pan_id);
+            assert_eq!(saved_network.channel, 20);
+            assert!(emitted_counter >= previous_nwk + if boot == 0 { 1_000 } else { 0 });
+            assert!(saved_network.nwk_frame_counter > emitted_counter);
+            assert!(saved_network.aps_frame_counter > previous_aps);
+            assert_eq!(state.groups, vec![group.clone()]);
+            assert_eq!(state.matter_endpoints[&device_name], 42);
+            assert!(state.devices[&device_name].interviewed);
+            {
+                let core = hub.stack.state.core.lock();
+                assert_eq!(core.nib.address_map.nwk_for(sensor_ieee), Some(Nwk(sensor.nwk)));
+                assert!(core.nib.neighbors.entries().any(|child|
+                    child.extended_address == sensor_ieee && child.is_child() && !child.rx_on_when_idle
+                ));
+                assert_eq!(core.aib.aps_security.stored_link_key(sensor_ieee, |_| panic!("missing restored device key")), Some(link_key.clone()));
+                assert_eq!(core.aib.aps_security.incoming_frame_counter(sensor_ieee), Some(21));
+            }
+            previous_nwk = saved_network.nwk_frame_counter;
+            previous_aps = saved_network.aps_frame_counter;
+            hub.stop_stack().await;
+        }
+
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[tokio::test]

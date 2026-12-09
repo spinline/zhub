@@ -8,10 +8,10 @@ license = "Apache-2.0"
 repository = "https://github.com/zigpy/ziggurat"
 
 [dependencies]
-ziggurat-ieee-802154 = { git = "https://github.com/zigpy/ziggurat", rev = "7dbd47e492f06a19fa4ff1016c14cdff05563043" }
-ziggurat-phy = { git = "https://github.com/zigpy/ziggurat", rev = "7dbd47e492f06a19fa4ff1016c14cdff05563043" }
-ziggurat-runtime = { git = "https://github.com/zigpy/ziggurat", rev = "7dbd47e492f06a19fa4ff1016c14cdff05563043", default-features = false }
-ziggurat-spinel = { git = "https://github.com/zigpy/ziggurat", rev = "7dbd47e492f06a19fa4ff1016c14cdff05563043", default-features = false }
+ziggurat-ieee-802154 = { git = "https://github.com/zigpy/ziggurat", rev = "b846c8e7092d3a545561f5bf79f7d50784f28cda" }
+ziggurat-phy = { git = "https://github.com/zigpy/ziggurat", rev = "b846c8e7092d3a545561f5bf79f7d50784f28cda" }
+ziggurat-runtime = { git = "https://github.com/zigpy/ziggurat", rev = "b846c8e7092d3a545561f5bf79f7d50784f28cda", default-features = false }
+ziggurat-spinel = { git = "https://github.com/zigpy/ziggurat", rev = "b846c8e7092d3a545561f5bf79f7d50784f28cda", default-features = false }
 
 embedded-io-async = "0.7"
 tracing = { version = "0.1", default-features = false }

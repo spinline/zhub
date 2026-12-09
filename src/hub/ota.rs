@@ -104,7 +104,7 @@ impl Hub {
     ) -> Result<Destination> {
         if let Some(current) = addresses.nwk_for(ieee) {
             dst.nwk = current.0;
-        } else if addresses.claimed_by_other(Nwk(dst.nwk), ieee) {
+        } else if addresses.claimed_by_other(Nwk(0), Nwk(dst.nwk), ieee) {
             bail!("OTA target no longer owns its previous network address");
         }
         Ok(dst)
@@ -1100,7 +1100,7 @@ mod tests {
         });
         let ieee = parse_eui64(&device.ieee).unwrap();
         let mut address_map = ziggurat_driver::zigbee_stack::AddressMap::new(Nwk(0), Eui64([0; 8]));
-        address_map.update_mapping(ieee, Nwk(0x1234));
+        address_map.restore_mapping(Nwk(0), ieee, Nwk(0x1234));
         let addresses = RefCell::new(Vec::new());
         let verified = verify_firmware(identity, Duration::ZERO, || {
             let dst = Hub::ota_destination_from_map(
@@ -1111,7 +1111,7 @@ mod tests {
             .unwrap();
             addresses.borrow_mut().push(dst.nwk);
             // The Zigbee stack learns the new address before a device announce reaches the hub.
-            address_map.update_mapping(ieee, Nwk(0x5678));
+            address_map.restore_mapping(Nwk(0), ieee, Nwk(0x5678));
             let current = if dst.nwk == 0x1234 {
                 wire::Identity {
                     version: 2,
@@ -1130,7 +1130,7 @@ mod tests {
         assert_eq!(*addresses.borrow(), [0x1234, 0x5678]);
         assert_eq!(device.nwk, 0x1234);
         address_map.forget_address(Nwk(0x5678));
-        address_map.update_mapping(Eui64([2; 8]), Nwk(0x1234));
+        address_map.restore_mapping(Nwk(0), Eui64([2; 8]), Nwk(0x1234));
         assert!(
             Hub::ota_destination_from_map(Hub::ota_endpoint(&device).unwrap(), ieee, &address_map)
                 .is_err()

@@ -28,6 +28,14 @@ pub struct NetworkData {
     #[serde(default)]
     pub update_id: u8,
     pub tx_power: i8,
+    #[serde(default)]
+    pub counter_reservations: bool,
+    #[serde(default)]
+    pub concentrator: bool,
+    #[serde(default)]
+    pub network_manager: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_mask: Option<u32>,
 }
 
 /// A Zigbee group: the members keep the membership themselves (Groups cluster); the hub
@@ -262,6 +270,8 @@ pub struct Child {
     pub nwk: u16,
     pub rx_on_when_idle: bool,
     pub router: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -591,6 +601,10 @@ pub fn new_network(ieee: &Eui64, channel: u8, tx_power: i8) -> NetworkData {
         aps_frame_counter: 0,
         update_id: 0,
         tx_power,
+        counter_reservations: true,
+        concentrator: false,
+        network_manager: 0,
+        channel_mask: None,
     }
 }
 

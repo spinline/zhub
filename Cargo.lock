@@ -361,15 +361,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "chrono"
-version = "0.4.45"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
-dependencies = [
- "num-traits",
-]
-
-[[package]]
 name = "cipher"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3675,7 +3666,6 @@ dependencies = [
  "ziggurat-driver",
  "ziggurat-phy",
  "ziggurat-phy-spinel",
- "ziggurat-protocol",
  "ziggurat-spinel",
  "zip",
 ]
@@ -3683,7 +3673,7 @@ dependencies = [
 [[package]]
 name = "ziggurat-driver"
 version = "0.1.0"
-source = "git+https://github.com/zigpy/ziggurat?rev=7dbd47e492f06a19fa4ff1016c14cdff05563043#7dbd47e492f06a19fa4ff1016c14cdff05563043"
+source = "git+https://github.com/zigpy/ziggurat?rev=b846c8e7092d3a545561f5bf79f7d50784f28cda#b846c8e7092d3a545561f5bf79f7d50784f28cda"
 dependencies = [
  "abstract-bits",
  "arbitrary-int",
@@ -3691,15 +3681,17 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "ziggurat-ieee-802154",
+ "ziggurat-nwk-join",
  "ziggurat-phy",
  "ziggurat-runtime",
+ "ziggurat-trust-center",
  "ziggurat-zigbee",
 ]
 
 [[package]]
 name = "ziggurat-ieee-802154"
 version = "0.1.0"
-source = "git+https://github.com/zigpy/ziggurat?rev=7dbd47e492f06a19fa4ff1016c14cdff05563043#7dbd47e492f06a19fa4ff1016c14cdff05563043"
+source = "git+https://github.com/zigpy/ziggurat?rev=b846c8e7092d3a545561f5bf79f7d50784f28cda#b846c8e7092d3a545561f5bf79f7d50784f28cda"
 dependencies = [
  "abstract-bits",
  "educe",
@@ -3710,9 +3702,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ziggurat-nwk-join"
+version = "0.1.0"
+source = "git+https://github.com/zigpy/ziggurat?rev=b846c8e7092d3a545561f5bf79f7d50784f28cda#b846c8e7092d3a545561f5bf79f7d50784f28cda"
+dependencies = [
+ "abstract-bits",
+ "tracing",
+ "ziggurat-ieee-802154",
+ "ziggurat-zigbee",
+]
+
+[[package]]
 name = "ziggurat-phy"
 version = "0.1.0"
-source = "git+https://github.com/zigpy/ziggurat?rev=7dbd47e492f06a19fa4ff1016c14cdff05563043#7dbd47e492f06a19fa4ff1016c14cdff05563043"
+source = "git+https://github.com/zigpy/ziggurat?rev=b846c8e7092d3a545561f5bf79f7d50784f28cda#b846c8e7092d3a545561f5bf79f7d50784f28cda"
 dependencies = [
  "thiserror 2.0.21",
  "ziggurat-ieee-802154",
@@ -3731,25 +3734,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "ziggurat-protocol"
-version = "0.1.0"
-source = "git+https://github.com/zigpy/ziggurat?rev=7dbd47e492f06a19fa4ff1016c14cdff05563043#7dbd47e492f06a19fa4ff1016c14cdff05563043"
-dependencies = [
- "abstract-bits",
- "arbitrary-int",
- "chrono",
- "num_enum",
- "tracing",
- "ziggurat-driver",
- "ziggurat-ieee-802154",
- "ziggurat-phy",
- "ziggurat-zigbee",
-]
-
-[[package]]
 name = "ziggurat-runtime"
 version = "0.1.0"
-source = "git+https://github.com/zigpy/ziggurat?rev=7dbd47e492f06a19fa4ff1016c14cdff05563043#7dbd47e492f06a19fa4ff1016c14cdff05563043"
+source = "git+https://github.com/zigpy/ziggurat?rev=b846c8e7092d3a545561f5bf79f7d50784f28cda#b846c8e7092d3a545561f5bf79f7d50784f28cda"
 dependencies = [
  "critical-section",
  "futures",
@@ -3776,9 +3763,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ziggurat-trust-center"
+version = "0.1.0"
+source = "git+https://github.com/zigpy/ziggurat?rev=b846c8e7092d3a545561f5bf79f7d50784f28cda#b846c8e7092d3a545561f5bf79f7d50784f28cda"
+dependencies = [
+ "subtle",
+ "tracing",
+ "ziggurat-ieee-802154",
+ "ziggurat-zigbee",
+]
+
+[[package]]
 name = "ziggurat-zigbee"
 version = "0.1.0"
-source = "git+https://github.com/zigpy/ziggurat?rev=7dbd47e492f06a19fa4ff1016c14cdff05563043#7dbd47e492f06a19fa4ff1016c14cdff05563043"
+source = "git+https://github.com/zigpy/ziggurat?rev=b846c8e7092d3a545561f5bf79f7d50784f28cda#b846c8e7092d3a545561f5bf79f7d50784f28cda"
 dependencies = [
  "abstract-bits",
  "aes",
@@ -3789,7 +3787,6 @@ dependencies = [
  "hex",
  "num_enum",
  "once_cell",
- "subtle",
  "thiserror 2.0.21",
  "tracing",
  "ziggurat-ieee-802154",

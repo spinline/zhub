@@ -285,7 +285,7 @@ async fn run(args: Args, config_path: PathBuf, file: config::FileConfig,
     }
 
     hub.interrupt_ota_on_shutdown();
-    hub.refresh_tables();
+    hub.stop_stack().await;
     hub.save_now().await?;
     info!("State saved");
     Ok(())
