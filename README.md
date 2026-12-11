@@ -72,7 +72,7 @@ support; zhub trades that for a footprint that fits on a router.
 | Zigbee stack | [Ziggurat](https://github.com/zigpy/ziggurat) on the host; the dongle is only a radio | [zigbee-herdsman](https://github.com/Koenkk/zigbee-herdsman); the stack runs on the adapter |
 | Adapter firmware | OpenThread RCP (Spinel) on Silicon Labs EFR32, e.g. SONOFF ZBDongle-E | EmberZNet (Silicon Labs), Z-Stack (Texas Instruments), deCONZ (Dresden Elektronik); ZiGate, ZBOSS |
 | Network data | Kept by the host (`state.json`): reflashing or replacing the dongle needs no re-pairing | Kept on the adapter; backup and restore when changing adapters |
-| Supported devices | **2,291 profiles** in the [device catalog](#generated-device-catalogs), including **228 Tuya profiles**. Zhub also includes built-in definitions and generic support for standard Zigbee clusters. | [Current Zigbee2MQTT device list](https://www.zigbee2mqtt.io/supported-devices/) |
+| Supported devices | **2,291 profiles** in the [device catalog](#generated-device-catalogs). Zhub also includes built-in definitions and generic support for standard Zigbee clusters. | [Current Zigbee2MQTT device list](https://www.zigbee2mqtt.io/supported-devices/) |
 | Web UI | Built in | Built in (separate frontend package) |
 | MQTT | Optional; Zigbee2MQTT topics, payloads and Home Assistant discovery | Required; the main interface |
 | Matter | Built-in bridge (optional build feature) | Not built in |
@@ -388,9 +388,8 @@ local profiles take priority over the catalog.
 
 Tuya profiles are generated during the device catalog build from
 [Zigbee2MQTT definitions](https://github.com/Koenkk/zigbee-herdsman-converters/blob/0d298966f58bc0701657e3b369582c948f9ea6f3/src/devices/tuya.ts).
-All **228 Tuya profiles** meet the Fully Supported simulation criteria across
-the full Tuya audit and subsequent focused runs. The audit checks Exposes,
-converter behavior, configuration, lifecycle events and OTA where applicable.
+The catalog audit checks Exposes, converter behavior, configuration, lifecycle
+events and OTA where applicable.
 Hardware testing coverage varies by model.
 
 ## Generated device catalogs
