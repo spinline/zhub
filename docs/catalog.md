@@ -26,6 +26,11 @@ events and OTA where applicable.
 Hardware testing coverage varies by model.
 
 ## Generated device catalogs
+
+**Upgrading from Zhub 0.2.0 or earlier?** [Install the current application](installation.md) to receive automatic catalog updates. The catalog package format is unchanged. Older clients keep the installed catalog and can still import compatible packages manually.
+
+Starting with 0.2.1, Zhub reads compatibility and change counts from `catalog-metadata.json`. The hub validates the manifest and catalog package separately against GitHub asset digests. The release description is for people. Developers can download `validation-reports.tar.gz` for detailed results.
+
 Catalogs with
 device-reported color temperature ranges require a Zhub build that advertises
 the `physical_color_temp_range_v1` capability. The generated CO₂ profiles use

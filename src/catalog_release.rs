@@ -506,3 +506,19 @@ mod tests {
         }
     }
 }
+
+#[test]
+#[ignore = "requires the public GitHub release and HTTPS access"]
+fn verify_published_catalog() -> Result<()> {
+    let release = latest()?.context("No compatible catalog published")?;
+    let suffix = u64::from_le_bytes(crate::store::random_bytes::<8>());
+    let path = std::env::temp_dir().join(format!("zhub-catalog-{suffix:016x}.zpc"));
+    let mut file = std::fs::File::create_new(&path)?;
+    let staged = crate::catalog_update::StagedCatalog(path);
+    release.download(&mut file)?;
+    drop(file);
+    let count = crate::devices::catalog::validate_packed(staged.path())?;
+    println!("{} · {count} profiles · {}", release.changes.version, release.checksum);
+    ensure!(count > 0, "Empty published catalog");
+    Ok(())
+}

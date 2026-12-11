@@ -9,7 +9,7 @@ Run on the target or transfer both files from a trusted computer. On Entware ins
 ```sh
 set -e
 arch=arm64  # change to amd64 or mips
-base=https://github.com/spinline/zhub/releases/download/v0.2.0
+base=https://github.com/spinline/zhub/releases/latest/download
 file=zhub-linux-$arch.tar.gz
 curl -fL --proto '=https' --proto-redir '=https' "$base/$file" -o "$file"
 curl -fL --proto '=https' --proto-redir '=https' "$base/SHA256SUMS" -o SHA256SUMS

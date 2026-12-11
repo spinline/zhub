@@ -30,7 +30,7 @@ Run your Zigbee network on a Linux router, single-board computer or server. Cont
 
 ${nav}
 
-[Download Zhub](${root}/releases/tag/v0.2.0) · [Report a problem](${root}/issues/new/choose) · [Security](${root}/blob/main/SECURITY.md)`);
+[Download Zhub](${root}/releases/latest) · [Report a problem](${root}/issues/new/choose) · [Security](${root}/blob/main/SECURITY.md)`);
 for (const key of Object.keys(pages)) {
     const source = readFileSync("docs/"+key+".md","utf8");
     const body = source.replace(/^# .*\n+/, "").replace(/\]\(([\w-]+)\.md(#[^)]*)?\)/g, (_,name,fragment="") =>

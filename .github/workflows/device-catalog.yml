@@ -52,7 +52,7 @@ jobs:
           sha=$Z2M_CONVERTERS_REVISION
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
           npm ci --prefix tools/tuya-catalog --ignore-scripts
-          tag="catalog-$(node tools/z2m-compiler/compiler.mjs version "$sha")"
+          tag="catalog-v2-$(node tools/z2m-compiler/compiler.mjs version "$sha")"
           printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
           gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,isDraft \
             --jq 'map(select(.isDraft == false and (.tagName | startswith("catalog-")))) | .[0].tagName // ""' > "$RUNNER_TEMP/previous-catalog-tag"
@@ -125,17 +125,24 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: device-catalog
+          path: catalog-artifacts
       - env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.catalog.outputs.tag }}
         run: |
           set -euo pipefail
+          cd catalog-artifacts
           sha256sum -c device-catalog.zpc.sha256
           gzip -1 parity-inbound.json parity-outbound.json
-          jq -c '{version:.metadata.version, compatibility:.metadata.compatibility, added:(.changes.added|length), changed:(.changes.changed|length), removed:(.changes.removed|length)}' report.json > release-notes.json
+          sh ../tools/release/catalog-notes.sh "$TAG"
+          date_label=$(TZ=Europe/Istanbul date +%Y.%m.%d)
+          tar -czf validation-reports.tar.gz report.json differential*.json coverage.json parity*.json* parity.md converter-gaps.* devices.md
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
-            --title "Device catalog $TAG" --notes-file release-notes.json \
-            devices.md device-catalog.zpc device-catalog.zpc.sha256 catalog.json report.json differential.json differential-outbound.json differential-ota.json coverage.json parity.json parity.md converter-gaps.json converter-gaps.md parity-inbound.json.gz parity-outbound.json.gz LICENSE.upstream
+            --title "Device Catalog · $date_label" --notes-file catalog-notes.md \
+            device-catalog.zpc device-catalog.zpc.sha256 catalog-metadata.json catalog.json validation-reports.tar.gz LICENSE.upstream

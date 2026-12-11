@@ -8,7 +8,7 @@
 
 Pair devices, create scenes and manage your mesh from a web browser. Zhub runs the Zigbee stack on the host and uses a USB radio running **OpenThread RCP** firmware. A single static Rust executable includes the web UI, MQTT integration and optional Matter bridge.
 
-[Download the beta](https://github.com/spinline/zhub/releases/tag/v0.2.0) · [Wiki](https://github.com/spinline/zhub/wiki) · [Installation](https://github.com/spinline/zhub/wiki/Installation) · [Supported devices](https://github.com/spinline/zhub/wiki/Supported-devices) · [Troubleshooting](https://github.com/spinline/zhub/wiki/Troubleshooting)
+[Download the beta](https://github.com/spinline/zhub/releases/latest) · [Wiki](https://github.com/spinline/zhub/wiki) · [Installation](https://github.com/spinline/zhub/wiki/Installation) · [Supported devices](https://github.com/spinline/zhub/wiki/Supported-devices) · [Troubleshooting](https://github.com/spinline/zhub/wiki/Troubleshooting)
 
 ![Zhub light controls with brightness and color temperature](docs/screenshots/lights.jpg)
 
@@ -18,13 +18,13 @@ Pair devices, create scenes and manage your mesh from a web browser. Zhub runs t
 2. Choose a Linux package, [verify the checksum and install](https://github.com/spinline/zhub/wiki/Installation). Back up an existing hub before upgrading.
 3. Open `http://<host>:8099` on a trusted LAN. Choose **Permit join** and put a device into pairing mode, or restore a Zhub backup.
 
-| Linux host | Download · 0.2.0 beta | Service |
+| Linux host | Download · Linux beta | Service |
 | --- | --- | --- |
-| Keenetic MIPS32r2, big-endian, soft float | [MIPS](https://github.com/spinline/zhub/releases/download/v0.2.0/zhub-linux-mips.tar.gz) | Entware |
-| 64-bit ARM boards and servers | [ARM64](https://github.com/spinline/zhub/releases/download/v0.2.0/zhub-linux-arm64.tar.gz) | systemd |
-| 64-bit Intel and AMD systems | [AMD64](https://github.com/spinline/zhub/releases/download/v0.2.0/zhub-linux-amd64.tar.gz) | systemd |
+| Keenetic MIPS32r2, big-endian, soft float | [MIPS](https://github.com/spinline/zhub/releases/latest/download/zhub-linux-mips.tar.gz) | Entware |
+| 64-bit ARM boards and servers | [ARM64](https://github.com/spinline/zhub/releases/latest/download/zhub-linux-arm64.tar.gz) | systemd |
+| 64-bit Intel and AMD systems | [AMD64](https://github.com/spinline/zhub/releases/latest/download/zhub-linux-amd64.tar.gz) | systemd |
 
-[SHA-256 checksums](https://github.com/spinline/zhub/releases/download/v0.2.0/SHA256SUMS) · [Release notes](CHANGELOG.md) · [Build from source](https://github.com/spinline/zhub/wiki/Building-from-source)
+[SHA-256 checksums](https://github.com/spinline/zhub/releases/latest/download/SHA256SUMS) · [Release notes](CHANGELOG.md) · [Build from source](https://github.com/spinline/zhub/wiki/Building-from-source)
 
 > **Network access** — The UI password is optional. Until you set it, anyone who can reach the HTTP service can control devices and download sensitive backups. Keep port 8099 private. Use a VPN for remote access.
 
