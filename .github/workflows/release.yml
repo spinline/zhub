@@ -57,6 +57,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           test "v$(awk -F'"' '/^version =/ {print $2;exit}' Cargo.toml)" = "$GITHUB_REF_NAME"
+          sh tools/release/linux-notes.sh "$GITHUB_REF_NAME" > linux-notes.md
           cd packages
           sha256sum *.tar.gz > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --title "Zhub $GITHUB_REF_NAME · Linux beta" --notes-file ../CHANGELOG.md *.tar.gz SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --latest --title "Zhub $GITHUB_REF_NAME · Linux beta" --notes-file ../linux-notes.md *.tar.gz SHA256SUMS

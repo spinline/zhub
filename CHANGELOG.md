@@ -1,3 +1,11 @@
+# Zhub 0.2.1 · Public beta
+
+- Catalog updates now read a separate, checksum-verified manifest. Release notes are easier to read on phones.
+- Zhub checks newer compatible catalogs first and continues to accept the original catalog format.
+- Upgrade from 0.2.0 to keep receiving automatic catalog updates. Existing local catalogs and paired devices stay in place.
+
+Back up your hub before upgrading. This beta requires a compatible OpenThread RCP radio. The Matter bridge is uncertified.
+
 # Zhub 0.2.0 · Public beta
 
 First packaged Linux release. Includes the Matter bridge, disabled by default on new installations. Use a Silicon Labs OpenThread RCP radio. See the [installation guide](https://github.com/spinline/zhub/blob/main/docs/installation.md) before replacing an existing service.

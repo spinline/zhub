@@ -56,7 +56,7 @@ pub(crate) struct CatalogRelease {
 }
 
 fn catalog_version(tag: &str) -> Option<&str> {
-    let version = tag.strip_prefix("catalog-")?;
+    let version = tag.strip_prefix("catalog-v2-").or_else(|| tag.strip_prefix("catalog-"))?;
     let (source, compiler) = version.strip_prefix("1-")?.split_once('-')?;
     let valid_hash = |hash: &str| {
         hash.len() == 12
@@ -70,7 +70,7 @@ fn catalog_version(tag: &str) -> Option<&str> {
 fn release_from_metadata(bytes: &[u8]) -> Result<(Option<CatalogRelease>, usize)> {
     let releases: Vec<GitHubRelease> =
         serde_json::from_slice(bytes).context("Invalid GitHub release response")?;
-    let mut newest = None;
+    let mut candidates = Vec::new();
     for release in &releases {
         if release.draft || release.prerelease {
             continue;
@@ -78,11 +78,16 @@ fn release_from_metadata(bytes: &[u8]) -> Result<(Option<CatalogRelease>, usize)
         let Some(version) = catalog_version(&release.tag_name) else {
             continue;
         };
+        let date = release.published_at.as_deref().map(str::parse::<jiff::Timestamp>).transpose()?;
+        candidates.push((date, release, version));
+    }
+    candidates.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    for (_, release, version) in candidates {
         if let Some(candidate) = parse_release(release, version)? {
-            keep_newest(&mut newest, candidate);
+            return Ok((Some(candidate), releases.len()));
         }
     }
-    Ok((newest, releases.len()))
+    Ok((None, releases.len()))
 }
 
 fn keep_newest(newest: &mut Option<CatalogRelease>, candidate: CatalogRelease) {
@@ -94,14 +99,38 @@ fn keep_newest(newest: &mut Option<CatalogRelease>, candidate: CatalogRelease) {
     }
 }
 
+// The public release description is Markdown. Pin the manifest to the same
+// GitHub release as the package and verify both assets independently.
+fn fetch_manifest(
+    release: &GitHubRelease,
+    fetch: impl FnOnce(&str, u64) -> Result<Vec<u8>>,
+) -> Result<ReleaseChanges> {
+    let url = format!("https://github.com/{REPO}/releases/download/{}/catalog-metadata.json", release.tag_name);
+    let asset = release.assets.iter().find(|a| a.name == "catalog-metadata.json")
+        .context("Missing catalog manifest")?;
+    ensure!(asset.browser_download_url == url && (1..=16384).contains(&asset.size), "Invalid catalog manifest asset");
+    let bytes = fetch(&url, asset.size)?;
+    ensure!(bytes.len() as u64 == asset.size, "Incomplete catalog manifest");
+    let digest = format!("sha256:{}", digest_hex(&Sha256::digest(&bytes)));
+    ensure!(asset.digest.as_ref() == Some(&digest), "Catalog manifest checksum mismatch");
+    let changes: ReleaseChanges = serde_json::from_slice(&bytes)?;
+    ensure!(changes.compatibility.is_some(), "Missing catalog compatibility");
+    Ok(changes)
+}
+
 fn parse_release(release: &GitHubRelease, version: &str) -> Result<Option<CatalogRelease>> {
-    let changes: ReleaseChanges = serde_json::from_str(
-        release
-            .body
-            .as_deref()
-            .context("GitHub release has no catalog notes")?,
-    )
-    .context("Invalid catalog release notes")?;
+    let changes: ReleaseChanges = if release.tag_name.starts_with("catalog-v2-") {
+        fetch_manifest(release, |url, size| {
+            curl(url, "20", size, true, |reader| {
+                let mut bytes = Vec::with_capacity(size as usize);
+                reader.take(size + 1).read_to_end(&mut bytes)?;
+                Ok(bytes)
+            })
+        })?
+    } else {
+        serde_json::from_str(release.body.as_deref().context("GitHub release has no catalog notes")?)
+            .context("Invalid catalog release notes")?
+    };
     ensure!(
         changes.version == version,
         "Catalog release version does not match its tag"
@@ -392,6 +421,24 @@ mod tests {
             assert_eq!(outcome.unwrap_err().to_string(), "OTA cancelled");
         });
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn manifest_is_bound_to_the_release_and_checked_before_use() {
+        let tag = format!("catalog-v2-{VERSION}");
+        assert_eq!(catalog_version(&tag), Some(VERSION));
+        let mut data = fixture(b"test");
+        data["tag_name"] = json!(tag);
+        let bytes = json!({"version":VERSION,"added":1,"changed":0,"removed":0,
+            "compatibility":{"schema_version":2,"minimum_zhub_version":"0.1.7","required_capabilities":[]}}).to_string().into_bytes();
+        data["assets"][0] = json!({"name":"catalog-metadata.json","size":bytes.len(),
+            "browser_download_url":format!("https://github.com/{REPO}/releases/download/{tag}/catalog-metadata.json"),
+            "digest":format!("sha256:{}",digest_hex(&Sha256::digest(&bytes)))});
+        let mut release: GitHubRelease = serde_json::from_value(data).unwrap();
+        assert_eq!(fetch_manifest(&release, |_,_| Ok(bytes.clone())).unwrap().version, VERSION);
+        assert!(fetch_manifest(&release, |_,_| Ok(vec![0;bytes.len()])).is_err());
+        release.assets[0].browser_download_url.push_str(".other");
+        assert!(fetch_manifest(&release, |_,_| unreachable!()).is_err());
     }
 
     #[test]
