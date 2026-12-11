@@ -557,6 +557,26 @@ test("Tuya STATE proof treats a full enum byte and sampled 32-bit values differe
   assert.equal(state(cases(2)),"sampled_match");
 });
 
+test("strict binary lookup proves every enum code against the reference result or rejection", async () => {
+  const {tuyaReportTypes}=await import("./parity-cases.mjs");
+  const schema=normalizeExposes([{type:"binary",property:"quiet",access:1,value_on:"ON",value_off:"OFF"}]);
+  const row={model:"test",source:"generated",exposes:compareExposes(schema,schema),setup:{status:"not_applicable"},
+    converters:{from:[{index:0,cluster:"manuSpecificTuya",types:[...tuyaReportTypes.keys()]}],to:[]}};
+  const cases=[...tuyaReportTypes].flatMap(([message_type,command])=>Array.from({length:256},(_,input)=>{
+    const matched=input===1 || input===2;
+    return {name:`${message_type}/${input}`,domain:"tuya_dp_wire",cluster:0xef00,
+      data:[0x19,0,command,0,1,3,4],input,message_type,audit_property:'[null,"quiet"]',tuya_strict_binary:[2,1],
+      status:matched ? "matched" : "unverified",actual:matched ? {quiet:input===2 ? "ON" : "OFF"} : {},
+      ...(matched ? {property_producers:{quiet:[0]}} : {diagnosis:{category:"reference_rejects_raw_enum"},
+        reason:`Value '${input}' is not allowed, expected one of 1,2`})};
+  }));
+  const state=()=>assessBehavior(row,cases,[]).coverage[0].directions.state;
+  assert.equal(state().status,"verified");
+  assert.equal(state().tuya_reference_rejections,1270);
+  cases[0].reason="Value '0' is not allowed, expected one of 1,3";
+  assert.equal(state().status,"unverified");
+});
+
 test("Tuya numeric boolean contract requires the same active value and unique datapoint mapping", async () => {
   const {tuyaNumericBinaryContracts}=await import("./parity-setup.mjs");
   const datapoints={cluster:"manuSpecificTuya"};

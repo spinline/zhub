@@ -1,0 +1,21 @@
+name: CI
+on: [push, pull_request, workflow_call]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: |
+          npm ci --prefix tools/tuya-catalog --ignore-scripts
+          node --test tools/tuya-catalog/import.test.mjs tools/z2m-compiler/compiler.test.mjs tools/z2m-compiler/parity.test.mjs
+          for script in deploy/S99zhub deploy/install.sh tools/release/*.sh; do sh -n "$script"; done
+          sh tools/release/install.test.sh
+          cargo test --locked
+          cargo test --locked --features matter

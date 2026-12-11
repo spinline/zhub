@@ -1129,7 +1129,8 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
             | Source::Attr { cluster: 0x0400 | 0x0402 | 0x0403 | 0x0405 | 0x0406 | 0x0408, attr: 0, .. }) => 5,
         Access::Read => 1,
         Access::Write => 2,
-        Access::ReadWrite if tuya_single_relay(&view.device, f) => 7,
+        Access::ReadWrite if tuya_single_relay(&view.device, f) &&
+            !crate::devices::catalog::tuya_state_report_only(&view.device) => 7,
         Access::ReadWrite if matches!(f.source, Source::Tuya { .. }) => 3,
         Access::ReadWrite => 7,
     };
@@ -1162,6 +1163,8 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
             }
             if matches!(name, "color_temp" | "color_temp_startup") {
                 e["presets"] = json!(expose_color_temperature((min, max), name == "color_temp_startup"));
+            } else if let crate::devices::Presets::Catalog(presets) = &f.presets {
+                e["presets"] = json!(presets);
             }
             if !unit.is_empty() {
                 e["unit"] = json!(unit);
@@ -1225,7 +1228,7 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
                     if let Some(fields) = entry.as_object_mut() {
                         fields.remove("value_step");
                     }
-                    entry["presets"] = json!(f.presets.iter().map(|preset| json!({
+                    entry["presets"] = json!(f.presets.native().iter().map(|preset| json!({
                         "name":preset.name,"value":preset.name,"description":preset.description,
                     })).collect::<Vec<_>>());
                     entry
@@ -1941,7 +1944,7 @@ fn mqtt_startup_temperature(feature: &Feature, device: &Device, value: &Json) ->
     }
     .filter(|value| value.is_finite())
     .context("color_temp_startup: expected a number or preset")?;
-    if value == 65_535.0 && feature.presets.iter().any(|preset| preset.name == "previous" && preset.raw == 65_535) {
+    if value == 65_535.0 && feature.presets.native().iter().any(|preset| preset.name == "previous" && preset.raw == 65_535) {
         return Ok(json!("previous"));
     }
     let value = match (min, max) {

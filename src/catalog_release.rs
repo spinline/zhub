@@ -295,6 +295,9 @@ pub(crate) fn latest() -> Result<Option<CatalogRelease>> {
             return Ok(newest);
         }
     }
+    if newest.is_some() {
+        return Ok(newest);
+    }
     anyhow::bail!("No compatible catalog found within the GitHub release search limit");
 }
 

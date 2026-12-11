@@ -166,6 +166,8 @@ pub enum Conv {
     Number { divisor: f64, invalid: Option<i64> },
     /// On when raw == on; writes use the on/off values
     Bool { on: i64, off: i64 },
+    /// A two-choice lookup whose unmapped wire values carry no state.
+    StrictBool { on: i64, off: i64 },
     /// Read an option flag from a bitmap and write that flag as the entire value.
     OptionFlag(u32),
     /// A single bit (read-only)
@@ -199,6 +201,7 @@ impl Conv {
                 Some(round2(raw as f64 / divisor))
             }
             Self::Bool { on, .. } => Some(Json::Bool(raw == on)),
+            Self::StrictBool { on, off } => (raw == on || raw == off).then(|| Json::Bool(raw == on)),
             Self::BitMask(mask) => Some(Json::Bool(raw & i64::from(mask) != 0)),
             Self::OptionFlag(bit) | Self::Bit(bit) => Some(Json::Bool(raw >> bit & 1 == 1)),
             Self::InvertedBit(bit) => Some(Json::Bool(raw >> bit & 1 == 0)),
@@ -238,7 +241,7 @@ impl Conv {
                 Some(v) if v.is_finite() => Ok((v * divisor).round() as i64),
                 _ => bail!("expected a number"),
             },
-            Self::Bool { on, off } => match value.as_bool() {
+            Self::Bool { on, off } | Self::StrictBool { on, off } => match value.as_bool() {
                 Some(b) => Ok(if b { on } else { off }),
                 None => bail!("expected true or false"),
             },
@@ -302,6 +305,37 @@ pub struct Preset {
     #[serde(skip)]
     pub raw: i64,
     pub description: &'static str,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NumericPreset {
+    pub name: String,
+    pub value: f64,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(untagged)]
+pub enum Presets {
+    Native(&'static [Preset]),
+    Catalog(Shared<[NumericPreset]>),
+}
+
+impl Presets {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Native(presets) => presets.is_empty(),
+            Self::Catalog(presets) => presets.is_empty(),
+        }
+    }
+
+    pub fn native(&self) -> &'static [Preset] {
+        match self {
+            Self::Native(presets) => presets,
+            Self::Catalog(_) => &[],
+        }
+    }
 }
 
 /// Cluster commands that carry no state of their own
@@ -448,7 +482,7 @@ impl Source {
     const fn access(&self) -> Access {
         let writable = match self {
             Self::Attr { write, .. } => !matches!(write, Write::No | Write::ReportOnly),
-            Self::Tuya { conv, .. } => matches!(conv, Conv::Number { .. } | Conv::Bool { .. } | Conv::Enum(_) | Conv::CatalogEnum(_) | Conv::Transform { encode: Some(_), .. }),
+            Self::Tuya { conv, .. } => matches!(conv, Conv::Number { .. } | Conv::Bool { .. } | Conv::StrictBool { .. } | Conv::Enum(_) | Conv::CatalogEnum(_) | Conv::Transform { encode: Some(_), .. }),
             Self::TuyaSchedule { .. } | Self::ThermostatSchedule => true,
             Self::Command(_) => return Access::Write,
             Self::Actions(_) | Self::RemoteOnOff(_) => false,
@@ -475,8 +509,8 @@ pub struct Feature {
     pub place: Place,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<u8>,
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    pub presets: &'static [Preset],
+    #[serde(skip_serializing_if = "Presets::is_empty")]
+    pub presets: Presets,
     #[serde(skip)]
     pub source: Source,
 }
@@ -491,7 +525,7 @@ impl Feature {
             access: source.access(),
             place,
             endpoint: None,
-            presets: &[],
+            presets: Presets::Native(&[]),
             source,
         }
     }
@@ -504,7 +538,9 @@ impl Feature {
     }
 
     pub const fn presets(mut self, presets: &'static [Preset]) -> Self {
-        self.presets = presets;
+        let old = std::mem::replace(&mut self.presets, Presets::Native(presets));
+        assert!(matches!(old, Presets::Native(_)));
+        std::mem::forget(old);
         self
     }
 
@@ -530,7 +566,7 @@ impl Feature {
         let Kind::Numeric { min, max, .. } = self.kind else {
             return None;
         };
-        let preset = self.presets.iter().find(|p| p.raw == raw)?;
+        let preset = self.presets.native().iter().find(|p| p.raw == raw)?;
         let value = self.source.conv()?.decode_int(raw)?.as_f64()?;
         let outside = min.is_some_and(|m| value < m - 1e-9) || max.is_some_and(|m| value > m + 1e-9);
         outside.then_some(preset)
@@ -549,7 +585,7 @@ impl Feature {
 
     /// Converts a validated value to the raw integer to write
     pub fn encode(&self, value: &Json) -> Result<i64> {
-        if let Some(preset) = value.as_str().and_then(|name| self.presets.iter().find(|p| p.name == name)) {
+        if let Some(preset) = value.as_str().and_then(|name| self.presets.native().iter().find(|p| p.name == name)) {
             return Ok(preset.raw);
         }
         match self.source.conv() {
@@ -599,7 +635,7 @@ impl Feature {
         match self.kind {
             Kind::Numeric { .. } if value.is_string() => {
                 let name = value.as_str().unwrap_or_default();
-                let Some(preset) = self.presets.iter().find(|p| p.name == name) else {
+                let Some(preset) = self.presets.native().iter().find(|p| p.name == name) else {
                     bail!("{}: invalid option {name}", self.label);
                 };
                 if self.special_preset(preset.raw).is_some() {

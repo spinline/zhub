@@ -118,7 +118,7 @@ export function tuyaRawIntegerWrites(expose, limit, multiplier=1) {
   return tuyaSteppedWrites({...expose,value_step:1/multiplier},limit);
 }
 
-export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {philipsLight, tuyaRawConverter, tuyaScaledConverters, tuyaSigned8Converter, legacyIasOccupancy, hiddenTuyaFeatures=[], expandPhilips=true, ikeaRestore=false}={}) {
+export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {philipsLight, tuyaWireMultiplier, tuyaSigned8Converter, legacyIasOccupancy, hiddenTuyaFeatures=[], expandPhilips=true, ikeaRestore=false}={}) {
   const inbound = [], outbound = [], expandedTuya = [];
   let expandedTuyaRemaining = expandedTuyaProfileLimit;
   const {model,manufacturer,endpoints:topology} = profile;
@@ -398,7 +398,8 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
             pushInbound({key:expose.mqtt_property,audit_property:id},{...source,cluster:0xef00},
               [0x19,0,command,0,1,source.dp,source.dp_type,0,bytes.length,...bytes],value,messageType,
               upstreamHandlesReport ? "tuya_dp_wire" : "legacy_tuya_ignored_report",
-              upstreamHandlesReport ? {tuya_signed8:signed8(expose) || undefined} : {expectNoConverter:true});
+              upstreamHandlesReport ? {tuya_signed8:signed8(expose) || undefined,
+                tuya_strict_binary:source.strict_binary_lookup ?? undefined} : {expectNoConverter:true});
           }
         }
       }
@@ -433,8 +434,7 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
         if (source.kind==="tuya" && source.dp_type===2 && expose.type==="numeric") {
           const referenceConverter = expose.value_step===undefined &&
             mapped.meta?.tuyaDatapoints?.find(([dp,name])=>dp===source.dp && name===key)?.[2];
-          const multiplier = referenceConverter && (referenceConverter===tuyaRawConverter
-            ? 1 : tuyaScaledConverters?.get(referenceConverter));
+          const multiplier = referenceConverter && tuyaWireMultiplier?.(referenceConverter);
           const standardValues = tuyaSteppedWrites(expose);
           const expanded = !standardValues.length;
           const values = multiplier ? tuyaRawIntegerWrites(expose, expandedTuyaWriteLimit, multiplier)
@@ -458,6 +458,8 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
         if (isTemperature) {
           values.push(...(expose.presets ?? []).map(({name})=>name));
           if (expose.path[0] === "color_temp_startup") values.push(65535);
+        } else if (source.kind==="tuya") {
+          for (const {value} of expose.presets ?? []) if (typeof value==="number" && !values.includes(value)) values.push(value);
         }
         if (standardBrightness && light && key === "brightness" && source.endpoint === levelEndpoint[0].id) {
           const add = (label,message,options={})=>outbound.push({...common,light,message,...options,

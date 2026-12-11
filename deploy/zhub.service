@@ -1,0 +1,16 @@
+[Unit]
+Description=Zhub Zigbee gateway
+After=local-fs.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStart=/opt/bin/zhub
+Restart=always
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStopSec=210
+
+[Install]
+WantedBy=multi-user.target

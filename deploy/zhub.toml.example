@@ -1,0 +1,14 @@
+# device = "/dev/ttyUSB0"
+# baudrate = 460800
+# flow_control = "software"  # none, software, or hardware
+# listen = "0.0.0.0:8099"
+# state = "/opt/var/lib/zhub/state.json"
+[log]
+# file = "/opt/var/log/zhub.log"
+# level = "info,ziggurat_driver=warn"
+
+[ota]
+block_delay_ms = 250
+busy_block_delay_ms = 350
+max_block_size = 50
+idle_timeout_seconds = 600

@@ -75,6 +75,7 @@ fn inventory(device: &Device, features: &[Feature], measurement_cache: &mut Meas
                 "text": matches!(conv, devices::Conv::Text),
                 "tuya_single_relay": crate::mqtt::tuya_single_relay(device, feature),
                 "binary_on": match conv { devices::Conv::Bool { on, .. } => Some(*on), _ => None },
+                "strict_binary_lookup": match conv { devices::Conv::StrictBool { on, off } => Some([*on,*off]), _ => None },
             }),
             Source::RemoteOnOff(_) => json!({"kind":"remote_on_off"}),
             Source::Command(command @ (devices::Command::Identify | devices::Command::StandardEffect |
@@ -146,6 +147,12 @@ fn catalog_inventory() -> Result<()> {
             }
         }
         device.endpoints.sort_unstable_by_key(|ep| ep.id);
+        if devices::catalog::tuya_state_report_only(&device) {
+            assert!(feature_read_plan(&device, "on").is_err());
+            device.state.insert("on".into(), json!(false));
+            assert!(matches!(feature_read_plan(&device, "on")?, FeatureRead::Cached));
+            device.state.remove("on");
+        }
 
         let factors = interview_factor_reads(&device, &features);
         for (&(ep, cluster, _), attributes) in &factors {

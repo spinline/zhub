@@ -77,9 +77,7 @@ pub struct Settings {
     pub ui_auth: Option<UiAuth>,
 }
 
-/// A salted, stretched hash of the web UI password. The derived key is also what the
-/// browser keeps in its cookie, so a hash leaked from the state file still logs in; the
-/// password itself is not kept anywhere.
+/// Password verifier. Browser sessions are separate and exist only in memory.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UiAuth {
     pub salt: String,
@@ -109,7 +107,7 @@ impl UiAuth {
         constant_time_eq(Self::derive(&self.salt, password).as_bytes(), self.key.as_bytes())
     }
 
-    /// The cookie the browser shows on every request
+    /// Verify the credential associated with a server-side session
     pub fn accepts_key(&self, key: &str) -> bool {
         constant_time_eq(key.as_bytes(), self.key.as_bytes())
     }

@@ -23,6 +23,10 @@ const exposes = {
   "e.current": { key: "current", label: "Current", unit: "A" },
   "e.voltage": { key: "voltage", label: "Voltage", unit: "V" },
   "e.energy": { key: "energy", label: "Energy", unit: "kWh" },
+  "e.produced_energy": {key:"produced_energy",label:"Produced energy",unit:"kWh",description:"Sum of produced energy"},
+  "e.power_factor": {key:"power_factor",label:"Power factor",unit:"",description:"Instantaneous measured power factor"},
+  "e.ac_frequency": {key:"ac_frequency",label:"AC frequency",unit:"Hz",description:"Measured electrical AC frequency"},
+  "e.co": {key:"co",label:"CO",unit:"ppm",description:"The measured CO (carbon monoxide) value"},
   "e.voc": { key: "voc", label: "VOC", unit: "µg/m³" },
   "e.pm1": { key: "pm1", label: "PM1", unit: "µg/m³" },
   "e.pm10": { key: "pm10", label: "PM10", unit: "µg/m³" },
@@ -36,11 +40,18 @@ const exposes = {
   "e.gas": { key: "gas", label: "Gas", binary: true },
   "e.carbon_monoxide": { key: "carbon_monoxide", label: "Carbon monoxide", binary: true },
   "e.test": { key: "test", label: "Test", binary: true },
+  "tuya.exposes.gasValue": {key:"gas_value",label:"Gas value",unit:"",description:"Measured gas concentration"},
+  "tuya.exposes.selfTest": {key:"self_test",label:"Self test",binary:true,writable:true,place:"config",
+    description:"Indicates whether the device is being self-tested"},
+  "tuya.exposes.selfTestResult": {key:"self_test_result",label:"Self test result",enumValues:["checking","success","failure","others"],
+    description:"Result of the self-test"},
+  "tuya.exposes.silence": {key:"silence",label:"Silence",binary:true,writable:true,place:"config",description:"Silence the alarm"},
   "tuya.exposes.faultAlarm": { key: "fault_alarm", label: "Fault alarm", binary: true, place: "diagnostic" },
   "e.vibration": { key: "vibration", label: "Vibration", binary: true, description: "Indicates whether the device detected vibration" },
   "e.tilt": { key: "tilt", label: "Tilt", binary: true, description: "Indicates whether the device detected tilt" },
   "e.contact": { key: "contact", label: "Contact", binary: true },
   "e.switch": { key: "state", localKey: "on", label: "State", binary: true, writable: true },
+  "tuya.exposes.switch": {key:"state",localKey:"on",label:"State",binary:true,writable:true,reportOnlyState:true},
   "tuya.exposes.switchType": { key: "switch_type", label: "Switch type", place: "config", writable: true, enumValues: ["toggle", "state", "momentary"] },
   "tuya.exposes.batteryState": { key: "battery_state", label: "Battery state", place: "diagnostic" },
   "tuya.exposes.temperatureUnit": { key: "temperature_unit", label: "Temperature unit", place: "config", writable: true },
@@ -48,6 +59,19 @@ const exposes = {
     unit:"°C",place:"config",writable:true,limits:{min:-2,max:2,step:0.1},description:"Temperature calibration"},
   "tuya.exposes.humidityCalibration": {key:"humidity_calibration",label:"Humidity calibration",
     unit:"%",place:"config",writable:true,limits:{min:-30,max:30,step:1},description:"Humidity calibration"},
+  "tuya.exposes.soilCalibration": {key:"soil_calibration",label:"Soil moisture calibration",unit:"%",place:"config",writable:true,
+    limits:{min:-30,max:30,step:1},description:"Offset for measured soil moisture"},
+  "tuya.exposes.soilWarning": {key:"soil_warning",label:"Soil warning",unit:"%",place:"config",writable:true,
+    limits:{min:0,max:100,step:1},description:"Soil water shortage humidity value"},
+};
+
+const phaseExposes = {
+  voltageWithPhase: ["voltage","Voltage","V","Measured electrical potential value"],
+  powerWithPhase: ["power","Power","W","Instantaneous measured power"],
+  currentWithPhase: ["current","Current","A","Instantaneous measured electrical current"],
+  powerFactorWithPhase: ["power_factor","Power factor","%","Instantaneous measured power factor"],
+  energyWithPhase: ["energy","Energy","kWh","Sum of consumed energy"],
+  energyProducedWithPhase: ["energy_produced","Energy produced","kWh","Sum of produced energy"],
 };
 
 const converters = {
@@ -80,6 +104,7 @@ const converters = {
     return checkedEnum(expose,expose.key,labels);
   },
   batteryState: (expose) => enumExpose(expose, "battery_state", "number", ["low", "medium", "high"]),
+  selfTestResult: expose => enumExpose(expose, "self_test_result", "number", ["checking","success","failure","others"]),
   countdown: (expose) => numericExpose(expose, 1),
   powerOnBehavior: (expose) => enumExpose(expose, "power_on_behavior", "number", ["off", "on", "previous"]),
   powerOnBehaviorEnum: (expose) => enumExpose(expose, "power_on_behavior", "enum", ["off", "on", "previous"]),
@@ -136,7 +161,9 @@ function parameterizedConverter(expose, converter) {
     return readOnlyScale(expose, 1, value);
   if (name === "tuya.valueConverterBasic.multiplyBy")
     return readOnlyScale(expose, value, 1);
-  return readOnlyScale(expose, 1, value);
+  if (!expose.writable) return readOnlyScale(expose, 1, value);
+  requireThat(Number.isSafeInteger(value), "writable Tuya divisor must be an integer");
+  return numericExpose(expose, value);
 }
 
 const scalingCalls = new Set(["tuya.valueConverterBasic.divideBy", "tuya.valueConverterBasic.divideByFromOnly",
@@ -165,8 +192,9 @@ function checkedEnum(expose, key, values) {
 
 function literalLookup(expose, converter) {
   const [map] = converter.arguments;
-  requireThat(converter.arguments.length === 1 && ts.isObjectLiteralExpression(map) && expose.enumValues,
-    "lookup requires a literal enum expose and a fixed mapping");
+  const labels = expose.mqttOnOff ? ["ON", "OFF"] : expose.enumValues;
+  requireThat(converter.arguments.length === 1 && ts.isObjectLiteralExpression(map) && labels,
+    "lookup requires literal exposed options and a fixed mapping");
   let wire;
   const options = map.properties.map(entry => {
     requireThat(ts.isPropertyAssignment(entry) && (ts.isIdentifier(entry.name) || ts.isStringLiteral(entry.name)),
@@ -182,9 +210,13 @@ function literalLookup(expose, converter) {
     requireThat(Number.isInteger(numeric) && numeric >= 0 && numeric <= 255, "lookup value outside supported range");
     return {raw: numeric, value};
   });
-  requireThat(options.length === expose.enumValues.length &&
+  requireThat(options.length === labels.length &&
     new Set(options.map(option => option.raw)).size === options.length &&
-    expose.enumValues.every(value => options.some(option => option.value === value)), "lookup does not match exposed enum values");
+    labels.every(value => options.some(option => option.value === value)), "lookup does not match exposed values");
+  if (expose.mqttOnOff) {
+    const codes = Object.fromEntries(options.map(({raw,value})=>[value,raw]));
+    return {...binaryExpose(expose, codes.ON, codes.OFF, wire),strict:true};
+  }
   return {type:"enum", wire, options};
 }
 
@@ -373,10 +405,31 @@ function relayExposes(nodes, channels) {
 }
 
 function standaloneExpose(node) {
+  if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+    const factory = node.expression.expression;
+    if (call(factory, "e.switch") && node.expression.name.text === "setAccess") {
+      const [key, access] = node.arguments;
+      requireThat(factory.arguments.length === 0 && node.arguments.length === 2 &&
+        literal(key, "switch access property") === "state" && access.getText() === "ea.STATE_SET", "unsupported switch access");
+      return {...exposes["tuya.exposes.switch"]};
+    }
+    if (call(factory, "e.power_on_behavior") && node.expression.name.text === "withAccess") return powerOnBehavior(node);
+  }
   const methods = new Map();
+  const presets = [];
   while (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
     const name = node.expression.name.text;
     if (!name.startsWith("with")) break;
+    if (name === "withPreset") {
+      const [label, value, description] = node.arguments;
+      const negative = value && ts.isPrefixUnaryExpression(value) && value.operator === ts.SyntaxKind.MinusToken;
+      const number = negative ? value.operand : value;
+      requireThat(node.arguments.length === 3 && number && ts.isNumericLiteral(number), "unsupported numeric preset");
+      presets.unshift({name:literal(label,"preset name"),value:Number(number.text) * (negative ? -1 : 1),
+        description:literal(description,"preset description")});
+      node = node.expression.expression;
+      continue;
+    }
     requireThat(node.arguments.length === 1 && !methods.has(name), `unsupported expose option ${name}`);
     methods.set(name, node.arguments[0]);
     node = node.expression.expression;
@@ -385,6 +438,17 @@ function standaloneExpose(node) {
   const name = node.expression.getText().replace(/\s/g, "");
   const description = methods.has("withDescription") ? literal(methods.get("withDescription"), "description") : undefined;
   methods.delete("withDescription");
+  requireThat(!presets.length || name === "e.numeric", "presets require a numeric expose");
+  const phaseFactory = name.startsWith("tuya.exposes.") && name.slice("tuya.exposes.".length);
+  if (phaseFactory && Object.hasOwn(phaseExposes, phaseFactory)) {
+    const phase = literal(node.arguments[0], "phase");
+    requireThat(node.arguments.length === 1 && methods.size === 0 && ["a","b","c","l1","l2","l3"].includes(phase),
+      `unsupported phase expose ${name}`);
+    const [key, label, unit, detail] = phaseExposes[phaseFactory];
+    const displayPhase = phase.toUpperCase();
+    return {key:`${key}_${phase}`,label:`${label} · ${displayPhase}`,unit,
+      description:description ?? `${detail} (phase ${displayPhase})`};
+  }
   if (Object.hasOwn(exposes, name)) {
     const preset = exposes[name];
     const override = methods.get("withUnit");
@@ -435,7 +499,10 @@ function standaloneExpose(node) {
   }
   requireThat(!writable || (Number.isFinite(limits.min) && Number.isFinite(limits.max)
     && limits.min <= limits.max && (limits.step === undefined || limits.step > 0)), `missing or invalid numeric bounds for ${key}`);
-  return { ...feature, unit, limits };
+  requireThat(!presets.length || writable && presets.length <= 16 && new Set(presets.map(preset=>preset.name)).size === presets.length &&
+    presets.every(preset=>preset.name.length > 0 && preset.name.length <= 64 && preset.description.length <= 512 &&
+      Number.isFinite(preset.value) && preset.value >= limits.min && preset.value <= limits.max), `invalid presets for ${key}`);
+  return { ...feature, unit, limits, ...(presets.length && {presets}) };
 }
 
 function announceQuery(option, manufacturer) {
@@ -633,6 +700,7 @@ function convert(definition, manufacturer, zigbeeModel, {generated=false}={}) {
       ...(expose.writable ? { writable: true } : {}),
       ...(expose.description !== undefined ? { description: expose.description } : {}),
       ...(expose.mqttOnOff ? { mqtt_on_off: true } : {}),
+      ...(expose.presets ? { presets: expose.presets } : {}),
       kind,
     };
   });
@@ -671,6 +739,7 @@ function convert(definition, manufacturer, zigbeeModel, {generated=false}={}) {
     description: literal(property(definition, "description"), "description"),
     card: relays || features.some((feature) => feature.key === "on") ? "outlet" : "sensor",
     ...(relays ? { tuya_endpoint: relays.endpoint } : {}),
+    ...(profileExposes.some(expose=>expose.reportOnlyState) ? { tuya_state_report_only: true } : {}),
     ...(property(config, "timeStart")?.text === "1970" ? { tuya_time_since_2000: false } : {}),
     ...(queryOnAnnounce ? { query_on_announce: true } : {}),
     features,

@@ -15,6 +15,97 @@ const supported = {
 `;
 const empty = { version: 1, profiles: [] };
 
+test("keeps numeric presets and converts bidirectional fixed divisors", () => {
+  const source = fixture
+    .replace("e.temperature(), tuya.exposes.temperatureUnit()",
+      'e.numeric("interval", ea.STATE_SET).withValueMin(0).withValueMax(3600).withPreset("initial", 30, "Default value").withPreset("fast", 5, "Fast mode")')
+    .replace('[1, "temperature", tuya.valueConverter.divideBy10], [9, "temperature_unit", tuya.valueConverter.temperatureUnitEnum]',
+      '[1,"interval",tuya.valueConverterBasic.divideBy(1)]');
+  const parsed = ts.createSourceFile("device.ts", source, ts.ScriptTarget.Latest, true);
+  const profile = convertTuyaDefinition(parsed.statements[0].declarationList.declarations[0].initializer,
+    "_TZE_example", "TS0601", {generated:true});
+  assert.equal(profile.features[0].kind.divisor, 1);
+  assert.equal(profile.features[0].kind.step, undefined);
+  assert.deepEqual(profile.features[0].presets, [
+    {name:"initial",value:30,description:"Default value"}, {name:"fast",value:5,description:"Fast mode"},
+  ]);
+  assert.throws(()=>importProfiles(source.replace('"fast", 5','"initial", 5'), empty, ["_TZE_example"]), /invalid presets/);
+  assert.throws(()=>importProfiles(source.replace('"fast", 5','"fast", 4000'), empty, ["_TZE_example"]), /invalid presets/);
+  assert.throws(()=>importProfiles(source.replace('"fast", 5','"fast", limit'), empty, ["_TZE_example"]), /unsupported numeric preset/);
+});
+
+test("compiles only complete literal ON/OFF mappings as strict binary lookups", () => {
+  const source = fixture
+    .replace("e.temperature(), tuya.exposes.temperatureUnit()", 'e.binary("quiet", ea.STATE_SET, "ON", "OFF")')
+    .replace('[1, "temperature", tuya.valueConverter.divideBy10], [9, "temperature_unit", tuya.valueConverter.temperatureUnitEnum]',
+      '[1,"quiet",tuya.valueConverterBasic.lookup({ON:tuya.enum(2),OFF:tuya.enum(1)})]');
+  const [{features:[feature]}] = importProfiles(source,empty,["_TZE_example"]).profiles;
+  assert.equal(feature.mqtt_on_off,true);
+  assert.deepEqual(feature.kind,{type:"binary",wire:"enum",on:2,off:1,strict:true});
+  assert.throws(()=>importProfiles(source.replace("OFF:tuya.enum(1)", "OFF:tuya.enum(2)"),empty,["_TZE_example"]),/lookup does not match/);
+  assert.throws(()=>importProfiles(source.replace("OFF:tuya.enum(1)", "OFF:1"),empty,["_TZE_example"]),/mixed lookup wire types/);
+});
+
+test("marks explicitly report-only switch state and preserves the saved-state setting", () => {
+  const source = fixture
+    .replace("e.temperature(), tuya.exposes.temperatureUnit()",
+      'e.switch().setAccess("state", ea.STATE_SET), e.power_on_behavior().withAccess(ea.STATE_SET)')
+    .replace('[1, "temperature", tuya.valueConverter.divideBy10], [9, "temperature_unit", tuya.valueConverter.temperatureUnitEnum]',
+      '[1,"state",tuya.valueConverter.onOff], [9,"power_on_behavior",tuya.valueConverter.powerOnBehaviorEnum]');
+  const [profile] = importProfiles(source,empty,["_TZE_example"]).profiles;
+  assert.equal(profile.tuya_state_report_only,true);
+  assert.deepEqual(profile.features.map(({key,writable})=>[key,writable]),[["on",true],["power_on_behavior",true]]);
+  const [withoutOverride] = importProfiles(source.replace('e.switch().setAccess("state", ea.STATE_SET)', 'e.switch()'),
+    empty,["_TZE_example"]).profiles;
+  assert.equal(withoutOverride.tuya_state_report_only,undefined);
+  const [helper] = importProfiles(source.replace('e.switch().setAccess("state", ea.STATE_SET)', 'tuya.exposes.switch()'),
+    empty,["_TZE_example"]).profiles;
+  assert.deepEqual(helper, profile);
+  assert.throws(()=>importProfiles(source.replace('"state", ea.STATE_SET','"state", ea.STATE'),empty,["_TZE_example"]),/unsupported switch access/);
+});
+
+test("preserves soil offset and moisture alarm bounds", () => {
+  const source = fixture
+    .replace("e.temperature(), tuya.exposes.temperatureUnit()", 'tuya.exposes.soilCalibration(), tuya.exposes.soilWarning()')
+    .replace('[1, "temperature", tuya.valueConverter.divideBy10], [9, "temperature_unit", tuya.valueConverter.temperatureUnitEnum]',
+      '[1,"soil_calibration",tuya.valueConverter.raw], [9,"soil_warning",tuya.valueConverter.raw]');
+  const [{features}] = importProfiles(source,empty,["_TZE_example"]).profiles;
+  assert.deepEqual(features.map(({kind,writable})=>[kind.min,kind.max,kind.step,kind.unit,writable]),
+    [[-30,30,1,"%",true],[0,100,1,"%",true]]);
+});
+
+test("preserves phase-specific measurement keys and independent Tuya datapoint scales", () => {
+  const source = fixture
+    .replace("e.temperature(), tuya.exposes.temperatureUnit()",
+      'tuya.exposes.voltageWithPhase("a"), tuya.exposes.currentWithPhase("l2"), e.power_factor().withUnit("%")')
+    .replace('[1, "temperature", tuya.valueConverter.divideBy10], [9, "temperature_unit", tuya.valueConverter.temperatureUnitEnum]',
+      '[1, "voltage_a", tuya.valueConverter.divideBy10], [9, "current_l2", tuya.valueConverter.divideBy1000], [11, "power_factor", tuya.valueConverter.raw]');
+  const [{features}] = importProfiles(source, empty, ["_TZE_example"]).profiles;
+  assert.deepEqual(features.map(({key,dp,kind,writable})=>[key,dp,kind.unit,kind.divisor,writable]), [
+    ["voltage_a",1,"V",10,undefined], ["current_l2",9,"A",1000,undefined], ["power_factor",11,"%",1,undefined],
+  ]);
+  assert.throws(()=>importProfiles(source.replace('WithPhase("a")','WithPhase(phase)'),empty,["_TZE_example"]),/phase must be a literal/);
+  assert.throws(()=>importProfiles(source.replace('WithPhase("a")','WithPhase("unknown")'),empty,["_TZE_example"]),/unsupported phase expose/);
+});
+
+test("preserves alarm observations, self-test outcomes, and Boolean alarm commands", () => {
+  const source = fixture
+    .replace("e.temperature(), tuya.exposes.temperatureUnit()",
+      'tuya.exposes.gasValue().withUnit("LEL"), tuya.exposes.selfTest(), tuya.exposes.selfTestResult(), tuya.exposes.silence()')
+    .replace('[1, "temperature", tuya.valueConverter.divideBy10], [9, "temperature_unit", tuya.valueConverter.temperatureUnitEnum]',
+      '[1, "gas_value", tuya.valueConverter.divideBy10], [8,"self_test",tuya.valueConverter.raw], '+
+      '[9,"self_test_result",tuya.valueConverter.selfTestResult], [16,"silence",tuya.valueConverter.raw]');
+  const [{features:[gas,selfTest,result,silence]}] = importProfiles(source, empty, ["_TZE_example"]).profiles;
+  assert.deepEqual(gas.kind,{type:"number",unit:"LEL",divisor:10});
+  assert.equal(gas.writable,undefined);
+  assert.equal(result.kind.wire,"number");
+  assert.deepEqual(result.kind.options.map(({raw,value})=>[raw,value]),[[0,"checking"],[1,"success"],[2,"failure"],[3,"others"]]);
+  for (const command of [selfTest,silence]) {
+    assert.equal(command.writable,true);
+    assert.deepEqual(command.kind,{type:"binary",wire:"bool",on:1,off:0});
+  }
+});
+
 test("keeps Boolean raw datapoints distinct from numeric alarm values", () => {
   const source = `const device = {
     fingerprint: tuya.fingerprint("TS0601", ["_TZE_alarm"]),

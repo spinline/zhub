@@ -132,6 +132,31 @@ async fn firmware_login(State(setup): State<Arc<firmware::Setup>>, Json(body): J
 
 // ---- Web UI password (Zigbee2MQTT's frontend.auth_token) ----
 
+// Browser tokens are independent and expire on restart. Never send the password hash.
+struct Session {
+    token: String,
+    owner: String,
+    issued: std::time::Instant,
+}
+
+static SESSIONS: std::sync::Mutex<Vec<Session>> = std::sync::Mutex::new(Vec::new());
+const SESSION_TTL: Duration = Duration::from_secs(30 * 86400);
+
+fn issue_session(owner: String) -> String {
+    let token = crate::store::hex(&crate::store::random_bytes::<32>());
+    let mut sessions = SESSIONS.lock().unwrap();
+    sessions.retain(|s| s.issued.elapsed() < SESSION_TTL);
+    if sessions.len() >= 32 { sessions.remove(0); }
+    sessions.push(Session { token: token.clone(), owner, issued: std::time::Instant::now() });
+    token
+}
+
+fn authorized(auth: Option<&UiAuth>, token: Option<&str>) -> bool {
+    let Some(auth) = auth else { return true };
+    SESSIONS.lock().unwrap().iter().any(|s| Some(s.token.as_str()) == token
+        && s.issued.elapsed() < SESSION_TTL && auth.accepts_key(&s.owner))
+}
+
 const AUTH_COOKIE: &str = "zhub_auth";
 
 fn cookie<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
@@ -145,7 +170,7 @@ fn cookie<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str>
 
 fn auth_cookie(key: Option<&str>) -> String {
     match key {
-        Some(key) => format!("{AUTH_COOKIE}={key}; Path=/; HttpOnly; SameSite=Strict; Max-Age=31536000"),
+        Some(key) => format!("{AUTH_COOKIE}={key}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000"),
         None => format!("{AUTH_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"),
     }
 }
@@ -163,11 +188,7 @@ async fn require_password(
 async fn require_auth(auth: Option<&UiAuth>, request: Request, next: axum::middleware::Next) -> Response {
     let path = request.uri().path();
     let open = !path.starts_with("/api/") || path == "/api/login" || path == "/api/logout";
-    let allowed = open
-        || match auth {
-            None => true,
-            Some(auth) => cookie(request.headers(), AUTH_COOKIE).is_some_and(|key| auth.accepts_key(key)),
-        };
+    let allowed = open || authorized(auth, cookie(request.headers(), AUTH_COOKIE));
     if allowed {
         next.run(request).await
     } else {
@@ -197,10 +218,13 @@ async fn password_login(auth: Option<UiAuth>, body: Login) -> Response {
         tokio::time::sleep(Duration::from_secs(1)).await;
         return (StatusCode::UNAUTHORIZED, Json(json!({ "error": "wrong password", "auth": true }))).into_response();
     }
-    ([(header::SET_COOKIE, auth_cookie(Some(&key)))], Json(json!({ "ok": true }))).into_response()
+    ([(header::SET_COOKIE, auth_cookie(Some(&issue_session(key))))], Json(json!({ "ok": true }))).into_response()
 }
 
-async fn logout() -> Response {
+async fn logout(headers: HeaderMap) -> Response {
+    if let Some(token) = cookie(&headers, AUTH_COOKIE) {
+        SESSIONS.lock().unwrap().retain(|s| s.token != token);
+    }
     ([(header::SET_COOKIE, auth_cookie(None))], Json(json!({ "ok": true }))).into_response()
 }
 
@@ -213,7 +237,7 @@ struct NewPassword {
 async fn set_password(State(hub): State<Arc<Hub>>, Json(body): Json<NewPassword>) -> Result<Response, ApiError> {
     let password = body.password.filter(|p| !p.is_empty());
     let key = tokio::task::spawn_blocking(move || hub.set_ui_password(password.as_deref())).await.map_err(anyhow::Error::from)??;
-    Ok(([(header::SET_COOKIE, auth_cookie(key.as_deref()))], Json(json!({ "ok": true }))).into_response())
+    Ok(([(header::SET_COOKIE, auth_cookie(key.map(issue_session).as_deref()))], Json(json!({ "ok": true }))).into_response())
 }
 
 struct ApiError(anyhow::Error);
@@ -592,11 +616,13 @@ async fn logs(State(hub): State<Arc<Hub>>, Query(query): Query<LogsQuery>) -> Ap
 }
 
 async fn events(
+    headers: HeaderMap,
     State(hub): State<Arc<Hub>>,
 ) -> Sse<impl Stream<Item = Result<SseEvent, Infallible>>> {
+    let token = cookie(&headers, AUTH_COOKIE).map(str::to_owned);
     let stream = BroadcastStream::new(hub.subscribe())
         // End this stream on lag so EventSource reconnects and reloads the snapshot.
-        .take_while(|event| std::future::ready(event.is_ok()))
+        .take_while(move |event| std::future::ready(event.is_ok() && authorized(hub.ui_auth().as_ref(), token.as_deref())))
         .filter_map(|event| async move {
             SseEvent::default().json_data(event.ok()?).ok().map(Ok)
         });
@@ -736,5 +762,25 @@ mod tests {
         assert_eq!(cookie(&headers, AUTH_COOKIE), Some("abc123"));
         headers.insert(header::COOKIE, "zhub_authx=1".parse().unwrap());
         assert_eq!(cookie(&headers, AUTH_COOKIE), None);
+    }
+}
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    #[tokio::test]
+    async fn logout_revokes_only_one_session() {
+        let auth = UiAuth::new("example");
+        let a = issue_session(auth.key.clone());
+        let b = issue_session(auth.key.clone());
+        assert!(authorized(None, None));
+        assert!(!authorized(Some(&auth), Some(&auth.key)));
+        assert!(authorized(Some(&auth), Some(&a)));
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, format!("{AUTH_COOKIE}={a}").parse().unwrap());
+        let _ = logout(headers).await;
+        assert!(!authorized(Some(&auth), Some(&a)));
+        assert!(authorized(Some(&auth), Some(&b)));
+        assert!(!authorized(Some(&UiAuth::new("changed")), Some(&b)));
     }
 }

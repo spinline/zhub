@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
-use super::{Card, Conv, Definition, Feature, Kind, Place, Report, Source, TimeBase, Write, Shared, EnumLabels};
+use super::{Card, Conv, Definition, Feature, Kind, Place, Report, Source, TimeBase, Write, Shared, EnumLabels, NumericPreset, Presets};
 use crate::store::Device;
 use crate::tuya::dp_type;
 use crate::zcl::{cluster, types};
@@ -132,7 +132,7 @@ impl Compatibility {
         let minimum = version(&self.minimum_zhub_version).context("invalid minimum Zhub version")?;
         ensure!(minimum <= version(env!("CARGO_PKG_VERSION")).expect("numeric Zhub version"),
             "catalog requires Zhub {}", self.minimum_zhub_version);
-        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "legacy_ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1" | "standard_color_v1" | "zigbee_ota_v1" | "ikea_light_v1" | "ikea_via_color_v1" | "philips_light_v1" | "physical_color_temp_range_v1" | "float_measurements_v1" | "legacy_tuya_sensors_v1" | "legacy_measurements_v1" | "hidden_tuya_datapoints_v1")),
+        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "legacy_ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1" | "standard_color_v1" | "zigbee_ota_v1" | "ikea_light_v1" | "ikea_via_color_v1" | "philips_light_v1" | "physical_color_temp_range_v1" | "float_measurements_v1" | "legacy_tuya_sensors_v1" | "legacy_measurements_v1" | "hidden_tuya_datapoints_v1" | "tuya_report_only_state_v1" | "tuya_numeric_presets_v1" | "tuya_strict_binary_lookup_v1")),
             "catalog requires an unsupported capability");
         Ok(())
     }
@@ -167,6 +167,7 @@ struct LoadedProfile {
     revision: [u8; 32],
     query_on_announce: bool,
     legacy_tuya_sensor: bool,
+    tuya_state_report_only: bool,
     skip_default_response: bool,
     ota: Option<bool>,
     ikea_off_transition: bool,
@@ -193,6 +194,8 @@ struct Profile {
     query_on_announce: bool,
     #[serde(default)]
     legacy_tuya_sensor: bool,
+    #[serde(default)]
+    tuya_state_report_only: bool,
     #[serde(default)]
     skip_default_response: bool,
     ota: Option<bool>,
@@ -231,6 +234,8 @@ struct Field {
     writable: bool,
     #[serde(default)]
     mqtt_on_off: bool,
+    #[serde(default)]
+    presets: Vec<NumericPreset>,
     kind: FieldKind,
 }
 
@@ -266,6 +271,8 @@ enum FieldKind {
         wire: Option<DiscreteWire>,
         on: u8,
         off: u8,
+        #[serde(default)]
+        strict: bool,
     },
     Enum {
         wire: Option<DiscreteWire>,
@@ -382,6 +389,10 @@ impl Profile {
             ensure!(!profile.legacy_tuya_sensor || (!profile.query_on_announce
                 && profile.features.iter().all(|field| field.dp.is_some() && !field.writable)),
                 "legacy Tuya sensor profiles require passive datapoints");
+            ensure!(!profile.tuya_state_report_only || (profile.card == Card::Outlet &&
+                profile.features.iter().any(|field| field.key == "on" && field.writable && field.dp.is_some() &&
+                    matches!(field.kind, FieldKind::Binary {wire:Some(DiscreteWire::Bool), ..}))),
+                "report-only Tuya state requires a writable Boolean relay datapoint");
             for feature in &profile.features {
                 ensure!(
                     !feature.key.is_empty()
@@ -474,6 +485,7 @@ impl Profile {
             })),
             query_on_announce: self.query_on_announce,
             legacy_tuya_sensor: self.legacy_tuya_sensor,
+            tuya_state_report_only: self.tuya_state_report_only,
             skip_default_response: self.skip_default_response,
             ota: self.ota,
             ikea_off_transition: self.ikea_off_transition,
@@ -550,6 +562,24 @@ impl Field {
             !self.mqtt_on_off || matches!(self.kind, FieldKind::Binary { .. }),
             "MQTT on/off requires a binary field"
         );
+        if !self.presets.is_empty() {
+            let FieldKind::Number { min: Some(min), max: Some(max), divisor, invalid, step, range_keys: None, .. } = &self.kind else {
+                anyhow::bail!("presets require a bounded numeric field");
+            };
+            ensure!(self.dp.is_some() && self.writable && self.presets.len() <= 16, "invalid Tuya numeric preset list");
+            let mut names = BTreeSet::new();
+            for preset in &self.presets {
+                let raw = preset.value * divisor;
+                let on_step = step.is_none_or(|step| {
+                    let steps = (preset.value - min) / step;
+                    (steps - steps.round()).abs() < 1e-7
+                });
+                ensure!(!preset.name.is_empty() && preset.name.len() <= 64 && preset.description.len() <= 512 &&
+                    names.insert(&preset.name) && (*min..=*max).contains(&preset.value) && on_step &&
+                    (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&raw) &&
+                    (raw - raw.round()).abs() < 1e-7 && *invalid != Some(raw.round() as i64), "invalid Tuya numeric preset");
+            }
+        }
         match &self.kind {
             FieldKind::Number {
                 divisor,
@@ -568,13 +598,15 @@ impl Field {
                     "step must be positive"
                 );
             }
-            FieldKind::Binary { wire, on, off } => {
+            FieldKind::Binary { wire, on, off, strict } => {
                 ensure!(
                     wire.is_some() == self.dp.is_some()
                         && on != off
                         && wire.is_none_or(|wire| wire.accepts(*on) && wire.accepts(*off)),
                     "invalid binary values"
                 );
+                ensure!(!strict || matches!(wire, Some(DiscreteWire::Enum | DiscreteWire::Number)),
+                    "strict binary lookup requires a Tuya enum or numeric datapoint");
             }
             FieldKind::Enum { wire, options } => {
                 ensure!(!options.is_empty(), "empty enum");
@@ -729,16 +761,11 @@ impl Field {
                     },
                 ),
             ),
-            FieldKind::Binary { wire, on, off } => (
-                Kind::Binary,
-                source(
-                    wire.map_or(dp_type::BOOL, DiscreteWire::ty),
-                    Conv::Bool {
-                        on: i64::from(*on),
-                        off: i64::from(*off),
-                    },
-                ),
-            ),
+            FieldKind::Binary { wire, on, off, strict } => {
+                let (on, off) = (i64::from(*on), i64::from(*off));
+                let conv = if *strict { Conv::StrictBool { on, off } } else { Conv::Bool { on, off } };
+                (Kind::Binary, source(wire.map_or(dp_type::BOOL, DiscreteWire::ty), conv))
+            }
             FieldKind::Enum { wire, options } => {
                 let mut seen = BTreeSet::new();
                 let raw: Arc<[(i64, Shared<str>)]> = options.iter()
@@ -813,9 +840,11 @@ impl Field {
             ),
         };
         let access = if self.writable { source.access() } else { super::Access::Read };
+        let presets = if self.presets.is_empty() { Presets::Native(&[]) }
+            else { Presets::Catalog(Shared::Owned(self.presets.into())) };
         Feature { key: Shared::owned(self.key), label: Shared::owned(self.label),
             description: Shared::owned(self.description), kind, source, place: self.place,
-            access, endpoint: self.zcl.as_ref().and_then(|zcl| zcl.endpoint), presets: &[] }
+            access, endpoint: self.zcl.as_ref().and_then(|zcl| zcl.endpoint), presets }
     }
 }
 
@@ -1183,6 +1212,10 @@ pub(crate) fn legacy_tuya_sensor(device: &Device) -> bool {
     profile(device).is_some_and(|profile| profile.legacy_tuya_sensor)
 }
 
+pub(crate) fn tuya_state_report_only(device: &Device) -> bool {
+    profile(device).is_some_and(|profile| profile.tuya_state_report_only)
+}
+
 pub(crate) fn display_model(device: &Device) -> Option<Shared<str>> {
     profile(device).and_then(|profile| profile.display_model.clone())
 }
@@ -1439,6 +1472,41 @@ pub fn rollback(directory: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn numeric_presets_are_wire_values_and_preserve_validation() {
+        let mut profile = json!({
+            "model":"test", "manufacturer":"_test", "description":"test", "card":"sensor",
+            "features":[{"key":"interval","label":"Interval","place":"config","dp":1,"writable":true,
+                "kind":{"type":"number","unit":"s","min":5,"max":60,"step":5,"divisor":2},
+                "presets":[{"name":"default","value":30,"description":"Default value"}]}]
+        });
+        let decoded: Profile = serde_json::from_value(profile.clone()).unwrap();
+        decoded.validate().unwrap();
+        let compiled = decoded.compile();
+        let feature = &compiled.definition.features[0];
+        let device = Device::new("00:00:00:00:00:00:00:00".into(), 1);
+        assert_eq!(json!(feature)["presets"][0]["value"], json!(30.0));
+        assert_eq!(feature.encode(&feature.validate(&device, json!(30)).unwrap()).unwrap(), 60);
+        assert!(feature.validate(&device, json!("default")).is_err());
+        profile["features"][0]["presets"][0]["value"] = json!(31);
+        assert!(serde_json::from_value::<Profile>(profile).unwrap().validate().is_err());
+    }
+
+    #[test]
+    fn strict_tuya_binary_lookup_safely_ignores_unspecified_codes() {
+        let field: Field = serde_json::from_value(json!({
+            "key":"quiet","label":"Quiet","place":"config","dp":1,"writable":true,"mqtt_on_off":true,
+            "kind":{"type":"binary","wire":"enum","on":2,"off":1,"strict":true}
+        })).unwrap();
+        field.validate().unwrap();
+        let feature = field.compile();
+        assert_eq!(feature.decode_int(2), Some(json!(true)));
+        assert_eq!(feature.decode_int(1), Some(json!(false)));
+        assert_eq!(feature.decode_int(0), None);
+        assert_eq!(feature.encode(&json!(true)).unwrap(), 2);
+        assert_eq!(feature.encode(&json!(false)).unwrap(), 1);
+    }
 
     #[test]
     fn native_light_and_manual_features_compose_without_conflicts() {

@@ -119,11 +119,11 @@ pub(crate) async fn run(hub: Arc<Hub>) {
         last_check,
         SystemTime::now(),
     );
-    let mut checks = tokio::time::interval_at(tokio::time::Instant::now() + first, INTERVAL);
-    checks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut delay = first;
+    let mut retry = Duration::from_secs(60);
 
     loop {
-        checks.tick().await;
+        tokio::time::sleep(delay).await;
         let update = catalog::UPDATE_LOCK.lock().await;
         let hub = hub.clone();
         let marker = marker.clone();
@@ -144,11 +144,18 @@ pub(crate) async fn run(hub: Arc<Hub>) {
                 }
                 Ok(())
             })();
-            if let Err(error) = std::fs::File::create(&marker) {
+            if result.is_ok() && let Err(error) = std::fs::File::create(&marker) {
                 tracing::debug!(%error, "Could not record last catalog check");
             }
             result
         }).await;
+        if matches!(&result, Ok(Ok(()))) {
+            delay = INTERVAL;
+            retry = Duration::from_secs(60);
+        } else {
+            delay = retry;
+            retry = (retry * 2).min(Duration::from_secs(3600));
+        }
         match result {
             Ok(Err(error)) => tracing::warn!("Automatic catalog check failed: {error:#}"),
             Err(error) => tracing::warn!("Automatic catalog worker failed: {error}"),

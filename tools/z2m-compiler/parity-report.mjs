@@ -312,11 +312,21 @@ function tuyaStateProof(feature,cases,converters,numericContracts,legacySensor) 
   if (!values.length || wire.some(test=>test.data[5]!==first.data[5] || test.data[6]!==type ||
       test.data[2]!==tuyaReportTypes.get(test.message_type))) return;
   const key=feature.mqtt_property;
+  const strictBinary=type===4 && feature.type==="binary" && first.tuya_strict_binary;
+  if (strictBinary && (strictBinary.length!==2 || new Set(strictBinary).size!==2 ||
+      !strictBinary.every(value=>Number.isInteger(value) && value>=0 && value<=255) ||
+      wire.some(test=>!isDeepStrictEqual(test.tuya_strict_binary,strictBinary)))) return;
+  const isReservedBinary=test=>{
+    if (!strictBinary || strictBinary.includes(test.input)) return false;
+    const rejection=/^Value '([0-9]+)' is not allowed, expected one of ([0-9]+),([0-9]+)$/.exec(test.reason ?? "");
+    return rejection && Number(rejection[1])===test.input &&
+      rejection.slice(2).map(Number).every(value=>strictBinary.includes(value)) && rejection[2]!==rejection[3];
+  };
   const invalidSigned8=test=>signed8 && (test.input < -128 || test.input > 255) &&
     test.status==="different" && test.diagnosis?.category==="reference_publishes_invalid_tuya_signed8" &&
     Object.keys(test.actual ?? {}).length===0 &&
     test.expected?.[key]===(test.input>=128 ? test.input-256 : test.input);
-  const isRejected=test=>invalidSigned8(test) || feature.type==="enum" && test.status==="unverified" &&
+  const isRejected=test=>invalidSigned8(test) || (feature.type==="enum" || isReservedBinary(test)) && test.status==="unverified" &&
     test.diagnosis?.category==="reference_rejects_raw_enum" && test.actual &&
     Object.keys(test.actual).length===0;
   const proof=new Map(wire.map(test=>[JSON.stringify([test.message_type,test.input]),test]));
@@ -345,6 +355,8 @@ function tuyaStateProof(feature,cases,converters,numericContracts,legacySensor) 
       if (test.status!=="matched" || !Object.hasOwn(test.actual ?? {},key) ||
           producer?.length!==1 || converters?.from[producer[0]]?.cluster!=="manuSpecificTuya") return;
       if (contract && (producer[0]!==contract.converter || test.actual[key]!==(value===contract.on))) return;
+      if (strictBinary && (value!==strictBinary[0] && value!==strictBinary[1] ||
+          test.actual[key] !== (value===strictBinary[0] ? feature.value_on : feature.value_off))) return;
       if (signed8 && test.actual[key]!==(value>=128 ? value-256 : value)) return;
       outputs.add(test.actual[key]);
     }

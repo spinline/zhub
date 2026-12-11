@@ -153,9 +153,19 @@ try {
   const ikea = require(join(upstream,"dist/lib/ikea.js"));
   const tuya = require(join(upstream,"dist/lib/tuya.js"));
   const tuyaScaledConverters = new Map([
+    [tuya.valueConverter.countdown, 1],
     [tuya.valueConverter.divideBy10, 10],
     [tuya.valueConverter.divideBy100, 100],
   ]);
+  const divideContract = tuya.valueConverterBasic.divideBy(1);
+  const tuyaWireMultiplier = converter => {
+    if (converter === tuya.valueConverter.raw) return 1;
+    if (tuyaScaledConverters.has(converter)) return tuyaScaledConverters.get(converter);
+    if (typeof converter?.to !== "function" || typeof converter.from !== "function" ||
+        converter.to.toString() !== divideContract.to.toString() || converter.from.toString() !== divideContract.from.toString()) return;
+    const multiplier = converter.to(1);
+    if (Number.isSafeInteger(multiplier) && multiplier > 0 && converter.from(multiplier) === 1) return multiplier;
+  };
   const registered = new Map();
   const device = {addCustomCluster(name,definition) { registered.set(name,definition); }};
   for (const [extend,expected] of [
@@ -365,7 +375,7 @@ try {
     if (ikeaLifecycle==="empty_cluster_registration")
       row.lifecycle_validation={verified:true,scope:ikeaLifecycle};
     const generated = buildCases(native,mapped,schema,deviceType,Zcl,standard,
-      {philipsLight,tuyaRawConverter:tuya.valueConverter.raw,tuyaScaledConverters,tuyaSigned8Converter:tuya.valueConverter.twosComplement8Bit,legacyIasOccupancy: row.vendor==="Tuya" && row.legacy_ias_battery ? legacyIasOccupancy : undefined,ikeaRestore:ikeaLifecycle==="announce",
+      {philipsLight,tuyaWireMultiplier,tuyaSigned8Converter:tuya.valueConverter.twosComplement8Bit,legacyIasOccupancy: row.vendor==="Tuya" && row.legacy_ias_battery ? legacyIasOccupancy : undefined,ikeaRestore:ikeaLifecycle==="announce",
         hiddenTuyaFeatures:row.dynamic_exposes_validation?.hidden_features,
         expandPhilips:!focusModels || focusModels.has(fingerprint(native)) || native.model==="Xi InterAct"});
     if (generated.expandedTuya.length) row.coverage_expansion=generated.expandedTuya;

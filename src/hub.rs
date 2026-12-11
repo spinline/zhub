@@ -448,6 +448,10 @@ fn feature_read_plan(device: &Device, key: &str) -> Result<FeatureRead> {
             Ok(FeatureRead::Attributes { endpoint, cluster, manufacturer, ids, count })
         }
         Source::Tuya { .. } if feature.access != devices::Access::Write => {
+            if key == "on" && devices::catalog::tuya_state_report_only(device) {
+                anyhow::ensure!(device.state.get(key).is_some_and(|value| !value.is_null()), "relay state has not been reported yet");
+                return Ok(FeatureRead::Cached);
+            }
             if !crate::mqtt::tuya_single_relay(device, feature) && device.state.get(key).is_some_and(|value| !value.is_null()) {
                 return Ok(FeatureRead::Cached);
             }
@@ -1487,9 +1491,13 @@ impl Hub {
             None => None,
         };
         let key = auth.as_ref().map(|a| a.key.clone());
-        info!("Web UI password {}", if auth.is_some() { "set" } else { "removed" });
+        // Commit before acknowledging a credential change. Serialize with the saver.
+        let _guard = self.save_lock.lock().unwrap();
+        let mut next = self.snapshot();
+        next.settings.ui_auth = auth.clone();
+        next.save(&self.state_path)?;
         self.data.lock().unwrap().settings.ui_auth = auth;
-        self.dirty.notify_one();
+        info!("Web UI password updated");
         let _ = self.events.send(Event::Settings);
         Ok(key)
     }

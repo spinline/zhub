@@ -6,15 +6,20 @@
 <title>Zigbee Hub</title>
 <style>
   :root {
+    color-scheme: light;
     --bg: #f4f5f7; --card: #ffffff; --text: #1b1d22; --muted: #6b7180;
     --line: #e3e5ea; --accent: #2f6fed; --accent-soft: #e6eeff;
     --warn: #c2410c; --ok: #15803d; --chip: #eef0f4;
+    --on-accent: #ffffff; --accent-hover: #255bd0; --on-warn: #ffffff;
+    --control-radius: 8px; --control-height: 36px; --compact-height: 32px;
   }
   @media (prefers-color-scheme: dark) {
     :root {
+      color-scheme: dark;
       --bg: #121418; --card: #1c1f25; --text: #e8eaee; --muted: #9aa0ad;
       --line: #2b2f37; --accent: #6d9bff; --accent-soft: #1f2a44;
       --warn: #fb923c; --ok: #4ade80; --chip: #262a32;
+      --on-accent: #121418; --accent-hover: #86acff; --on-warn: #121418;
     }
   }
   * { box-sizing: border-box; }
@@ -36,7 +41,7 @@
   aside #permit { width: 100%; }
   aside nav { display: flex; flex-direction: column; gap: 2px; }
   aside nav a {
-    display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 10px;
+    display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: var(--control-radius);
     color: var(--muted); text-decoration: none;
   }
   aside nav a svg { width: 18px; height: 18px; flex: none; }
@@ -52,7 +57,7 @@
     display: flex; align-items: center; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line);
   }
   .topbar h1 { font-size: 18px; margin: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  #menuBtn { display: none; padding: 4px 10px; font-size: 18px; line-height: 1; }
+  #menuBtn { display: none; width: var(--control-height); padding: 0; font-size: 18px; line-height: 1; }
   #permitBadge { display: none; }
   @media (max-width: 800px) {
     aside#sidebar {
@@ -72,29 +77,37 @@
     }
   }
   button {
-    font: inherit; border: 1px solid var(--line); background: var(--card); color: var(--text);
-    border-radius: 10px; padding: 8px 14px; cursor: pointer;
+    font: inherit; min-height: var(--control-height); border: 1px solid var(--line);
+    background: var(--card); color: var(--text);
+    border-radius: var(--control-radius); padding: 6px 12px; cursor: pointer;
   }
-  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:not(:disabled):hover { background: var(--chip); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  button.primary:not(:disabled):hover { background: var(--accent-hover); border-color: var(--accent-hover); }
   button.danger { color: var(--warn); }
   button:disabled { opacity: .6; cursor: default; }
+  :is(a, button, input, select, summary):focus-visible, .switch input:focus-visible + span {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+  }
   main { max-width: 1100px; margin: 0 auto; padding: 16px; }
   h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 20px 0 10px; }
-  .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); }
+  .grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fill, minmax(min(260px, 100%), 1fr)); }
+  #groups { align-items: start; }
   .card {
-    background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 14px;
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 14px;
     display: flex; flex-direction: column; gap: 10px;
   }
   .top { display: flex; align-items: flex-start; gap: 10px; }
   .names { flex: 1; min-width: 0; }
-  .name { font-weight: 600; }
+  .name { font-weight: 600; overflow-wrap: anywhere; }
+  .grid .name { font-size: 16px; }
   .sub { color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .chips { display: flex; gap: 6px; flex-wrap: wrap; }
   .chip { background: var(--chip); border-radius: 999px; padding: 2px 9px; font-size: 12px; color: var(--muted); }
   .chip.warn { color: var(--warn); }
-  .chip.heat { color: #fff; background: var(--warn); }
+  .chip.heat { color: var(--on-warn); background: var(--warn); }
   .values { display: flex; gap: 16px; flex-wrap: wrap; }
-  .value b { font-size: 22px; font-weight: 600; }
+  .value b { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
   .value span { display: block; font-size: 12px; color: var(--muted); }
   .value.alert b { color: var(--warn); }
   label.slider { display: grid; grid-template-columns: 80px 1fr 48px; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
@@ -112,7 +125,8 @@
   .thermo .target { font-size: 26px; font-weight: 600; min-width: 92px; text-align: center; }
   .thermo button.step { width: 40px; height: 40px; padding: 0; font-size: 20px; border-radius: 50%; }
   select, input[type=number], input[type=time], input[type=text], input[type=password] {
-    font: inherit; padding: 5px 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--text);
+    font: inherit; min-height: var(--control-height); padding: 5px 8px;
+    border-radius: var(--control-radius); border: 1px solid var(--line); background: var(--card); color: var(--text);
   }
   .ctl { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 4px 12px; font-size: 14px; padding: 10px 0; border-bottom: 1px solid var(--line); }
   .ctl:last-child { border-bottom: 0; }
@@ -120,13 +134,17 @@
   .ctl .label small { color: var(--muted); font-weight: 400; }
   .ctl .desc { grid-column: 1 / -1; color: var(--muted); font-size: 12px; line-height: 1.4; }
   .ctl .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .bind-destination { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
+  .bind-destination select { min-width: 0; max-width: 100%; }
+  .bind-destination #bindTarget { flex: 1 1 10rem; }
+  @media (max-width: 520px) { .bind-destination { grid-template-columns: minmax(0, 1fr); } }
   .ctl input[type=number] { width: 96px; }
   .ctl .note { grid-column: 1 / -1; color: var(--warn); font-size: 12px; }
   .ctl .ro { font-weight: 600; }
   .ctl .presets { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 4px; }
-  .ctl .presets button { padding: 2px 10px; font-size: 12px; }
+  .ctl .presets button { min-height: var(--compact-height); padding: 2px 10px; font-size: 12px; }
   .card-foot { display: flex; justify-content: flex-end; }
-  .card-foot button { padding: 4px 12px; font-size: 13px; }
+  .card-foot button, #groups .actions button { min-height: var(--compact-height); padding: 4px 12px; font-size: 13px; }
   .empty { color: var(--muted); padding: 24px; text-align: center; border: 1px dashed var(--line); border-radius: 14px; }
   .schedule h4 { font-size: 13px; margin: 10px 0 4px; color: var(--muted); font-weight: 600; }
   .slot { display: grid; grid-template-columns: 22px 1fr 1fr; gap: 8px; align-items: center; margin: 4px 0; font-size: 13px; }
@@ -176,8 +194,9 @@
   #pageStatus button { margin-inline-start: 8px; }
   html.auth-required #pageStatus, html.auth-required .content > main { display: none; }
   .tabs { display: flex; flex: none; gap: 4px; padding: 0 14px; border-bottom: 1px solid var(--line); overflow-x: auto; }
-  .tabs button { border: 0; border-radius: 0; background: none; padding: 10px 12px; color: var(--muted); border-bottom: 2px solid transparent; }
+  .tabs button { flex: none; border: 0; border-radius: 0; background: none; padding: 10px 12px; color: var(--muted); border-bottom: 2px solid transparent; }
   .tabs button.active { color: var(--text); border-bottom-color: var(--accent); }
+  .tabs button:focus-visible { outline-offset: -3px; }
   .panel h3 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); margin: 16px 0 2px; }
   .info { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; font-size: 14px; margin: 10px 0; }
   .info dt { color: var(--muted); }
@@ -187,15 +206,30 @@
   .cluster-list { font-size: 13px; }
   .cluster-list code { background: var(--chip); border-radius: 6px; padding: 1px 6px; margin: 2px; display: inline-block; }
 
-  .settings { columns: 320px; column-gap: 12px; }
-  .settings > .card { break-inside: avoid; margin-bottom: 12px; }
-  .settings .card h3 { margin: 0; font-size: 15px; }
+  .settings-section + .settings-section { margin-top: 24px; }
+  .settings-section > h2 { margin: 0 0 10px; }
+  .settings { container-type: inline-size; }
+  .settings-grid {
+    display: grid; gap: 12px; align-items: start;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  @container (width < 652px) { .settings-grid { grid-template-columns: minmax(0, 1fr); } }
+  .settings-grid > .card { min-width: 0; }
+  .settings-wide { grid-column: 1 / -1; }
+  .settings .card h3 { margin: 0; font-size: 16px; }
+  .settings .ctl .row > input:not([type="checkbox"]) { min-width: 0; max-width: 100%; }
   .settings input[type="file"] { min-width: 0; max-width: 100%; }
-  .settings .ctl:has(input[type="file"]) { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
-  details.members summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+  .settings .ctl:has(input[type="file"], #catalogChecksum) { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
+  .settings #catalogChecksum { width: 100%; min-width: 0; }
+  .settings p[role="status"]:empty { display: none; }
+  details.members summary {
+    cursor: pointer; color: var(--muted); font-size: 13px; min-height: var(--compact-height);
+    padding: 6px 8px; border-radius: var(--control-radius);
+  }
+  details.members summary:hover { background: var(--chip); color: var(--text); }
   details.members .member { display: flex; align-items: center; gap: 8px; padding: 4px 0; font-size: 14px; }
   details.members .member span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  details.members .member button { padding: 2px 8px; font-size: 12px; }
+  details.members .member button { min-height: var(--compact-height); padding: 2px 8px; font-size: 12px; }
   details.members select { flex: 1; min-width: 0; }
   .days { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
   .dayrow { display: grid; grid-template-columns: 92px 1fr auto; gap: 8px; align-items: center; font-size: 14px; }
@@ -222,7 +256,14 @@
   #toast.show { opacity: 1; }
   dialog > #toast { position: absolute; bottom: 12px; width: max-content; }
   .map-card { padding: 0; overflow: hidden; }
+  .map-viewport { overflow-x: auto; overscroll-behavior-x: contain; }
+  .map-viewport:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .map-scroll-hint { margin: 0; padding: 8px 14px 0; color: var(--muted); font-size: 12px; }
   #mapGraph { display: block; width: 100%; height: auto; aspect-ratio: 800 / 540; }
+  @media (max-width: 800px) {
+    /* Keep the 14-unit node labels at least 12 CSS pixels tall. */
+    #mapGraph { min-width: calc(var(--map-view-width, 0px) * .86); }
+  }
   #mapGraph text { font-size: 14px; fill: var(--text); }
   #mapGraph .node text { paint-order: stroke; stroke: var(--card); stroke-width: 3px; stroke-linejoin: round; }
   #mapGraph .lqi { font-size: 10px; fill: var(--muted); }
@@ -314,7 +355,9 @@
       <div class="desc">Asks the hub and every router for its neighbor table (and with routes, its routing table); this takes a few seconds per router. Lines are labeled with link quality (LQI, 0–255). Stronger links generally place devices closer together. Positions show network relationships, not physical locations.</div>
     </div>
   </div>
-  <div class="card map-card" id="mapGraphCard" hidden><svg id="mapGraph"></svg>
+  <div class="card map-card" id="mapGraphCard" hidden>
+    <p class="map-scroll-hint" id="mapScrollHint" hidden>Scroll sideways to see the full map.</p>
+    <div class="map-viewport" id="mapViewport" role="region" aria-label="Zigbee network diagram"><svg id="mapGraph"></svg></div>
     <div class="map-legend"><span><i style="background:#e04e5d"></i>Coordinator</span><span><i style="background:#4ea3e0"></i>Router</span><span><i style="background:#fff8ce"></i>End device</span><span><i style="background:var(--ok)"></i>LQI ≥ 150</span><span><i style="background:#d9a400"></i>80–149</span><span><i style="background:var(--warn)"></i>&lt; 80</span></div>
   </div>
   <p class="sub" id="mapFailed" hidden></p>
@@ -325,89 +368,107 @@
     <div id="mapRows"></div>
   </section>
 </main>
-<main id="pageSettings" hidden>
-  <div class="settings">
-    <div class="card"><h3>Hub</h3><dl class="info" id="setHub"></dl></div>
-    <div class="card">
-      <h3>Device catalog</h3>
-      <dl class="info" id="catalogInfo"></dl>
-      <div class="actions">
-        <button id="catalogCheckRelease">Check GitHub Releases</button>
-        <button id="catalogInstallRelease" hidden disabled>Install from GitHub</button>
+<main id="pageSettings" class="settings" hidden>
+  <section class="settings-section" aria-labelledby="settings-hub">
+    <h2 id="settings-hub">Hub and network</h2>
+    <div class="settings-grid">
+      <div class="card"><h3>Hub</h3><dl class="info" id="setHub"></dl></div>
+      <div class="card">
+        <h3>Adapter and startup</h3>
+        <dl class="info" id="setAdapter"></dl>
+        <p class="desc">Edit startup settings in TOML, then restart Zhub.</p>
       </div>
-      <p id="catalogReleaseStatus" class="desc" role="status" hidden></p>
-      <div class="ctl">
-        <label class="label" for="catalogFile">Catalog package</label>
-        <input id="catalogFile" type="file" accept=".zpc">
+      <div class="card"><h3>Network</h3><dl class="info" id="setNetwork"></dl><div id="setTxPower"></div></div>
+      <div class="card"><h3>Availability and joining</h3><div id="setGeneral"></div></div>
+    </div>
+  </section>
+  <section class="settings-section" aria-labelledby="settings-integrations">
+    <h2 id="settings-integrations">Integrations</h2>
+    <div class="settings-grid">
+      <div class="card">
+        <h3>MQTT</h3>
+        <div class="desc" style="color:var(--muted);font-size:12px">Publishes devices like Zigbee2MQTT (<code>zigbee2mqtt/&lt;name&gt;</code>, <code>…/set</code>, <code>…/action</code>), so Home Assistant, Node-RED or Homey can use them. Home Assistant finds them through MQTT discovery.</div>
+        <dl class="info"><dt>Status</dt><dd id="mqttStatus"></dd></dl>
+        <div id="setMqtt"></div>
       </div>
-      <div class="ctl">
-        <label class="label" for="catalogChecksum">SHA-256 from the release</label>
-        <input id="catalogChecksum" type="text" autocomplete="off" spellcheck="false" maxlength="64">
-      </div>
-      <p id="catalogStatus" class="desc" role="status"></p>
-      <div class="actions">
-        <button id="catalogInstall" disabled>Install catalog</button>
-        <button id="catalogRollback" disabled>Restore previous catalog</button>
+      <div class="card" id="matterCard" hidden>
+        <h3>Matter</h3>
+        <div class="desc" style="color:var(--muted);font-size:12px">Shows the Zigbee devices to Matter controllers: Apple Home, Google Home, Alexa, SmartThings, Home Assistant. The bridge is not certified, so the controller warns when adding it ("uncertified accessory"); confirm to continue.</div>
+        <dl class="info"><dt>Status</dt><dd id="matterStatus"></dd></dl>
+        <div id="setMatter"></div>
       </div>
     </div>
-    <div class="card"><h3>Web UI password</h3><div id="setPassword"></div></div>
-    <div class="card"><h3>Network</h3><dl class="info" id="setNetwork"></dl><div id="setTxPower"></div></div>
-    <div class="card">
-      <h3>Adapter and startup</h3>
-      <dl class="info" id="setAdapter"></dl>
-      <p class="desc">Edit startup settings in TOML, then restart Zhub.</p>
-    </div>
-    <div class="card"><h3>Device firmware updates</h3><div id="setOta"></div></div>
-    <div class="card"><h3>Availability and joining</h3><div id="setGeneral"></div></div>
-    <div class="card">
-      <h3>Backup &amp; Restore</h3>
-      <div class="ctl">
-        <div class="label">Zhub backup</div>
-        <button id="backupDownload">Download backup</button>
-        <div class="desc">The ZIP includes device settings and network keys. Keep it private.</div>
+  </section>
+  <section class="settings-section" aria-labelledby="settings-updates">
+    <h2 id="settings-updates">Device updates</h2>
+    <div class="settings-grid">
+      <div class="card">
+        <h3>Device catalog</h3>
+        <dl class="info" id="catalogInfo"></dl>
+        <div class="actions">
+          <button id="catalogCheckRelease">Check GitHub Releases</button>
+          <button id="catalogInstallRelease" hidden disabled>Install from GitHub</button>
+        </div>
+        <p id="catalogReleaseStatus" class="desc" role="status" hidden></p>
+        <div class="ctl">
+          <label class="label" for="catalogFile">Catalog package</label>
+          <input id="catalogFile" type="file" accept=".zpc">
+        </div>
+        <div class="ctl">
+          <label class="label" for="catalogChecksum">SHA-256 from the release</label>
+          <input id="catalogChecksum" type="text" autocomplete="off" spellcheck="false" maxlength="64">
+        </div>
+        <p id="catalogStatus" class="desc" role="status"></p>
+        <div class="actions">
+          <button id="catalogInstall" disabled>Install catalog</button>
+          <button id="catalogRollback" disabled>Restore previous catalog</button>
+        </div>
       </div>
-      <div class="ctl">
-        <label class="label" for="backupFile">Restore from a backup</label>
-        <input id="backupFile" type="file" accept=".zip,application/zip" style="max-width:100%">
-        <p id="backupStatus" class="desc" role="status" hidden></p>
-        <div class="actions"><button id="backupRestore" class="danger" hidden>Restore backup</button></div>
-      </div>
+      <div class="card"><h3>Device firmware updates</h3><div id="setOta"></div></div>
     </div>
-    <div class="card" id="matterCard" hidden>
-      <h3>Matter</h3>
-      <div class="desc" style="color:var(--muted);font-size:12px">Shows the Zigbee devices to Matter controllers: Apple Home, Google Home, Alexa, SmartThings, Home Assistant. The bridge is not certified, so the controller warns when adding it ("uncertified accessory"); confirm to continue.</div>
-      <dl class="info"><dt>Status</dt><dd id="matterStatus"></dd></dl>
-      <div id="setMatter"></div>
-    </div>
-    <div class="card">
-      <h3>MQTT</h3>
-      <div class="desc" style="color:var(--muted);font-size:12px">Publishes devices like Zigbee2MQTT (<code>zigbee2mqtt/&lt;name&gt;</code>, <code>…/set</code>, <code>…/action</code>), so Home Assistant, Node-RED or Homey can use them. Home Assistant finds them through MQTT discovery.</div>
-      <dl class="info"><dt>Status</dt><dd id="mqttStatus"></dd></dl>
-      <div id="setMqtt"></div>
-    </div>
-    <div class="card">
-      <h3>Tools</h3>
-      <div class="ctl">
-        <div class="label">Restart the hub</div>
-        <button id="restart" class="danger">Restart</button>
-        <div class="desc">Saves the state and starts zhub again; the network stays up for the devices and the page reconnects in about 10 s.</div>
+  </section>
+  <section class="settings-section" aria-labelledby="settings-maintenance">
+    <h2 id="settings-maintenance">Security and maintenance</h2>
+    <div class="settings-grid">
+      <div class="card"><h3>Web UI password</h3><div id="setPassword"></div></div>
+      <div class="card">
+        <h3>Backup &amp; Restore</h3>
+        <div class="ctl">
+          <div class="label">Zhub backup</div>
+          <button id="backupDownload">Download backup</button>
+          <div class="desc">The ZIP includes device settings and network keys. Keep it private.</div>
+        </div>
+        <div class="ctl">
+          <label class="label" for="backupFile">Restore from a backup</label>
+          <input id="backupFile" type="file" accept=".zip,application/zip" style="max-width:100%">
+          <p id="backupStatus" class="desc" role="status" hidden></p>
+          <div class="actions"><button id="backupRestore" class="danger" hidden>Restore backup</button></div>
+        </div>
       </div>
-      <div class="ctl">
-        <div class="label">Clean up stale MQTT topics</div>
-        <button id="mqttCleanup">Clean up</button>
-        <div class="desc">Removes retained messages of names no device or group has any more (left by a rename or removal while the broker was unreachable), and discovery entries of devices that are gone.</div>
-      </div>
-      <div class="ctl">
-        <div class="label">Factory reset a Hue light by serial number</div>
-        <span></span>
-        <div class="desc">The 6-character code printed on the light (0-9, A-F). Separate several with commas. The light must be powered; after the reset it joins on its own. Takes about 20 s.</div>
-        <div class="row" style="grid-column: 1 / -1">
-          <input id="hueSerials" type="text" placeholder="e.g. A1B2C3" autocomplete="off" style="flex:1">
-          <button id="hueReset">Reset</button>
+      <div class="card settings-wide">
+        <h3>Tools</h3>
+        <div class="ctl">
+          <div class="label">Restart the hub</div>
+          <button id="restart" class="danger">Restart</button>
+          <div class="desc">Saves the state and starts zhub again; the network stays up for the devices and the page reconnects in about 10 s.</div>
+        </div>
+        <div class="ctl">
+          <div class="label">Clean up stale MQTT topics</div>
+          <button id="mqttCleanup">Clean up</button>
+          <div class="desc">Removes retained messages of names no device or group has any more (left by a rename or removal while the broker was unreachable), and discovery entries of devices that are gone.</div>
+        </div>
+        <div class="ctl">
+          <div class="label">Factory reset a Hue light by serial number</div>
+          <span></span>
+          <div class="desc">The 6-character code printed on the light (0-9, A-F). Separate several with commas. The light must be powered; after the reset it joins on its own. Takes about 20 s.</div>
+          <div class="row" style="grid-column: 1 / -1">
+            <input id="hueSerials" type="text" placeholder="e.g. A1B2C3" autocomplete="off" style="flex:1">
+            <button id="hueReset">Reset</button>
+          </div>
         </div>
       </div>
     </div>
-  </div>
+  </section>
 </main>
 <main id="pageLogs" hidden>
   <div class="card">
@@ -427,7 +488,7 @@
     <div class="names"><div class="name" id="dlgName"></div><div class="sub" id="dlgSub"></div></div>
     <form method="dialog"><button type="submit" id="dlgClose" title="Close" aria-label="Close">✕</button></form>
   </div>
-  <nav class="tabs" id="dlgTabs"></nav>
+  <nav class="tabs" id="dlgTabs" aria-label="Device details"></nav>
   <div class="panel dialog-content" id="dlgPanel" tabindex="-1" autofocus></div>
 </dialog>
 
@@ -441,6 +502,15 @@
   <div id="scenesPanel" class="dialog-content" tabindex="-1" autofocus></div>
 </dialog>
 
+<dialog id="welcomeDlg" class="dialog-compact" aria-labelledby="welcomeTitle">
+  <div class="dlg-head"><h3 id="welcomeTitle" class="name">Welcome to Zhub</h3></div>
+  <div class="dialog-content">
+    <p>Your radio is ready. Keep the hub on a trusted network. Anyone who can reach this page can control devices unless you set a password.</p>
+    <div class="actions"><button id="welcomeSettings">Open settings</button><button id="welcomeRestore">Restore backup</button></div>
+    <p>To add your first device, open joining and put the device in pairing mode. Joining closes automatically.</p>
+    <div class="actions"><button id="welcomeSkip">Later</button><button class="primary" id="welcomeJoin">Permit join</button></div>
+  </div>
+</dialog>
 <dialog id="loginDlg" class="dialog-compact" aria-labelledby="loginTitle">
   <div class="dlg-head"><div class="names"><h3 class="name" id="loginTitle">Log in</h3></div></div>
   <form id="loginForm" class="dialog-content" method="dialog">
@@ -780,11 +850,11 @@ function control(ieee, f) {
     const save = el("button", { textContent: "Save" });
     let last;
     const send = (value) => run(setValue(ieee, f.key, value).then(r => { if (!r.pending) toast(`${f.label} saved`); }));
-    save.onclick = () => send(Number(input.value));
+    save.onclick = () => saveNumber(input, send);
     // Presets: shortcuts for a value, or special values such as "previous"
     const presets = (f.presets || []).map(p => {
       const b = el("button", { textContent: label(p.name), title: p.description });
-      b.onclick = () => send(p.name);
+      b.onclick = () => send(p.value ?? p.name);
       return b;
     });
     const node = row(el("div", { className: "row" }, input, save));
@@ -1077,6 +1147,8 @@ const hex = (n, width = 4) => "0x" + n.toString(16).padStart(width, "0");
 
 const detail = { ieee: null, tab: "about", view: null, signature: null };
 
+const detailTabs = $("#dlgTabs");
+
 function openDetail(ieee) {
   if (!devices.has(ieee)) return;
   detail.ieee = ieee;
@@ -1084,7 +1156,7 @@ function openDetail(ieee) {
   detail.signature = null;
   renderDetail();
   openDialog($("#detail"));
-  $("#dlgTabs").scrollLeft = 0;
+  detailTabs.scrollLeft = 0;
 }
 
 $("#detail").addEventListener("close", () => {
@@ -1109,8 +1181,8 @@ function renderDetail() {
   $("#dlgSub").textContent = [d.definition?.vendor ?? d.manufacturer, d.model].filter(Boolean).join(" · ");
   // Tab buttons are created once; live updates only move the highlight, so a click is
   // never lost to a re-render
-  if (!$("#dlgTabs").children.length) {
-    $("#dlgTabs").append(...TABS.map(([id, text]) => {
+  if (!detailTabs.children.length) {
+    detailTabs.append(...TABS.map(([id, text]) => {
       const b = el("button", { textContent: text });
       b.dataset.tab = id;
       b.onclick = () => { detail.tab = id; detail.signature = null; renderDetail(); };
@@ -1120,9 +1192,9 @@ function renderDetail() {
   const supportsScenes = d.endpoints.some(ep => ep.in_clusters.includes(5));
   if (detail.tab === "scenes" && !supportsScenes) {
     detail.tab = "about";
-    $("#dlgTabs").scrollLeft = 0;
+    detailTabs.scrollLeft = 0;
   }
-  for (const b of $("#dlgTabs").children) {
+  for (const b of detailTabs.children) {
     b.classList.toggle("active", b.dataset.tab === detail.tab);
     b.hidden = b.dataset.tab === "scenes" && !supportsScenes;
   }
@@ -1320,10 +1392,11 @@ function bindTab(d) {
   // ---- New binding ----
   const srcEp = el("select", {}, ...d.endpoints.map(ep => el("option", { value: ep.id, textContent: `ep ${ep.id}` })));
   const others = [...devices.values()].filter(o => o.ieee !== ieee && o.endpoints.length).sort((a, b) => a.name.localeCompare(b.name));
-  const dst = el("select", {}, el("option", { value: "hub", textContent: "Hub" }),
+  const dst = el("select", { id: "bindTarget" }, el("option", { value: "hub", textContent: "Hub" }),
     ...groups.map(g => el("option", { value: `group:${g.id}`, textContent: `Group: ${g.name}` })),
     ...others.map(o => el("option", { value: o.ieee, textContent: o.name })));
   const dstEp = el("select");
+  dstEp.setAttribute("aria-label", "Destination endpoint");
   const clusterBox = el("div", { className: "presets" });
   const endpoint = (dev, id) => dev.endpoints.find(ep => ep.id === Number(id));
   // A device destination takes the clusters the source sends (output) and it serves
@@ -1384,7 +1457,8 @@ function bindTab(d) {
       "The device sends the chosen clusters' commands straight to the destination, e.g. a switch's On/Off to a light. " +
       "It keeps working when the hub is off." }),
     field("Source endpoint", srcEp),
-    field("Destination", el("div", { className: "row" }, dst, dstEp)),
+    el("div", { className: "ctl bind-destination" }, el("label", { className: "label", htmlFor: "bindTarget", textContent: "Destination" }),
+      el("div", { className: "row" }, dst, dstEp)),
     el("div", { className: "label", style: "margin-top:10px", textContent: "Clusters" }),
     clusterBox,
     el("div", { className: "actions" }, bindBtn, unbindBtn),
@@ -2074,6 +2148,18 @@ $("#groupCreate").onclick = () => {
 const RELATIONSHIP = ["Parent", "Child", "Sibling", "None", "Previous child"];
 const NODE_COLOR = { Coordinator: "#e04e5d", Router: "#4ea3e0", EndDevice: "#fff8ce" };
 const lqiColor = (lqi) => lqi >= 150 ? "var(--ok)" : lqi >= 80 ? "#d9a400" : "var(--warn)";
+const mapViewport = $("#mapViewport");
+const mapScrollHint = $("#mapScrollHint");
+function syncMapViewport() {
+  const width = mapViewport.clientWidth;
+  if (!width) return;
+  const overflow = mapViewport.scrollWidth - width;
+  const scrollable = overflow > 1;
+  if (scrollable && mapScrollHint.hidden) mapViewport.scrollLeft = overflow / 2;
+  mapScrollHint.hidden = !scrollable;
+  mapViewport.tabIndex = scrollable ? 0 : -1;
+}
+new ResizeObserver(syncMapViewport).observe(mapViewport);
 
 $("#mapScan").onclick = () => {
   const button = $("#mapScan"), routes = $("#mapRoutes");
@@ -2233,8 +2319,10 @@ function drawMap(map) {
   const bottom = Math.ceil(Math.max(height - 150, ...occupied.map(box => box.bottom)) + 20);
   svg.setAttribute("viewBox", `${left} ${top} ${right - left} ${bottom - top}`);
   svg.style.aspectRatio = `${right - left} / ${bottom - top}`;
+  svg.style.setProperty("--map-view-width", `${right - left}px`);
   svg.replaceChildren(...lines, ...labels, ...dots);
   $("#mapGraphCard").hidden = false;
+  syncMapViewport();
 
   const connections = new Map();
   for (const link of map.links) {
@@ -2362,10 +2450,15 @@ function duration(seconds) {
 }
 
 // A settings row: label, number input with Save, description
+function saveNumber(input, submit) {
+  input.required = true;
+  if (input.reportValidity() && Number.isFinite(input.valueAsNumber)) submit(input.valueAsNumber);
+}
+
 function numberSetting(label, unit, value, { min, max, step = 1 }, description, save) {
   const input = el("input", { type: "number", min, max, step, value });
   const button = el("button", { textContent: "Save" });
-  button.onclick = () => run(save(Number(input.value)));
+  button.onclick = () => saveNumber(input, value => run(save(value)));
   return el("div", { className: "ctl" },
     el("div", { className: "label" }, label, unit ? el("small", { textContent: ` (${unit})` }) : ""),
     el("div", { className: "row" }, input, button),
@@ -2805,6 +2898,22 @@ function pollLogs() {
   }).finally(next);
 }
 
+let welcomed = false;
+function welcome() {
+  if (welcomed || devices.size || groups.length || page !== "devices" || document.querySelector("dialog[open]")) return;
+  welcomed = true;
+  try { if (localStorage.getItem("zhub-welcome")) return; } catch {}
+  const dialog = $("#welcomeDlg");
+  dialog.addEventListener("close", () => {
+    try { localStorage.setItem("zhub-welcome", "1"); } catch {}
+  }, {once:true});
+  $("#welcomeSkip").onclick = () => dialog.close();
+  $("#welcomeSettings").onclick = () => { dialog.close(); location.hash = "settings"; };
+  $("#welcomeRestore").onclick = () => { dialog.close(); location.hash = "settings"; $("#backupFile").click(); };
+  $("#welcomeJoin").onclick = () => { dialog.close(); if (permitUntil <= Date.now()) $("#permit").click(); };
+  openDialog(dialog);
+}
+
 async function load() {
   let state;
   try { state = await api("/api/state", null, "GET"); }
@@ -2820,6 +2929,7 @@ async function load() {
   permitUntil = Date.now() + state.permit_join * 1000;
   if (state.settings) hubSettings = state.settings;
   groups = state.groups || [];
+  welcome();
   render();
   setPageStatus("devices", "ready");
   setPageStatus("groups", "ready");

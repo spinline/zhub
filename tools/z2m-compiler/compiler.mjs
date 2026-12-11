@@ -332,6 +332,15 @@ function main([action, ...args]) {
   if (profiles.some(profile => profile.legacy_tuya_sensor)) {
     metadata.compatibility.required_capabilities.push("legacy_tuya_sensors_v1");
   }
+  if (profiles.some(profile => profile.tuya_state_report_only)) {
+    metadata.compatibility.required_capabilities.push("tuya_report_only_state_v1");
+  }
+  if (profiles.some(profile => profile.features?.some(feature => feature.presets?.length))) {
+    metadata.compatibility.required_capabilities.push("tuya_numeric_presets_v1");
+  }
+  if (profiles.some(profile => profile.features?.some(feature => feature.kind.type === "binary" && feature.kind.strict))) {
+    metadata.compatibility.required_capabilities.push("tuya_strict_binary_lookup_v1");
+  }
   if (profiles.some(profile => profile.extends?.some(extension =>
     extension.type === "light" && extension.color_temp && extension.color_temp.min === undefined))) {
     metadata.compatibility.required_capabilities.push("physical_color_temp_range_v1");

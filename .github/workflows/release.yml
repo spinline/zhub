@@ -1,0 +1,62 @@
+name: Linux releases
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+  build:
+    needs: test
+    strategy:
+      matrix:
+        arch: [mips, arm64, amd64]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          rustup component add rust-src
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install ziglang==0.15.2
+          export PATH="$("$RUNNER_TEMP/zig/bin/python" -c 'import ziglang,os;print(os.path.dirname(ziglang.__file__))'):$PATH"
+          tools/release/build.sh ${{ matrix.arch }}
+          tools/release/package.sh ${{ matrix.arch }}
+          sudo apt-get update && sudo apt-get install -y qemu-user
+          cd target/packages/zhub-linux-${{ matrix.arch }}
+          sha256sum -c manifest.sha256
+          case "${{ matrix.arch }}" in
+            mips) qemu-mips ./zhub --version ;;
+            arm64) qemu-aarch64 ./zhub --version ;;
+            amd64) ./zhub --version ;;
+          esac
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: target/packages/*.tar.gz
+          retention-days: 3
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: linux-*
+          merge-multiple: true
+          path: packages
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "v$(awk -F'"' '/^version =/ {print $2;exit}' Cargo.toml)" = "$GITHUB_REF_NAME"
+          cd packages
+          sha256sum *.tar.gz > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --prerelease --title "Zhub $GITHUB_REF_NAME · Linux beta" --notes-file ../CHANGELOG.md *.tar.gz SHA256SUMS
