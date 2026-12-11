@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { isDeepStrictEqual } from "node:util";
 import { createDevice } from "./reference-context.mjs";
 
@@ -270,4 +271,45 @@ export function tuyaSnapshotEndpoint(setup) {
       Object.keys(operation.payload).length || !Number.isInteger(operation.endpoint)) return;
   if (setup.populated && tuyaSnapshotEndpoint(setup.populated)!==operation.endpoint) return;
   return operation.endpoint;
+}
+
+// Device configure callbacks omit enrollment. Capture the reference
+// controller's interview on an isolated synthetic IAS endpoint.
+export async function captureLegacyIasInterview(Device, endpointId) {
+  const coordinator = {ieeeAddr:"0x0102030405060708",endpoints:[{ID:1}]};
+  const capture = async (scenario, reads) => {
+    const operations=[];
+    const endpoint={
+      ID:endpointId,
+      async updateSimpleDescriptor() {},
+      supportsInputCluster:cluster=>cluster==="ssIasZone",
+      async read(cluster,attributes) {
+        operations.push({kind:"read",cluster,attributes});
+        if (!reads.length) throw new Error("Unexpected IAS read");
+        return reads.shift();
+      },
+      async write(cluster,attributes) { operations.push({kind:"write",cluster,attributes}); },
+      async command(cluster,command,payload) { operations.push({kind:"command",cluster,command,payload}); },
+    };
+    const device={_manufacturerID:1,manufacturerID:1,_type:"EndDevice",
+      ieeeAddr:"0x00124b0000000001",endpoints:[endpoint],_endpoints:[endpoint],
+      async updateActiveEndpoints() {}};
+    await Device.prototype.interviewInternal.call(device,false);
+    assert.equal(reads.length,0,"Reference skipped an IAS readback");
+    return {scenario,operations};
+  };
+  const byType=Device.byType;
+  Device.byType=type=>type==="Coordinator" ? [coordinator] : [];
+  try {
+    const enrolled={zoneState:1,iasCieAddr:coordinator.ieeeAddr};
+    const pending={zoneState:0,iasCieAddr:coordinator.ieeeAddr};
+    return [
+      await capture("already_enrolled",[enrolled]),
+      await capture("initial_enrollment",[{zoneState:0},enrolled]),
+      await capture("wrong_coordinator",[{zoneState:1,iasCieAddr:"0x0000000000000000"},enrolled]),
+      await capture("delayed_confirmation",[{zoneState:0},pending,enrolled]),
+    ];
+  } finally {
+    Device.byType=byType;
+  }
 }

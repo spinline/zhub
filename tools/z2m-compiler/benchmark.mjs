@@ -2,9 +2,9 @@ import { readFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pack } from "./pack.mjs";
 
-const directory = process.argv[2];
-if (!directory) throw new Error("usage: benchmark.mjs <output directory>");
-const template = JSON.parse(readFileSync(new URL("../../profiles/catalog.json", import.meta.url))).profiles
+const [directory, catalogPath] = process.argv.slice(2);
+if (!directory || !catalogPath) throw new Error("usage: benchmark.mjs <output directory> <catalog.json>");
+const template = JSON.parse(readFileSync(catalogPath, "utf8")).profiles
   .find(profile => profile.name === "ZF24Pro");
 if (!template) throw new Error("benchmark reference profile missing");
 mkdirSync(directory, { recursive: true });

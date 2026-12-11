@@ -132,7 +132,7 @@ impl Compatibility {
         let minimum = version(&self.minimum_zhub_version).context("invalid minimum Zhub version")?;
         ensure!(minimum <= version(env!("CARGO_PKG_VERSION")).expect("numeric Zhub version"),
             "catalog requires Zhub {}", self.minimum_zhub_version);
-        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "legacy_ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1" | "standard_color_v1" | "zigbee_ota_v1" | "ikea_light_v1" | "ikea_via_color_v1" | "philips_light_v1" | "physical_color_temp_range_v1" | "float_measurements_v1")),
+        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "legacy_ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1" | "standard_color_v1" | "zigbee_ota_v1" | "ikea_light_v1" | "ikea_via_color_v1" | "philips_light_v1" | "physical_color_temp_range_v1" | "float_measurements_v1" | "legacy_tuya_sensors_v1" | "legacy_measurements_v1" | "hidden_tuya_datapoints_v1")),
             "catalog requires an unsupported capability");
         Ok(())
     }
@@ -166,6 +166,7 @@ struct LoadedProfile {
     display_model: Option<Shared<str>>,
     revision: [u8; 32],
     query_on_announce: bool,
+    legacy_tuya_sensor: bool,
     skip_default_response: bool,
     ota: Option<bool>,
     ikea_off_transition: bool,
@@ -190,6 +191,8 @@ struct Profile {
     tuya_time_since_2000: bool,
     #[serde(default)]
     query_on_announce: bool,
+    #[serde(default)]
+    legacy_tuya_sensor: bool,
     #[serde(default)]
     skip_default_response: bool,
     ota: Option<bool>,
@@ -242,6 +245,8 @@ struct ZclAttribute {
     manufacturer: Option<u16>,
     #[serde(default)]
     on_off_command: bool,
+    #[serde(default)]
+    report_only: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -282,6 +287,9 @@ enum FieldKind {
     BatteryHalfPercent,
     Bit {
         bit: u8,
+    },
+    BitMask {
+        mask: u32,
     },
     WeeklySchedule {
         min: f64,
@@ -371,6 +379,9 @@ impl Profile {
             if profile.identify { keys.insert("identify"); }
             let mut datapoints = BTreeSet::new();
             let mut attributes = BTreeSet::new();
+            ensure!(!profile.legacy_tuya_sensor || (!profile.query_on_announce
+                && profile.features.iter().all(|field| field.dp.is_some() && !field.writable)),
+                "legacy Tuya sensor profiles require passive datapoints");
             for feature in &profile.features {
                 ensure!(
                     !feature.key.is_empty()
@@ -383,7 +394,7 @@ impl Profile {
                 );
                 ensure!(
                     keys.insert(feature.key.as_str())
-                        && feature.dp.is_none_or(|dp| datapoints.insert(dp))
+                        && feature.dp.is_none_or(|dp| datapoints.insert(dp) || profile.legacy_tuya_sensor)
                         && feature
                             .zcl
                             .as_ref()
@@ -462,6 +473,7 @@ impl Profile {
                 tuya_time_since_2000: self.tuya_time_since_2000,
             })),
             query_on_announce: self.query_on_announce,
+            legacy_tuya_sensor: self.legacy_tuya_sensor,
             skip_default_response: self.skip_default_response,
             ota: self.ota,
             ikea_off_transition: self.ikea_off_transition,
@@ -488,6 +500,8 @@ impl Field {
         if let Some(zcl) = &self.zcl {
             ensure!(zcl.endpoint.is_none_or(|endpoint| (1..=240).contains(&endpoint)), "invalid ZCL endpoint");
             ensure!(!zcl.on_off_command || zcl.endpoint.is_none(), "endpoint-specific light commands require a native command mapping");
+            ensure!(!zcl.report_only || !self.writable && zcl.report.is_none(),
+                "passively reported attributes cannot be written or configure reporting");
             ensure!(
                 matches!(
                     self.kind,
@@ -496,6 +510,7 @@ impl Field {
                         | FieldKind::Enum { .. }
                         | FieldKind::Binary { .. }
                         | FieldKind::Bit { .. }
+                        | FieldKind::BitMask { .. }
                         | FieldKind::Illuminance
                         | FieldKind::Transform { .. }
                 ) && matches!(
@@ -509,6 +524,7 @@ impl Field {
                         | types::ENUM8
                         | types::BITMAP8
                         | types::BITMAP16
+                        | types::BITMAP32
                         | types::FLOAT32
                 ),
                 "unsupported ZCL field type"
@@ -622,6 +638,10 @@ impl Field {
                     "invalid read-only ZCL bitmap bit"
                 );
             }
+            FieldKind::BitMask { mask } => ensure!(
+                !self.writable && *mask != 0 && self.zcl.as_ref().is_some_and(|zcl| zcl.data_type == types::BITMAP32),
+                "bitmap mask requires a nonzero mask and a read-only BITMAP32 attribute"
+            ),
             FieldKind::WeeklySchedule {
                 min,
                 max,
@@ -657,6 +677,8 @@ impl Field {
                 conv,
                 write: if zcl.on_off_command { Write::OnOff } else if self.writable {
                     Write::Attribute
+                } else if zcl.report_only {
+                    Write::ReportOnly
                 } else {
                     Write::No
                 },
@@ -758,6 +780,7 @@ impl Field {
                 Kind::Binary,
                 source(dp_type::BITMAP, Conv::Bit(u32::from(*bit))),
             ),
+            FieldKind::BitMask { mask } => (Kind::Binary, source(dp_type::BITMAP, Conv::BitMask(*mask))),
             FieldKind::WeeklySchedule {
                 min,
                 max,
@@ -1156,6 +1179,10 @@ pub(crate) fn query_on_announce(device: &Device) -> bool {
     profile(device).is_some_and(|profile| profile.query_on_announce)
 }
 
+pub(crate) fn legacy_tuya_sensor(device: &Device) -> bool {
+    profile(device).is_some_and(|profile| profile.legacy_tuya_sensor)
+}
+
 pub(crate) fn display_model(device: &Device) -> Option<Shared<str>> {
     profile(device).and_then(|profile| profile.display_model.clone())
 }
@@ -1488,7 +1515,7 @@ mod tests {
             u64::from_le_bytes(crate::store::random_bytes::<8>())));
         std::fs::create_dir(&dir).unwrap();
         let path = dir.join(FILE_NAME);
-        let stock = include_str!("../../profiles/catalog.json");
+        let stock = include_str!("../../tools/z2m-compiler/reference/legacy-tuya.json");
         std::fs::write(&path, stock).unwrap();
         let local = LocalCatalog::open(&path).unwrap();
         assert_eq!(local.stock.len(), 92);

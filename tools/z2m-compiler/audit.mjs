@@ -4,6 +4,7 @@ export function catalogAudit(result, upstream, manualCount) {
   const fingerprints = new Map();
   const issues = new Map();
   const references = new Map();
+  const tuyaInboundGroups = new Map();
   let unresolved = 0;
   let preserved = 0;
   const unresolvedRows = [];
@@ -52,6 +53,12 @@ export function catalogAudit(result, upstream, manualCount) {
       // Multiple definitions for one identity can never unlock it on their own.
       const single = group.length === 1 && row.issues?.length === 1 && row.issues[0].stage === "converter";
       tally(row, id, single);
+      if (row.from_zigbee) {
+        const key = JSON.stringify(row.from_zigbee);
+        const entry = tuyaInboundGroups.get(key) ?? {converters:row.from_zigbee, fingerprints:new Set()};
+        entry.fingerprints.add(id);
+        tuyaInboundGroups.set(key, entry);
+      }
     }
   }
 
@@ -74,6 +81,9 @@ export function catalogAudit(result, upstream, manualCount) {
       .sort((a,b) => b.blocked_fingerprints - a.blocked_fingerprints || a.component.localeCompare(b.component)),
     references: [...references].map(([component, devices]) => ({component, blocked_fingerprints: devices.size}))
       .sort((a,b) => b.blocked_fingerprints - a.blocked_fingerprints || a.component.localeCompare(b.component)),
+    tuya_from_zigbee_groups: [...tuyaInboundGroups.values()]
+      .map(({converters, fingerprints})=>({converters, blocked_fingerprints:fingerprints.size}))
+      .sort((a,b)=>b.blocked_fingerprints-a.blocked_fingerprints),
     definitions: [...fingerprints.values()].flat().concat(unresolvedRows),
   };
 }

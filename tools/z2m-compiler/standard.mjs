@@ -233,7 +233,7 @@ const legacyIasConverters = new Map([
   ["ias_smoke_alarm_1", "smoke"],
 ]);
 
-export function legacyIasProfile(definition, aliases, constants) {
+export function legacySensorProfile(definition, aliases, constants) {
   const from = property(definition, "fromZigbee");
   check(constants && from && ts.isArrayLiteralExpression(from), "unsupported legacy converter list");
   const imported = (node, kind) => ts.isIdentifier(node) && !constants.has(node.text) && aliases.get(node.text) === kind;
@@ -246,7 +246,11 @@ export function legacyIasProfile(definition, aliases, constants) {
   const converters = from.elements.map(converterName);
   const zones = converters.filter(name => legacyIasConverters.has(name));
   const withBattery = converters.includes("battery");
-  check(zones.length === 1 && converters.length === 1 + Number(withBattery),
+  const measurements = converters.filter(name => ["temperature", "humidity"].includes(name));
+  const environment = zones.length === 0 && measurements.length > 0 &&
+    new Set(measurements).size === measurements.length && converters.length === measurements.length + Number(withBattery) &&
+    staticResolver(constants).value(property(definition, "vendor")) === "Tuya";
+  check(environment || zones.length === 1 && converters.length === 1 + Number(withBattery),
     "legacy converter combination requires native review");
   const zone = legacyIasConverters.get(zones[0]);
   check(!withBattery || zone !== "smoke", "legacy smoke with a separate battery converter requires review");
@@ -263,7 +267,8 @@ export function legacyIasProfile(definition, aliases, constants) {
     return initializer && ts.isPropertyAccessExpression(initializer) && initializer.name.text === "presets" &&
       imported(initializer.expression, "legacy:exposes");
   }
-  const byKey = new Map([[zone,"alarm_1"], ["tamper","tamper"], ["battery_low","battery_low"]]);
+  const byKey = environment ? new Map(measurements.map(name => [name, name]))
+    : new Map([[zone,"alarm_1"], ["tamper","tamper"], ["battery_low","battery_low"]]);
   if (zone === "smoke") {
     for (const name of ["supervision_reports","restore_reports","trouble","ac_status","test","battery_defect"])
       byKey.set(name,name);
@@ -272,14 +277,43 @@ export function legacyIasProfile(definition, aliases, constants) {
   for (const node of expose.elements) {
     check(ts.isCallExpression(node) && !node.arguments.length && ts.isPropertyAccessExpression(node.expression) &&
       isPresets(node.expression.expression) &&
-      (byKey.has(node.expression.name.text) || withBattery && ["battery","voltage"].includes(node.expression.name.text)) &&
-      !shown.has(node.expression.name.text),
+      (byKey.has(node.expression.name.text) || withBattery && (
+        ["battery","voltage"].includes(node.expression.name.text) || environment && node.expression.name.text === "battery_voltage")),
       "custom IAS expose requires review");
-    shown.add(node.expression.name.text);
+    const name = node.expression.name.text === "battery_voltage" ? "voltage" : node.expression.name.text;
+    check(!shown.has(name), "duplicate legacy sensor expose");
+    shown.add(name);
   }
-  check(shown.has(zone), "IAS alarm is not exposed");
   const ota = staticResolver(constants).value(property(definition, "ota"));
   check(ota === undefined || typeof ota === "boolean", "custom OTA source or policy requires review");
+  if (environment) {
+    check(measurements.every(name => shown.has(name)), "legacy measurement is not exposed");
+    const features = measurements.map(name => {
+      const {cluster, attribute, description, unit, scale} = presets[name];
+      const [clusterId, attributes] = clusters[cluster];
+      const [attributeId, type] = attributes[attribute];
+      const kind = name === "humidity" ? {
+        type:"transform", unit, operations:[
+          {op:"require_range", min:0, max:10000},
+          {op:"scale", multiply:1, divide:scale, offset:0},
+        ],
+      } : {type:"number", unit, divisor:scale};
+      return {key:name, label:name, description, place:"card", kind,
+        zcl:{cluster:clusterId, attribute:attributeId, data_type:type, report_only:true}};
+    });
+    if (withBattery) {
+      const battery = batteryFeatures({voltage:true, percentageReporting:false});
+      for (const field of battery) {
+        if (!shown.has(field.key)) field.place = "hidden";
+        field.zcl.report_only = true;
+        features.push(field);
+      }
+      features.push({key:"battery_low", label:"Battery low", place:"hidden",
+        kind:{type:"bit_mask", mask:0x00f03c0f}, zcl:{cluster:1, attribute:0x003e, data_type:0x1b, report_only:true}});
+    }
+    return {card:"sensor", features, ...(ota !== undefined && {ota})};
+  }
+  check(shown.has(zone), "IAS alarm is not exposed");
   const extension = {type:"ias_zone",zone_type:zone,flags:[...byKey.values()],
     hidden_flags:[...byKey].filter(([name])=>!shown.has(name)).map(([,flag])=>flag),
     ...(zone !== "smoke" && {notification_only:true}),

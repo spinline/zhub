@@ -45,6 +45,7 @@ pub mod types {
     pub const BOOL: u8 = 0x10;
     pub const BITMAP8: u8 = 0x18;
     pub const BITMAP16: u8 = 0x19;
+    pub const BITMAP32: u8 = 0x1b;
     pub const UINT8: u8 = 0x20;
     pub const UINT16: u8 = 0x21;
     pub const UINT32: u8 = 0x23;

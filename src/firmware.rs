@@ -270,6 +270,29 @@ impl Setup {
         *self.status.lock().unwrap() = status;
     }
 
+    async fn connect_at_detected_baud<T, F>(
+        &self,
+        serial: SerialSettings,
+        open: impl FnOnce(SerialSettings) -> F,
+    ) -> Option<(T, SerialSettings)>
+    where
+        F: std::future::Future<Output = Result<T>>,
+    {
+        let candidate = self.discovery.lock().unwrap().as_ref()?.outcome.fallback_serial(serial)?;
+        match open(candidate).await {
+            Ok(radio) => {
+                tracing::info!(device = %self.device, previous_baud = serial.baudrate,
+                    baudrate = candidate.baudrate, "Connected to OpenThread RCP at the detected baud rate");
+                Some((radio, candidate))
+            }
+            Err(error) => {
+                tracing::debug!(device = %self.device, baudrate = candidate.baudrate,
+                    %error, "OpenThread connection at the detected baud rate failed");
+                None
+            }
+        }
+    }
+
     pub async fn wait_for_radio(
         &self,
         mut receive: mpsc::Receiver<Job>,
@@ -278,6 +301,9 @@ impl Setup {
     ) -> (Radio, SerialSettings, bool) {
         let mut uploaded = false;
         self.detect_dongle(serial.baudrate, false).await;
+        if let Some((radio, detected)) = self.connect_at_detected_baud(serial, |detected| radio::open(&self.device, detected, sniff)).await {
+            return (radio, detected, true);
+        }
         loop {
             let mut verifying_upload = false;
             tokio::select! {
@@ -320,7 +346,12 @@ impl Setup {
                     });
                     self.detect_dongle(serial.baudrate, true).await;
                 }
-                Err(_) => self.detect_dongle(serial.baudrate, false).await,
+                Err(_) => {
+                    self.detect_dongle(serial.baudrate, false).await;
+                    if let Some((radio, detected)) = self.connect_at_detected_baud(serial, |detected| radio::open(&self.device, detected, sniff)).await {
+                        return (radio, detected, true);
+                    }
+                }
             }
         }
     }

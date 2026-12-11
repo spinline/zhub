@@ -1,6 +1,41 @@
 //! Offline catalog inspection. This module is only built for the CI harness.
 use super::*;
 use crate::store::Endpoint;
+use sha2::{Digest, Sha256};
+
+type MeasurementCache = std::collections::BTreeMap<(u16, u16, u8, String), Json>;
+
+fn measurement_contract(feature: &Feature, cluster: u16, attr: u16, ty: u8,
+    conv: &devices::Conv, cache: &mut MeasurementCache) -> Option<Json> {
+    let range = match (feature.key.as_str(), cluster, attr, ty) {
+        ("temperature", 0x0402, 0, 0x29) => -32768..=32767,
+        ("humidity", 0x0405, 0, 0x21) => 0..=65535,
+        ("voltage", 1, 0x20, 0x20) => 0..=255,
+        _ => return None,
+    };
+    // With no presets, the attribute decoder is determined by the source
+    // conversion. Include the raw attribute type and all conversion parameters.
+    if !feature.presets.is_empty() {
+        return None;
+    }
+    let signature = (cluster, attr, ty, format!("{conv:?}"));
+    if let Some(proof) = cache.get(&signature) {
+        return Some(proof.clone());
+    }
+    let mut digest = Sha256::new();
+    for raw in range.clone() {
+        match feature.decode_int(raw) {
+            Some(value) => {
+                digest.update([1]);
+                digest.update(value.as_f64()?.to_le_bytes());
+            }
+            None => digest.update([0; 9]),
+        }
+    }
+    let proof = json!({"min":range.start(), "max":range.end(), "sha256":crate::store::hex(&digest.finalize())});
+    cache.insert(signature, proof.clone());
+    Some(proof)
+}
 
 fn endpoint(device: &mut Device, id: u8) -> &mut Endpoint {
     if let Some(index) = device.endpoints.iter().position(|ep| ep.id == id) {
@@ -16,9 +51,9 @@ fn endpoint(device: &mut Device, id: u8) -> &mut Endpoint {
     device.endpoints.last_mut().unwrap()
 }
 
-fn inventory(device: &Device, features: &[Feature]) -> Vec<Json> {
+fn inventory(device: &Device, features: &[Feature], measurement_cache: &mut MeasurementCache) -> Vec<Json> {
     features.iter().filter_map(|feature| {
-        if feature.place == devices::Place::Hidden {
+        if feature.place == devices::Place::Hidden && !matches!(feature.source, Source::Tuya { .. }) {
             return None;
         }
         let source = match feature.source {
@@ -26,6 +61,9 @@ fn inventory(device: &Device, features: &[Feature]) -> Vec<Json> {
                 "kind": "attribute", "cluster": cluster, "attribute": attr, "data_type": ty,
                 "manufacturer": manufacturer, "endpoint": feature.attribute_endpoint(device, cluster),
                 "on_off_command": matches!(write, Write::OnOff),
+                "measurement_contract": if matches!(write, Write::ReportOnly) && manufacturer.is_none() {
+                    measurement_contract(feature, cluster, attr, ty, conv, measurement_cache)
+                } else { None },
                 "stateful": matches!(conv, devices::Conv::Meter { .. }),
                 "factors": match conv {
                     devices::Conv::Meter { scale, .. } => scale.attributes(),
@@ -35,6 +73,7 @@ fn inventory(device: &Device, features: &[Feature]) -> Vec<Json> {
             Source::Tuya { dp, dp_type, ref conv } => json!({
                 "kind": "tuya", "endpoint": tuya_endpoint(device), "dp": dp, "dp_type": dp_type,
                 "text": matches!(conv, devices::Conv::Text),
+                "tuya_single_relay": crate::mqtt::tuya_single_relay(device, feature),
                 "binary_on": match conv { devices::Conv::Bool { on, .. } => Some(*on), _ => None },
             }),
             Source::RemoteOnOff(_) => json!({"kind":"remote_on_off"}),
@@ -65,8 +104,13 @@ fn catalog_inventory() -> Result<()> {
     let count = devices::catalog::validate_packed(&directory.join(devices::catalog::PACKED_FILE))?;
     devices::catalog::load_local(&directory)?;
     let profiles: Vec<Json> = serde_json::from_reader(std::fs::File::open(directory.join("inventory.json"))?)?;
-    anyhow::ensure!(count == profiles.len(), "JSON inventory does not match packed catalog count");
-    let mut rows = Vec::with_capacity(count);
+    let scoped = std::env::var_os("ZHUB_PARITY_SCOPED_INVENTORY").is_some();
+    anyhow::ensure!(
+        count == profiles.len() || scoped && !profiles.is_empty() && profiles.len() < count,
+        "JSON inventory does not match packed catalog scope"
+    );
+    let mut rows = Vec::with_capacity(profiles.len());
+    let mut measurement_cache = MeasurementCache::new();
     for profile in profiles {
         let mut device = Device::new("00:12:4b:00:00:00:00:01".into(), 1);
         device.model = profile["model"].as_str().map(str::to_owned);
@@ -160,7 +204,7 @@ fn catalog_inventory() -> Result<()> {
             configuration.push(json!({"kind":"command","endpoint":endpoint,"cluster":tuya::CLUSTER,
                 "manufacturer":null,"command":command,"payload":payload}));
         }
-        let feature_sources = inventory(&device, &features);
+        let feature_sources = inventory(&device, &features, &mut measurement_cache);
         let view = DeviceView {
             card: devices::card(&device),
             definition: Some(definition),
@@ -188,6 +232,7 @@ fn catalog_inventory() -> Result<()> {
             "model":view.device.model,"manufacturer":view.device.manufacturer,"source":view.definition.as_ref().unwrap().source,
             "allows_ota":devices::catalog::allows_ota(&view.device),
             "tuya_query_on_announce":devices::catalog::query_on_announce(&view.device),
+            "legacy_tuya_sensor":devices::catalog::legacy_tuya_sensor(&view.device),
             "ikea_via_color":devices::catalog::ikea_via_color(&view.device),
             "endpoints":view.device.endpoints,"exposes":crate::mqtt::exposes(&view),
             "features":feature_sources,"configuration":configuration,
@@ -197,9 +242,9 @@ fn catalog_inventory() -> Result<()> {
     Ok(())
 }
 
-#[test]
+#[tokio::test]
 #[ignore = "run by the cross-stack protocol audit"]
-fn protocol_contracts() -> Result<()> {
+async fn protocol_contracts() -> Result<()> {
     let address = [8, 7, 6, 5, 4, 3, 2, 1];
     let values: Vec<_> = [0, 1, 153, 250, 500, 0xfeff, 0xff00, 0xffff]
         .into_iter().map(|raw| json!([raw, crate::light_color::valid_reported_color_temp(raw)])).collect();
@@ -208,6 +253,36 @@ fn protocol_contracts() -> Result<()> {
     let effect = crate::devices::philips::effect_frames("stop_hue_effect")?.remove(0);
     let hue_commands: Vec<_> = [1, 2, 3, 4, 7].into_iter().map(|command|
         zcl::manufacturer_frame(1, sign, 7, command, &[0x5a, 0x81])).collect();
+    let mut ias_interview = Vec::new();
+    for (scenario, states) in [
+        ("already_enrolled", vec![(true, true)]),
+        ("initial_enrollment", vec![(false, false), (true, true)]),
+        ("wrong_coordinator", vec![(true, false), (true, true)]),
+        ("delayed_confirmation", vec![(false, false), (false, true), (true, true)]),
+        ("never_confirms", vec![(false, false), (false, true), (false, true), (false, true)]),
+    ] {
+        let operations = std::cell::RefCell::new(Vec::new());
+        let mut states = states.into_iter();
+        let confirmed = enroll_ias_zone(
+            &address,
+            || {
+                operations.borrow_mut().push("read");
+                let (enrolled, here) = states.next().expect("unexpected IAS read");
+                std::future::ready(Ok(vec![
+                    zcl::AttributeRecord { id: 0, status: 0, value: Some(Value::Uint(u64::from(enrolled))) },
+                    zcl::AttributeRecord { id: 0x0010, status: 0,
+                        value: Some(Value::Bytes(if here { address.to_vec() } else { vec![0; 8] })) },
+                ]))
+            },
+            || {
+                operations.borrow_mut().push("write");
+                std::future::ready(())
+            },
+            || operations.borrow_mut().push("command"),
+        ).await?;
+        assert!(states.next().is_none(), "IAS skipped an expected read");
+        ias_interview.push(json!({"scenario":scenario,"operations":operations.into_inner(),"confirmed":confirmed}));
+    }
     let data = json!({
         "hue_multi": zcl::manufacturer_frame(1, effect.manufacturer, 7, effect.command, &effect.payload),
         "hue_multi_payload": effect.payload,
@@ -220,6 +295,7 @@ fn protocol_contracts() -> Result<()> {
         "ias_read": zcl::read_attributes_payload(IAS_ENROLLMENT_ATTRIBUTES),
         "ias_write": ias_cie_write(&address),
         "ias_response": ias_enroll_frame(14, 23),
+        "ias_interview": ias_interview,
         "color_temperature_reports": values,
     });
     serde_json::to_writer(std::fs::File::create(directory.join("protocol.json"))?, &data)?;

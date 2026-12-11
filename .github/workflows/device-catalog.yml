@@ -65,10 +65,6 @@ jobs:
           git -C "$RUNNER_TEMP/herdsman" fetch --depth=1 "$url" "$sha"
           git -C "$RUNNER_TEMP/herdsman" checkout --detach FETCH_HEAD
           [[ "$(git -C "$RUNNER_TEMP/herdsman" rev-parse HEAD)" == "$sha" ]]
-          reference=$(node -p 'require("./tools/tuya-catalog/selection.json").upstream')
-          [[ "$reference" =~ ^[0-9a-f]{40}$ ]]
-          git -C "$RUNNER_TEMP/herdsman" fetch --depth=1 "$url" "$reference"
-          git -C "$RUNNER_TEMP/herdsman" show "$reference:src/devices/tuya.ts" > "$RUNNER_TEMP/reference-tuya.ts"
           echo 'build=true' >> "$GITHUB_OUTPUT"
       - if: steps.upstream.outputs.build == 'true'
         env:
@@ -76,7 +72,7 @@ jobs:
         run: |
           set -euo pipefail
           node --test tools/tuya-catalog/import.test.mjs tools/z2m-compiler/compiler.test.mjs tools/z2m-compiler/parity.test.mjs
-          node tools/z2m-compiler/compiler.mjs verify-reference "$RUNNER_TEMP/reference-tuya.ts"
+          node tools/z2m-compiler/compiler.mjs verify-reference "$RUNNER_TEMP/herdsman/src/devices/tuya.ts"
           previous=()
           tag=$(cat "$RUNNER_TEMP/previous-catalog-tag")
           if [[ -n "$tag" ]]; then

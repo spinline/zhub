@@ -10,22 +10,78 @@ import { isDeepStrictEqual } from "node:util";
 import { createDevice, fingerprint, openReference } from "./reference-context.mjs";
 import { pack } from "./pack.mjs";
 import { compareExposes, normalizeExposes } from "./parity-schema.mjs";
-import { captureConfigure, compareSetup, ikeaLifecycleContract, tuyaRegistryContract, tuyaSnapshotEndpoint, tuyaNumericBinaryContracts } from "./parity-setup.mjs";
+import { captureConfigure, compareSetup, ikeaLifecycleContract, tuyaRegistryContract, tuyaSnapshotEndpoint, tuyaNumericBinaryContracts, captureLegacyIasInterview } from "./parity-setup.mjs";
 import { buildCases } from "./parity-cases.mjs";
+import { measurementContracts } from "./measurement-contract.mjs";
+import { fingerprintExposes, ts } from "../tuya-catalog/import.mjs";
 import { assessBehavior, groupByFingerprint, ikeaLifecycleResult, markdown, summarize, compareExpandedCoverage, describeNewTuyaProfiles } from "./parity-report.mjs";
 
 const [packagePath, upstreamPath, output, ...args] = process.argv.slice(2);
 const options = new Map();
 for (let i=0;i<args.length;i+=2) {
   const [key,value]=args.slice(i,i+2);
-  if (!["--vendor","--coverage-baseline","--catalog-report"].includes(key) || !value || value.startsWith("--") || options.has(key))
+  if (!["--vendor","--model","--manufacturer","--profiles","--coverage-baseline","--catalog-report","--changed-from-report"].includes(key) || !value || value.startsWith("--") || options.has(key))
     throw new Error(`Invalid parity option ${key}`);
   options.set(key,value);
 }
 const vendor=options.get("--vendor");
+const modelFilter=options.get("--model");
+const manufacturerFilter=options.get("--manufacturer");
+const profilesPath=options.get("--profiles");
+const changesPath=options.get("--changed-from-report");
+const focused=Boolean(modelFilter || manufacturerFilter || profilesPath || changesPath);
 const coverageBaseline=options.get("--coverage-baseline");
-if (!packagePath || !upstreamPath || !output || coverageBaseline && vendor && vendor!=="Tuya")
-  throw new Error("usage: parity.mjs <device-catalog.zpc> <built upstream checkout> <output directory> [--vendor <vendor>] [--coverage-baseline <parity.json>] [--catalog-report <report.json>]");
+if (!packagePath || !upstreamPath || !output || coverageBaseline && (focused || vendor && vendor!=="Tuya") ||
+    changesPath && (profilesPath || options.has("--catalog-report")))
+  throw new Error("usage: parity.mjs <device-catalog.zpc> <built upstream checkout> <output directory> [--vendor <vendor>] [--model <model>] [--manufacturer <manufacturer>] [--profiles <fingerprints.json>] [--coverage-baseline <parity.json>] [--catalog-report <report.json> | --changed-from-report <report.json>]");
+
+async function verifyFingerprintExposes(reference, native, primary, alternate, local) {
+  if (!native.manufacturer || typeof primary.mapped.exposes!=="function" ||
+      typeof alternate.mapped?.exposes!=="function") return;
+  const hidden = new Map();
+  const branches = new Set();
+  try {
+    for (const {mapped, adapter, endpointMap, schema} of [primary, alternate]) {
+      const definition = await reference.findDefinition(adapter);
+      if (typeof definition?.exposes !== "function") return;
+      const source = ts.createSourceFile("exposes.ts", `const expose = (${definition.exposes.toString()});`,
+        ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+      if (source.parseDiagnostics.length || source.statements.length!==1 ||
+          !ts.isVariableStatement(source.statements[0])) return;
+      const node = source.statements[0].declarationList.declarations[0]?.initializer;
+      if (!node || !ts.isParenthesizedExpression(node)) return;
+      const manufacturers = new Set();
+      const selected = fingerprintExposes(node.expression,native.manufacturer,manufacturers);
+      const comparison = compareExposes(schema,local);
+      if (!manufacturers.size || comparison.matching.length!==comparison.total ||
+          comparison.additional.length || comparison.duplicates.zhub.length) return;
+      let other = "_Zhub_unlisted_fingerprint";
+      while (manufacturers.has(other)) other += "_";
+      for (const name of [...manufacturers,other,undefined]) {
+        const expected = fingerprintExposes(node.expression,name ?? other)
+          .filter(feature=>feature.place!=="hidden").map(feature=>feature.key).sort();
+        const actual = normalizeExposes(mapped.exposes(name===undefined ? undefined :
+          {...adapter,manufacturerName:name},{}),endpointMap).features;
+        if (!isDeepStrictEqual([...actual.values()].map(feature=>feature.mqtt_property).sort(),expected)) return;
+        for (const [id, feature] of actual) {
+          if (!selected.some(spec=>spec.key===feature.mqtt_property && spec.place==="hidden")) continue;
+          if (feature.type!=="enum" || feature.access!==1 || hidden.has(id) && !isDeepStrictEqual(hidden.get(id),feature)) return;
+          hidden.set(id, feature);
+        }
+      }
+      if (selected.filter(feature=>feature.place==="hidden").some(feature=>
+        !hidden.has(JSON.stringify([null,feature.key])) ||
+        !native.features.some(candidate=>candidate.key===feature.key && candidate.access==="read" &&
+          candidate.source.kind==="tuya" && candidate.source.dp_type===4))) return;
+      for (const name of manufacturers) branches.add(name);
+    }
+  } catch {
+    return;
+  }
+  return {scope:"tuya_fingerprint_expose_predicate", manufacturer_branches:[...branches],
+    device_types:[primary.deviceType,alternate.deviceType], default_verified:true,
+    hidden_features:[...hidden]};
+}
 const {reference,upstream,require,Zcl,provenance,metadata,count,addCustomCluster,readManufacturerCode} = openReference(packagePath,upstreamPath);
 const standard = require(join(upstream,"dist/converters/toZigbee.js"));
 require("zigbee-herdsman").setLogger({
@@ -38,7 +94,7 @@ const read = path => JSON.parse(readFileSync(path,"utf8"));
 const {version,profiles} = read(join(dirname(packagePath),"catalog.json"));
 assert(version === 1 && profiles.length === count, "catalog inventory differs from the package");
 assert(pack(profiles,metadata).equals(readFileSync(packagePath)), "catalog JSON does not reproduce the packed artifact");
-const catalogReportPath=options.get("--catalog-report");
+const catalogReportPath=changesPath ?? options.get("--catalog-report");
 const catalogReport=catalogReportPath ? read(catalogReportPath) : null;
 if (catalogReport) {
   assert.deepEqual(catalogReport.metadata,metadata,"Compiler report uses another catalog");
@@ -48,26 +104,58 @@ if (catalogReport) {
     catalogReport.changes.added.every(profile=>packedIds.has(fingerprint(profile))),
     "Compiler report contains an unknown new fingerprint");
 }
+if (changesPath) assert(Array.isArray(catalogReport.changes?.changed), "Compiler report lacks changed fingerprints");
+const requested = changesPath ? [...catalogReport.changes.added, ...catalogReport.changes.changed]
+  .map(({model,manufacturer})=>({model,manufacturer:manufacturer ?? null}))
+  : profilesPath ? read(profilesPath) : null;
+let requestedIds;
+if (profilesPath || changesPath) {
+  assert(Array.isArray(requested) && requested.length>0 &&
+    requested.every(row=>row && typeof row.model==="string" && row.model.trim() &&
+      (row.manufacturer===null || typeof row.manufacturer==="string" && row.manufacturer.trim())),
+    "Expected a non-empty list of selected {model, manufacturer} fingerprints");
+  requestedIds = new Set(requested.map(fingerprint));
+  assert.equal(requestedIds.size,requested.length,"Duplicate fingerprints in --profiles");
+}
+const selectedProfiles = profiles.filter(profile =>
+  (!requestedIds || requestedIds.has(fingerprint(profile))) &&
+  (!vendor || (profile.vendor ?? "Tuya") === vendor) &&
+  (!modelFilter || profile.model === modelFilter) &&
+  (!manufacturerFilter || profile.manufacturer === manufacturerFilter));
+if (requestedIds) {
+  const selectedIds=new Set((changesPath ? profiles : selectedProfiles).map(fingerprint));
+  const missing=[...requestedIds].filter(id=>!selectedIds.has(id));
+  assert.equal(missing.length,0,`Fingerprints absent from the catalog or excluded by other filters: ${missing.join(", ")}`);
+}
+assert(selectedProfiles.length, "No catalog profiles match the selected filters");
+console.log(`Auditing ${selectedProfiles.length}/${count} catalog profiles.`);
 const coverageReference=coverageBaseline ? read(coverageBaseline) : null;
 if (coverageReference) {
   assert.deepEqual(coverageReference.provenance,provenance,"Coverage baseline uses another upstream reference");
-  assert(!coverageReference.audit_vendor || coverageReference.audit_vendor==="Tuya",
-    "Coverage baseline uses another vendor");
+  assert(!coverageReference.audit_profile_filter && (!coverageReference.audit_vendor || coverageReference.audit_vendor==="Tuya"),
+    "Coverage baseline must include the full Tuya audit");
 }
 mkdirSync(output,{recursive:true});
 const work = mkdtempSync(join(tmpdir(),"zhub-parity-"));
 try {
   copyFileSync(packagePath,join(work,"device-catalog.zpc"));
-  writeFileSync(join(work,"inventory.json"),JSON.stringify(profiles.map(({model,manufacturer,extends:extensions})=>
+  writeFileSync(join(work,"inventory.json"),JSON.stringify(selectedProfiles.map(({model,manufacturer,extends:extensions})=>
     ({model,manufacturer,extends:extensions}))));
+  const inventoryEnv={...process.env,ZHUB_DIFFERENTIAL_DIR:work};
+  delete inventoryEnv.ZHUB_PARITY_SCOPED_INVENTORY;
+  if (selectedProfiles.length < count) inventoryEnv.ZHUB_PARITY_SCOPED_INVENTORY="1";
   execFileSync("cargo",["+nightly-2026-10-16","test","--locked","--bin","zhub","hub::parity::catalog_inventory",
-    "--","--ignored","--exact"],{env:{...process.env,ZHUB_DIFFERENTIAL_DIR:work},stdio:"inherit"});
+    "--","--ignored","--exact"],{env:inventoryEnv,stdio:"inherit"});
   execFileSync("cargo",["+nightly-2026-10-16","test","--locked","--bin","zhub","hub::parity::protocol_contracts",
     "--","--ignored","--exact"],{env:{...process.env,ZHUB_DIFFERENTIAL_DIR:work},stdio:"inherit"});
   const nativeProtocol = read(join(work,"protocol.json"));
   const philips = require(join(upstream,"dist/lib/philips.js"));
   const ikea = require(join(upstream,"dist/lib/ikea.js"));
   const tuya = require(join(upstream,"dist/lib/tuya.js"));
+  const tuyaScaledConverters = new Map([
+    [tuya.valueConverter.divideBy10, 10],
+    [tuya.valueConverter.divideBy100, 100],
+  ]);
   const registered = new Map();
   const device = {addCustomCluster(name,definition) { registered.set(name,definition); }};
   for (const [extend,expected] of [
@@ -97,7 +185,7 @@ try {
     assert.equal(valid, raw <= tempAttribute.max && !Object.hasOwn(tempAttribute.special ?? {},raw));
   console.log("3 IAS wire contracts and 8 color-temperature values match the independent ZCL model.");
   const inventory = read(join(work,"inventory-results.json"));
-  assert.equal(inventory.length, profiles.length, "missing Rust inventory entries");
+  assert.equal(inventory.length, selectedProfiles.length, "missing Rust inventory entries");
 
   let errors = [];
   reference.setLogger({debug(){},info(){},warning(){},error(message){errors.push(String(message).split("\n")[0]);}});
@@ -134,8 +222,12 @@ try {
   const focusModels=prior && new Set(prior.profiles.filter(row=>row.vendor==="Philips" &&
     !row.behavior.intentional_extensions.length && row.behavior.untested.length===Number(focus)).map(fingerprint));
   const registration=philips.m.addManuSpecificPhilips2Cluster().onEvent[0];
+  const fromZigbee = require(join(upstream,"dist/converters/fromZigbee.js"));
+  const legacyIasOccupancy=fromZigbee.ias_occupancy_alarm_1;
+  const compareMeasurements = measurementContracts(fromZigbee);
   if (focusModels) assert(focusModels.size>0,`No Philips profiles with ${focus} open directions`);
   const rows=[], shards=[];
+  let legacyIasInterview;
   const metadataByProfile={custom_clusters:{},meter_attributes:{}};
   const generatedCounts={inbound:0,outbound:0};
   let pending={inbound:[],outbound:[],identities:[]};
@@ -147,9 +239,8 @@ try {
     pending={inbound:[],outbound:[],identities:[]};
   }
   for (const [index, native] of inventory.entries()) {
-    const profile = profiles[index];
+    const profile = selectedProfiles[index];
     assert.equal(fingerprint(native),fingerprint(profile), "mismatched Rust identity");
-    if (vendor && (profile.vendor ?? "Tuya")!==vendor) continue;
     const router = await resolveDefinition(native,"Router");
     const end = await resolveDefinition(native,"EndDevice");
     const options = [router,end].filter(context=>context.mapped);
@@ -164,6 +255,8 @@ try {
       continue;
     }
     const {mapped,schema,endpointMap,deviceType} = primary;
+    if (profile.extends?.some(ext=>ext.type==="ias_zone" && ext.notification_only && ext.legacy_battery))
+      row.legacy_ias_battery=true;
     // findByDevice overlays the recognized white label on the base definition.
     const base=profile.name && mapped.model!==profile.name && mapped.model===alternate.mapped?.model
       ? await reference.findDefinition(primary.adapter) : undefined;
@@ -194,18 +287,59 @@ try {
     }
     if (native.features.some(feature=>feature.source.kind==="tuya")) {
       row.tuya_datapoints=true;
+      if (native.legacy_tuya_sensor) row.legacy_tuya_sensor=true;
       const binaryContracts=tuyaNumericBinaryContracts(mapped,native,tuya);
       if (binaryContracts.length) row.tuya_numeric_binary_contracts=binaryContracts;
       const lifecycle=await tuyaRegistryContract(reference,primary.adapter,mapped,native,tuya);
       if (lifecycle) row.lifecycle_validation=lifecycle;
     }
     if (mapped.ota && (row.vendor==="Tuya" || Object.hasOwn(otaManufacturers,row.vendor))) otaRows.push({row,mapped,native});
-    row.exposes = compareExposes(schema,normalizeExposes(native.exposes,localMap,"zhub"));
+    const localSchema = normalizeExposes(native.exposes,localMap,"zhub");
+    row.exposes = compareExposes(schema,localSchema);
+    if (row.vendor==="Tuya" && row.dynamic_exposes && !row.context_conflict) {
+      const proof=await verifyFingerprintExposes(reference,native,primary,alternate,localSchema);
+      if (proof) row.dynamic_exposes_validation=proof;
+    }
+    if (native.legacy_tuya_sensor && row.dynamic_exposes && !row.context_conflict) {
+      const normalize = data=>normalizeExposes(data,endpointMap).features;
+      const defaultFeatures = normalize(mapped.exposes(undefined,{}));
+      const otherManufacturer = {...primary.adapter,manufacturerName:"_Zhub_nonmatching_fingerprint"};
+      const otherFeatures = normalize(mapped.exposes(otherManufacturer,{}));
+      const selected = normalize(mapped.exposes(primary.adapter,{}));
+      const baseFeatures = new Map([...selected].filter(([,feature])=>
+        !["battery_level","battery_low"].includes(feature.mqtt_property)));
+      if (isDeepStrictEqual(selected,schema.features) && isDeepStrictEqual(defaultFeatures,selected) &&
+          isDeepStrictEqual(otherFeatures,baseFeatures) && selected.size-baseFeatures.size===2) {
+        row.dynamic_exposes_validation={scope:"legacy_tuya_battery_manufacturer_predicate",
+          device_types:[primary.deviceType,alternate.deviceType],
+          matching_and_default_exposes:selected.size,nonmatching_exposes:otherFeatures.size};
+      }
+    }
     const referenceSetup = await captureConfigure(mapped,{...native,deviceType},native.endpoints,Zcl,addCustomCluster,readManufacturerCode,false,profile.features);
     if (Object.keys(referenceSetup.customClusters).length)
       metadataByProfile.custom_clusters[fingerprint(native)] = referenceSetup.customClusters;
     const populatedSetup = await captureConfigure(mapped,{...native,deviceType},native.endpoints,Zcl,addCustomCluster,readManufacturerCode,true,profile.features);
     row.setup = compareSetup(referenceSetup,native.configuration,Zcl);
+    if (row.legacy_ias_battery && row.vendor==="Tuya" &&
+        row.setup.classified_additional.some(item=>item.category==="controller_interview_scope")) {
+      // Endpoint IDs are part of the recorded evidence. Cache only identical
+      // simulated coordinator/endpoint inputs.
+      const endpoint=row.setup.classified_additional.find(item=>item.category==="controller_interview_scope").operation.endpoint;
+      legacyIasInterview ??= new Map();
+      if (!legacyIasInterview.has(endpoint)) {
+        const {Device}=require(join(dirname(require.resolve("zigbee-herdsman")),"controller/model/device.js"));
+        legacyIasInterview.set(endpoint,await captureLegacyIasInterview(Device,endpoint));
+      }
+      const scenarios=legacyIasInterview.get(endpoint);
+      row.setup.reference_ias_interview={endpoint,scenarios};
+      row.setup.ias_interview_comparison=scenarios.map(({scenario,operations})=>{
+        const upstream=operations.map(operation=>operation.kind);
+        const local=nativeProtocol.ias_interview.find(test=>test.scenario===scenario);
+        return {scenario,upstream,zhub:local?.operations,
+          matched:local?.confirmed===true && isDeepStrictEqual(local.operations,upstream)};
+      });
+      row.setup.ias_interview_timeout=nativeProtocol.ias_interview.find(test=>test.scenario==="never_confirms");
+    }
     const populated = compareSetup(populatedSetup,native.configuration,Zcl);
     row.setup.scenarios = {absent:row.setup.status,populated:populated.status};
     if (!isDeepStrictEqual(referenceSetup.operations,populatedSetup.operations) || populated.error !== row.setup.error) {
@@ -222,6 +356,8 @@ try {
         set:Boolean(converter.convertSet),required:converter.key ? converter.key.some(key=>keys.has(key)) : keys.size>0})),
       on_event:Boolean(mapped.onEvent),ota:Boolean(mapped.ota),configure:Boolean(mapped.configure),
     };
+    const measurements = compareMeasurements(native,mapped,alternate.mapped);
+    if (Object.keys(measurements).length) row.measurement_contracts = measurements;
     if (!populatedSetup.error && Object.keys(populatedSetup.meterAttributes).length) {
       metadataByProfile.meter_attributes[fingerprint(native)] = populatedSetup.meterAttributes;
     }
@@ -229,7 +365,8 @@ try {
     if (ikeaLifecycle==="empty_cluster_registration")
       row.lifecycle_validation={verified:true,scope:ikeaLifecycle};
     const generated = buildCases(native,mapped,schema,deviceType,Zcl,standard,
-      {philipsLight,ikeaRestore:ikeaLifecycle==="announce",
+      {philipsLight,tuyaRawConverter:tuya.valueConverter.raw,tuyaScaledConverters,tuyaSigned8Converter:tuya.valueConverter.twosComplement8Bit,legacyIasOccupancy: row.vendor==="Tuya" && row.legacy_ias_battery ? legacyIasOccupancy : undefined,ikeaRestore:ikeaLifecycle==="announce",
+        hiddenTuyaFeatures:row.dynamic_exposes_validation?.hidden_features,
         expandPhilips:!focusModels || focusModels.has(fingerprint(native)) || native.model==="Xi InterAct"});
     if (generated.expandedTuya.length) row.coverage_expansion=generated.expandedTuya;
     if (row.lifecycle_validation?.scope==="tuya_dp_announce_query") {
@@ -255,7 +392,6 @@ try {
       for (const fixture of generated[direction]) pending[direction].push(fixture);
     }
   }
-  if (!rows.length) throw new Error(`No catalog profiles for ${vendor}`);
   if (pending.identities.length || !shards.length) flushCases();
   const otaReportPath=join(work,"differential-ota.json");
   const otaDifferential=fileURLToPath(new URL("./differential-ota.mjs",import.meta.url));
@@ -277,7 +413,7 @@ try {
     if (diagnosis === "reference_color_sync_error" && test.temperature_domain === "reported_mired")
       return "unverified";
     if (["reference_color_sync_error","reference_publishes_invalid_zcl_sentinel","reference_publishes_out_of_range_battery","reference_rejects_raw_enum","reference_transmits_reserved_color_transition",
-        "reference_transmits_invalid_rgb"].includes(diagnosis))
+        "reference_transmits_invalid_rgb","reference_publishes_invalid_tuya_signed8"].includes(diagnosis))
       return "invalid_input";
     if (diagnosis === "reference_color_sync_error_after_transmit" || diagnosis === "reference_advertises_get_without_converter")
       return "upstream_bug";
@@ -303,13 +439,14 @@ try {
     const directory=index===0 ? results : join(work,`results-${index}`);
     mkdirSync(directory,{recursive:true});
     const input=join(work,"audit-cases.json");
-    writeFileSync(input,JSON.stringify({...read(shard.path),...metadataByProfile}));
+    writeFileSync(input,JSON.stringify({...read(shard.path),...metadataByProfile,
+      skipRepresentativeRegression:index>0}));
     rmSync(shard.path);
     const existing=join(directory,"differential.json");
     try {
       execFileSync(process.execPath,[differential,resolve(packagePath),existing,upstreamPath,input],{stdio:"inherit"});
     } catch (error) {
-      if (error.status!==1) throw error;
+      if (index!==0 || error.status!==1) throw error;
       baselineFailed=true;
     }
     if (index===0) regression={
@@ -376,6 +513,8 @@ try {
   }
   const report={philips_power:{state:powerState,startup},report_version:1,catalog_version:metadata.version,provenance,
     catalog_profile_count:count,...(vendor && {audit_vendor:vendor}),
+    ...(focused && {audit_profile_filter:{model:modelFilter,manufacturer:manufacturerFilter,
+      fingerprints:requested ? selectedProfiles.map(({model,manufacturer})=>({model,manufacturer:manufacturer ?? null})) : undefined}}),
     temperature_scenarios:[...temperatureScenarios.values()],functional_color:functionalColor,
     strict_color_reference_exceptions:strictColorExceptions,case_totals:totals,
     categories,ota_protocol:otaProtocol,protocol_contracts:nativeProtocol,diagnoses,

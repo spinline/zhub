@@ -23,6 +23,14 @@ pub(crate) enum Operation {
         value: f64,
         then: Option<f64>,
     },
+    OffsetAbove {
+        threshold: f64,
+        offset: f64,
+    },
+    RequireRange {
+        min: f64,
+        max: f64,
+    },
 }
 
 pub(super) fn validate(operations: &[Operation]) -> Result<()> {
@@ -50,6 +58,14 @@ pub(super) fn validate(operations: &[Operation]) -> Result<()> {
             Operation::IfEqual { value, then } => ensure!(
                 value.is_finite() && then.is_none_or(f64::is_finite),
                 "invalid conditional transform"
+            ),
+            Operation::OffsetAbove { threshold, offset } => ensure!(
+                threshold.is_finite() && offset.is_finite(),
+                "invalid conditional offset"
+            ),
+            Operation::RequireRange { min, max } => ensure!(
+                min.is_finite() && max.is_finite() && min <= max,
+                "invalid decode range"
             ),
         }
     }
@@ -86,6 +102,9 @@ pub(super) fn decode(operations: &[Operation], raw: i64) -> Option<f64> {
                 then,
             } if value == condition => then?,
             Operation::IfEqual { .. } => value,
+            Operation::OffsetAbove { threshold, offset } if value > threshold => value + offset,
+            Operation::OffsetAbove { .. } => value,
+            Operation::RequireRange { min, max } => (min..=max).contains(&value).then_some(value)?,
         };
         if !value.is_finite() {
             return None;
@@ -218,6 +237,27 @@ pub(super) fn encode(operations: &[EncodeOperation], input: f64) -> Result<i64> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_range_includes_endpoints_and_discards_outside_values() {
+        let range = [Operation::RequireRange { min: 0.0, max: 10000.0 }];
+        validate(&range).unwrap();
+        assert_eq!(decode(&range, -1), None);
+        assert_eq!(decode(&range, 0), Some(0.0));
+        assert_eq!(decode(&range, 10000), Some(10000.0));
+        assert_eq!(decode(&range, 10001), None);
+        assert!(validate(&[Operation::RequireRange { min: 2.0, max: 1.0 }]).is_err());
+    }
+
+    #[test]
+    fn applies_legacy_offset_only_above_the_threshold() {
+        let operations = [Operation::OffsetAbove { threshold: 8192.0, offset: -65535.0 }];
+        validate(&operations).unwrap();
+        assert_eq!(decode(&operations, 8192), Some(8192.0));
+        assert_eq!(decode(&operations, 8193), Some(-57342.0));
+        assert_eq!(decode(&operations, 65534), Some(-1.0));
+        assert!(validate(&[Operation::OffsetAbove { threshold: f64::NAN, offset: 0.0 }]).is_err());
+    }
 
     #[test]
     fn explicit_encode_preserves_bits_and_rejects_overflow() {

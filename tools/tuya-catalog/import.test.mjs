@@ -15,6 +15,41 @@ const supported = {
 `;
 const empty = { version: 1, profiles: [] };
 
+test("keeps Boolean raw datapoints distinct from numeric alarm values", () => {
+  const source = `const device = {
+    fingerprint: tuya.fingerprint("TS0601", ["_TZE_alarm"]),
+    model: "Alarm fixture", description: "Alarm fixture", vendor: "Tuya",
+    extend: [tuya.modernExtend.tuyaBase({dp: true})],
+    exposes: [e.smoke(), e.tamper(), e.numeric("smoke_concentration", ea.STATE).withUnit("ppm")],
+    meta: {tuyaDatapoints: [[1,"smoke",tuya.valueConverter.trueFalse0],
+      [4,"tamper",tuya.valueConverter.raw], [5,"smoke_concentration",tuya.valueConverter.raw]]},
+  };`;
+  const [{features}] = importProfiles(source, empty, ["_TZE_alarm"]).profiles;
+  assert.deepEqual(features.map(({kind})=>kind), [
+    {type:"binary",wire:"number",on:0,off:1},
+    {type:"binary",wire:"bool",on:1,off:0},
+    {type:"number",unit:"ppm",divisor:1},
+  ]);
+});
+
+test("legacy environment converter preserves passive datapoints and rejects extra behavior", () => {
+  const source = `const device = {
+    fingerprint: tuya.fingerprint("TS0601", ["_TZE_sensor"]),
+    model: "legacy sensor", description: "Test sensor", vendor: "Tuya",
+    fromZigbee: [legacy.fromZigbee.tuya_illuminance_temperature_humidity_sensor],
+    toZigbee: [], exposes: [e.temperature(), e.humidity(), e.illuminance(), e.battery()],
+  };`;
+  const [profile] = importProfiles(source, empty, ["_TZE_sensor"]).profiles;
+  assert.equal(profile.legacy_tuya_sensor, true);
+  assert.deepEqual(profile.features.map(({key,dp,kind})=>[key,dp,kind.divisor]), [
+    ["temperature",8,10],["humidity",9,1],["battery",3,1],["illuminance",7,1],
+  ]);
+  assert.throws(()=>importProfiles(source.replace("toZigbee: []", "toZigbee: [custom.write]"), empty, ["_TZE_sensor"]),
+    /no writers/);
+  assert.throws(()=>importProfiles(source.replace("toZigbee: []", "configure: custom.setup, toZigbee: []"), empty, ["_TZE_sensor"]),
+    /additional behavior/);
+});
+
 test("accepts literal definition metadata while keeping datapoint routing fingerprint-specific", () => {
   const source = fixture.replace("  description", '  zigbeeModel: ["old_alias"],\n  version: "0.0.1",\n  description');
   assert.deepEqual(importProfiles(source, empty, ["_TZE_example"]), importProfiles(fixture, empty, ["_TZE_example"]));
@@ -34,6 +69,25 @@ test("specializes an announce predicate for each exact manufacturer", () => {
   assert.equal(profiles[1].query_on_announce,undefined);
   assert.throws(()=>importProfiles(source.replace("device.manufacturerName","device.softwareBuildID"),
     empty,["_TZE_no_query"]),/unsupported Tuya announce predicate/);
+});
+
+test("specializes read-only Tuya Exposes without losing their datapoint reports", () => {
+  const source = fixture.replace('["_TZE_example"]','["_TZE_example", "_TZE_other"]')
+    .replace('exposes: [e.temperature(), tuya.exposes.temperatureUnit()]',
+      'exposes: (device) => [e.temperature(), ...(device?.manufacturerName === "_TZE_example" ? [e.illuminance()] : [])]')
+    .replace('[9, "temperature_unit", tuya.valueConverter.temperatureUnitEnum]',
+      '[9, "illuminance", tuya.valueConverter.raw], [17, null, null]');
+  const {profiles}=importProfiles(source,empty,["_TZE_example","_TZE_other"]);
+  assert.deepEqual(profiles.map(profile=>profile.features.map(({key,dp,place})=>[key,dp,place])), [
+    [["temperature",1,"card"],["illuminance",9,"card"]],
+    [["temperature",1,"card"],["illuminance",9,"hidden"]],
+  ]);
+  assert.throws(()=>importProfiles(source.replace("device?.manufacturerName","device?.softwareBuildID"),
+    empty,["_TZE_example"]),/unsupported Tuya expose predicate/);
+  assert.throws(()=>importProfiles(source.replace("[17, null, null]","[9, null, null]"),
+    empty,["_TZE_example"]),/duplicate ignored datapoint/);
+  assert.throws(()=>importProfiles(source.replace("[17, null, null]","[17, null, tuya.valueConverter.phaseVariant1]"),
+    empty,["_TZE_example"]),/datapoint name must be a literal string/);
 });
 
 test("imports only the requested fingerprint and preserves the base catalog", () => {
@@ -214,4 +268,25 @@ test("imports read-only Tuya motion flags and signed accelerometer metadata", ()
   assert.equal(x.writable,undefined);
   assert.deepEqual(x.kind,{type:"transform",unit:"",min:-128,max:127,step:1,
     operations:[{op:"signed",width:8},{op:"scale",multiply:1,divide:1,offset:0}]});
+});
+
+test("infers a whole-unit step only for bounded unscaled Tuya settings", () => {
+  const source = fixture.replace("e.temperature(),", 'e.numeric("temperature", ea.STATE_SET).withValueMin(10).withValueMax(180).withUnit("°C"),');
+  const raw = source.replace("tuya.valueConverter.divideBy10", "tuya.valueConverter.raw");
+  const [profile] = importProfiles(raw, empty, ["_TZE_example"]).profiles;
+  assert.deepEqual(profile.features[0].kind, {type:"number",unit:"°C",divisor:1,min:10,max:180,step:1});
+  assert.throws(() => importProfiles(source, empty, ["_TZE_example"]), /wire step is unknown/);
+  assert.throws(() => importProfiles(raw.replace("withValueMin(10)", "withValueMin(10.5)"), empty, ["_TZE_example"]),
+    /wire step is unknown/);
+});
+
+test("honors literal white-label fingerprints before later helper labels", () => {
+  const original='whiteLabel: [tuya.whitelabel("Tuya", "Matched model", "Sensor", ["_TZE_example"])]';
+  const source=fixture.replace(original, `whiteLabel: [
+    {model:"Wrong model",fingerprint:[{modelID:"TS011F",manufacturerName:"_TZE_example"}]},
+    {model:"First matching model",fingerprint:[{manufacturerName:"_TZE_example"}]},
+    tuya.whitelabel("Tuya", "Matched model", "Sensor", ["_TZE_example"]),
+  ]`);
+  const [profile]=importProfiles(source,empty,["_TZE_example"]).profiles;
+  assert.equal(profile.name,"First matching model");
 });

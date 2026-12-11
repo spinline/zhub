@@ -13,12 +13,14 @@ export const tuyaReportTypes = new Map([
   ["commandDataResponse",0x01],["commandDataReport",0x02],["commandDataReportAlt",0x0a],
   ["commandActiveStatusReport",0x06],["commandActiveStatusReportAlt",0x05],
 ]);
-export function tuyaWireValues(type,kind) {
+export function tuyaWireValues(type,kind,legacySensor=false,signed8=false) {
+  if (signed8) return [...Array.from({length:384},(_,i)=>i-128),-2147483648,-65536,-257,-129,256,65535,2147483647];
   if (type===1 && kind==="binary") return [0,1];
   if ([2,4].includes(type) && ["enum","binary"].includes(kind)) {
     return [...Array.from({length:256},(_,value)=>value),...(type===2 ? [-2147483648,-1,256,2147483647] : [])];
   }
-  if (type===2 && kind==="numeric") return [-2147483648,-65536,-257,-1,0,1,97,255,256,65535,2147483647];
+  if (type===2 && kind==="numeric") return [-2147483648,-65536,-257,-1,0,1,97,255,256,
+    ...(legacySensor ? [8191,8192,8193,65534] : []),65535,2147483647];
   return [];
 }
 
@@ -35,12 +37,29 @@ function attributeSamples(source) {
   const edge = 2 ** (size*8-Number(signed))-1;
   const values = type === 0x10 ? [0,1] : signed ? [-edge-1,-125,0,Math.min(2153,edge),edge] :
     [0,1,Math.min(97,edge),edge];
+  if (source.cluster===0x0405 && source.attribute===0 && type===0x21) {
+    values.push(9999,10000,10001);
+  }
+  if (source.cluster===1 && source.attribute===0x003e && type===0x1b) {
+    for (let bit=0;bit<32;bit++) values.push(2**bit);
+  }
   return [...new Set(values)].map(value => {
     const wire = Buffer.alloc(size);
     if (signed) wire.writeIntLE(value,0,size);
     else wire.writeUIntLE(value,0,size);
     return {value,wire};
   });
+}
+
+// Exercise every combination of the 12 alarm bits, every ignored bit by
+// itself, and all ignored bits together with clear and set alarms.
+export function legacyBatteryAlarmValues() {
+  const bits=[0,1,2,3,10,11,12,13,20,21,22,23];
+  const alarms=Array.from({length:1<<bits.length},(_,value)=>
+    bits.reduce((raw,bit,index)=>raw | ((value>>index & 1)<<bit),0));
+  const ignored=Array.from({length:32},(_,bit)=>bit)
+    .filter(bit=>!bits.includes(bit)).map(bit=>(2**bit)>>>0);
+  return [...alarms,...ignored,(~0x00f03c0f)>>>0,0xffffffff];
 }
 
 function wireAttribute(source, wire, readResponse) {
@@ -88,7 +107,18 @@ export function tuyaSteppedWrites(expose, limit=2049) {
   return values;
 }
 
-export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {philipsLight, expandPhilips=true, ikeaRestore=false}={}) {
+// A raw or scaled numeric converter maps each step to a 32-bit integer DP.
+// The Expose may omit its step, but the finite wire domain is still testable.
+export function tuyaRawIntegerWrites(expose, limit, multiplier=1) {
+  const {value_min:min,value_max:max,value_step:step}=expose;
+  if (step!==undefined || ![1,10,100].includes(multiplier) ||
+      !Number.isFinite(min) || !Number.isFinite(max) ||
+      !Number.isSafeInteger(min*multiplier) || !Number.isSafeInteger(max*multiplier) ||
+      min<0 || max*multiplier>0x7fffffff) return [];
+  return tuyaSteppedWrites({...expose,value_step:1/multiplier},limit);
+}
+
+export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {philipsLight, tuyaRawConverter, tuyaScaledConverters, tuyaSigned8Converter, legacyIasOccupancy, hiddenTuyaFeatures=[], expandPhilips=true, ikeaRestore=false}={}) {
   const inbound = [], outbound = [], expandedTuya = [];
   let expandedTuyaRemaining = expandedTuyaProfileLimit;
   const {model,manufacturer,endpoints:topology} = profile;
@@ -133,13 +163,13 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
       }
     }
   }
-  function pushInbound(feature, source, data, input, message_type, domain) {
+  function pushInbound(feature, source, data, input, message_type, domain, extra={}) {
     inbound.push({...base,name:`${model}/${feature.key}/EP${source.endpoint}/${message_type}/${input}`,endpoint:source.endpoint,
       cluster:source.cluster,feature:feature.key,audit_property:feature.audit_property,data,input,message_type,domain,meter_case:source.stateful || undefined,meter_factors:source.factors ?? undefined,
       ...(source.cluster === 0x0300 && source.attribute === 7 && {
         color_range:colorRange, temperature_domain:input === 0 || input === 0xffff ? "invalid_zcl" :
           input === 1 ? "unphysical_mired" : colorRange && (input < colorRange[0] || input > colorRange[1]) ? "outside_profile_range" : "reported_mired",
-      })});
+      }), ...extra});
   }
   const zclSources = new Map();
   for (const converter of mapped.fromZigbee) {
@@ -149,6 +179,19 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
       for (const type of Array.isArray(converter.type) ? converter.type : [converter.type]) types.add(type);
       zclSources.set(id,types);
     } catch { /* named private clusters are covered only by explicit fixtures */ }
+  }
+  if (profile.legacy_tuya_sensor) {
+    const [first, second] = profile.features.filter(({source})=>source.kind==="tuya" && source.dp_type===2);
+    if (first && second) {
+      const encode = ({source}, value)=>[source.dp,2,0,4,0,0,0,value];
+      for (const [type,command] of tuyaReportTypes) {
+        if (!zclSources.get(0xef00)?.has(type)) continue;
+        for (const [a,b] of [[first,second],[second,first]]) {
+          pushInbound({key:a.key},{...a.source,cluster:0xef00},
+            [0x19,0,command,0,1,...encode(a,125),...encode(b,75)],"two_datapoints",type,"legacy_tuya_first_datapoint");
+        }
+      }
+    }
   }
   const tuya = topology.find(ep=>ep.in_clusters.includes(0xef00));
   if (tuya && mapped.fromZigbee.some(converter=>converter.type.includes("commandMcuVersionResponse"))) {
@@ -161,10 +204,27 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
   const ias = topology.find(ep=>ep.in_clusters.includes(0x0500));
   if (ias && mapped.fromZigbee.some(converter=>converter.cluster === "ssIasZone" &&
     converter.type.includes("commandStatusChangeNotification"))) {
-    for (const status of [0,1,2,4,8,16,32,0x0100,0xffff]) {
+    const occupancyContract=legacyIasOccupancy && mapped.fromZigbee.includes(legacyIasOccupancy);
+    const statuses=occupancyContract ? Array.from({length:65536},(_,raw)=>raw)
+      : [0,1,2,4,8,16,32,0x0100,0xffff];
+    for (const status of statuses) {
       inbound.push({...base,name:`${model}/IAS notification/${status}`,endpoint:ias.id,cluster:0x0500,
         feature:"zone_status",data:[0x19,0,0,status&255,status>>8,0,23,0,0],input:status,
-        message_type:"commandStatusChangeNotification",domain:"sample"});
+        message_type:"commandStatusChangeNotification",domain:occupancyContract ? "legacy_ias_occupancy_notification" : "sample"});
+    }
+    const power=topology.filter(ep=>ep.in_clusters.includes(1));
+    const batteryLow=schema.features.get('[null,"battery_low"]');
+    if (occupancyContract && power.length===1 && batteryLow?.type==="binary" &&
+        mapped.fromZigbee.some(converter=>converter.cluster==="genPowerCfg")) {
+      const source={endpoint:power[0].id,cluster:1,attribute:0x003e,
+        data_type:Zcl.Utils.getCluster("genPowerCfg").attributes.batteryAlarmState.type};
+      for (const raw of legacyBatteryAlarmValues()) {
+        const bytes=Buffer.alloc(4);
+        bytes.writeUInt32LE(raw);
+        for (const type of ["attributeReport","readResponse"])
+          pushInbound({key:"battery_low",audit_property:'[null,"battery_low"]'},source,
+            wireAttribute(source,bytes,type==="readResponse"),raw,type,"legacy_ias_battery_alarm");
+      }
     }
     const waterLeak=JSON.stringify([null,"water_leak"]);
     if (mapped.vendor==="IKEA" && schema.features.get(waterLeak)?.type==="binary") {
@@ -306,7 +366,16 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
         }
       }
     }
-    if (feature.access !== "write" && source.kind === "tuya" && [1,2,4].includes(source.dp_type)) {
+    const field = properties[feature.key] ?? feature.key;
+    const candidates = [...schema.features.entries()].filter(([,expose])=>expose.path.length === 1 &&
+      (expose.mqtt_property === field || expose.endpoint && field === `${expose.path[0]}_${expose.endpoint}`) &&
+      (expose.endpoint == null || endpointMap[expose.endpoint] === source.endpoint || source.kind === "tuya"));
+    const signed8Converter=tuyaSigned8Converter && mapped.meta?.tuyaDatapoints?.some(([dp,key,converter])=>
+      dp===source.dp && key===feature.key && converter===tuyaSigned8Converter);
+    const signed8 = expose => Boolean(signed8Converter && source.dp_type===2 && expose.type==="numeric" &&
+      expose.mqtt_property===feature.key && expose.value_min===-128 && expose.value_max===127 &&
+      expose.value_step===1 && (expose.access & 1));
+    if (!candidates.some(([,expose])=>signed8(expose)) && feature.access !== "write" && source.kind === "tuya" && [1,2,4].includes(source.dp_type)) {
       const dpSource = {...source,cluster:0xef00};
       const values = source.dp_type === 1 ? [0,1] : source.dp_type === 4 ? [0,1,2,255] : [0,1,125,-125,65535];
       for (const value of values) {
@@ -316,19 +385,20 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
         pushInbound(feature,dpSource,[0x19,0,1,0,1,source.dp,source.dp_type,0,payload.length,...payload],value,"commandDataResponse","sample");
       }
     }
-    const field = properties[feature.key] ?? feature.key;
-    const candidates = [...schema.features.entries()].filter(([,expose])=>expose.path.length === 1 &&
-      (expose.mqtt_property === field || expose.endpoint && field === `${expose.path[0]}_${expose.endpoint}`) &&
-      (expose.endpoint == null || endpointMap[expose.endpoint] === source.endpoint || source.kind === "tuya"));
     if (source.kind==="tuya" && !source.text && feature.access!=="write") {
-      for (const [id,expose] of candidates.filter(([,expose])=>expose.access&1)) {
+      const inboundExposes = [...candidates.filter(([,expose])=>expose.access&1),
+        ...hiddenTuyaFeatures.filter(([,expose])=>expose.mqtt_property===feature.key)];
+      for (const [id,expose] of inboundExposes) {
         for (const [messageType,command] of tuyaReportTypes) {
-          if (!zclSources.get(0xef00)?.has(messageType)) continue;
-          for (const value of tuyaWireValues(source.dp_type,expose.type)) {
+          const upstreamHandlesReport = zclSources.get(0xef00)?.has(messageType);
+          if (!upstreamHandlesReport && !profile.legacy_tuya_sensor) continue;
+          for (const value of tuyaWireValues(source.dp_type,expose.type,profile.legacy_tuya_sensor,signed8(expose))) {
             const bytes=Buffer.alloc(source.dp_type===2 ? 4 : 1);
             if (source.dp_type===2) bytes.writeInt32BE(value); else bytes[0]=value;
             pushInbound({key:expose.mqtt_property,audit_property:id},{...source,cluster:0xef00},
-              [0x19,0,command,0,1,source.dp,source.dp_type,0,bytes.length,...bytes],value,messageType,"tuya_dp_wire");
+              [0x19,0,command,0,1,source.dp,source.dp_type,0,bytes.length,...bytes],value,messageType,
+              upstreamHandlesReport ? "tuya_dp_wire" : "legacy_tuya_ignored_report",
+              upstreamHandlesReport ? {tuya_signed8:signed8(expose) || undefined} : {expectNoConverter:true});
           }
         }
       }
@@ -338,7 +408,14 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
       const common = {...base,endpoint:source.endpoint,clusters:topology.find(ep=>ep.id===source.endpoint).in_clusters,
         audit_property:property,channel:expose.endpoint ?? undefined};
       if (expose.access & 4) {
-        outbound.push({...common,name:`${model}/GET/${key}`,read_key:key,message:{},light:false,domain:"get",cached_meter_factors:source.stateful || undefined});
+        const read = {...common,name:`${model}/GET/${key}`,read_key:key,message:{},light:false,
+          domain:"get",cached_meter_factors:source.stateful || undefined};
+        if (source.tuya_single_relay && key==="state") {
+          outbound.push({...read,tuya_relay_query:"unknown"},
+            {...read,name:`${read.name}/cached`,tuya_relay_query:"cached",tuya_relay_state:false});
+        } else {
+          outbound.push(read);
+        }
       }
       if (expose.access & 2 && feature.access !== "read") {
         if (!["attribute","tuya","command"].includes(source.kind)) continue;
@@ -354,15 +431,21 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
         }
         const values = outboundValues(expose);
         if (source.kind==="tuya" && source.dp_type===2 && expose.type==="numeric") {
+          const referenceConverter = expose.value_step===undefined &&
+            mapped.meta?.tuyaDatapoints?.find(([dp,name])=>dp===source.dp && name===key)?.[2];
+          const multiplier = referenceConverter && (referenceConverter===tuyaRawConverter
+            ? 1 : tuyaScaledConverters?.get(referenceConverter));
           const standardValues = tuyaSteppedWrites(expose);
           const expanded = !standardValues.length;
-          const values = expanded ? tuyaSteppedWrites(expose, expandedTuyaWriteLimit) : standardValues;
+          const values = multiplier ? tuyaRawIntegerWrites(expose, expandedTuyaWriteLimit, multiplier)
+            : expanded ? tuyaSteppedWrites(expose, expandedTuyaWriteLimit) : standardValues;
           const exceedsProfileBudget = expanded && values.length>expandedTuyaRemaining;
           const tested = exceedsProfileBudget ? [] : values;
           if (expanded) {
             expandedTuyaRemaining -= tested.length;
             expandedTuya.push({property,direction:"set",endpoint:source.endpoint,dp:source.dp,
               data_type:source.dp_type,generated:tested.length,
+              ...(multiplier && {wire_domain:"raw_integer",wire_multiplier:multiplier}),
               ...(tested.length===0 && {reason:exceedsProfileBudget ? "Profile expansion budget exceeded" :
                 expose.value_step==null ? "The reference exposes no discrete step" :
                   "Unbounded, oversized or unsupported decimal grid"})});
@@ -408,8 +491,18 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
           ]) add(label,message);
         }
         for (const value of values) {
+          const relayDp = source.kind==="tuya" && source.dp_type===1 && (expose.endpoint || source.tuya_single_relay) &&
+            expose.type==="binary" && expose.path[0]==="state" ? source.dp : undefined;
+          if (relayDp !== undefined && value === "TOGGLE") {
+            for (const [scenario, state] of [["unknown",undefined],["on",true],["off",false]]) {
+              outbound.push({...common,name:`${model}/SET/${key}/TOGGLE/${scenario}`,message:{[key]:value},
+                light:false,domain:"finite",tuya_dp:relayDp,tuya_toggle_case:scenario,tuya_relay_state:state});
+            }
+            continue;
+          }
           outbound.push({...common,color_range:isTemperature ? colorRange : undefined,name:`${model}/SET/${key}/${JSON.stringify(value)}`,message:{[key]:value},light,
-            domain:["enum","binary"].includes(expose.type) ? "finite" : "sample"});
+            domain:["enum","binary"].includes(expose.type) ? "finite" : "sample",
+            ...(relayDp !== undefined && {tuya_dp:relayDp})});
         }
       }
     }

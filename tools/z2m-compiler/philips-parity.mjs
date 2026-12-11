@@ -63,10 +63,16 @@ const tuyaSoilImage = {
   sha512:"7dd8428ae9391ac653aaaf7fd93217479bbf55566e29e0afcdf2726150e583e98ba428f6c98f72f1188496f0d5d3212546596ef5c06e9ddb8c5736413d7f6fbe",
 };
 const tuyaIndexSource="https://github.com/Koenkk/zigbee-OTA/blob/master/index.json";
+const simulatedTuyaImage = {
+  manufacturerCode:0x7f00,imageType:0x7f10,fileVersion:100,fileSize:100,
+  hardwareVersionMin:2,hardwareVersionMax:4,
+  url:"https://raw.githubusercontent.com/Koenkk/zigbee-OTA/master/images/audit/synthetic-tuya.ota",
+  sha512:"34".repeat(64),
+};
 
-// Exercise the actual index selectors with the model and policy of each
-// resolved definition. Queries are simulated. The Tuya selection fixture
-// carries real index metadata, without reading or installing the real image.
+// Check the public fixture separately from a synthetic offer. Both selectors
+// must accept a matching offer and reject incompatible queries. A simulated
+// offer is test metadata, never a published firmware claim.
 export async function compareOtaPolicies(rows, work, Device, protocolByVendor, manufacturers) {
   const index=Object.values(manufacturers).map(manufacturerCode=>({
     manufacturerCode,imageType:0x114,fileVersion:100,fileSize:100,hardwareVersionMin:2,hardwareVersionMax:4,
@@ -74,6 +80,14 @@ export async function compareOtaPolicies(rows, work, Device, protocolByVendor, m
     sha512:"12".repeat(64),
   }));
   index.push(tuyaSoilImage);
+  const syntheticTuyaIdentities = new Set();
+  for (const {row,mapped} of rows) {
+    if (row.vendor!=="Tuya" || mapped.ota!==true || !row.model || !row.manufacturer) continue;
+    const key=JSON.stringify([row.model,row.manufacturer]);
+    if (syntheticTuyaIdentities.has(key)) continue;
+    syntheticTuyaIdentities.add(key);
+    index.push({...simulatedTuyaImage,modelId:row.model,manufacturerName:[row.manufacturer]});
+  }
   const file=join(work,"ota-index.json");
   writeFileSync(file,JSON.stringify(index));
   const inputs=[], expected=[];
@@ -85,6 +99,7 @@ export async function compareOtaPolicies(rows, work, Device, protocolByVendor, m
     const version=tuyaSoilImage.fileVersion;
     const publicIdentity=isTuya && row.model===tuyaSoilImage.modelId &&
       tuyaSoilImage.manufacturerName.includes(row.manufacturer);
+    const testSyntheticOffer=isTuya && syntheticTuyaIdentities.has(JSON.stringify([row.model,row.manufacturer]));
     const variants=isTuya ? [
       ["older",code,type,version-1],["installed",code,type,version],["newer",code,type,version+1],
       ["wrong-vendor",code+1,type,version-1],["wrong-image",code,type+1,version-1],
@@ -96,17 +111,32 @@ export async function compareOtaPolicies(rows, work, Device, protocolByVendor, m
       ["hw-high",code,0x114,99,5],["hw-unknown",code,0x114,99,undefined],
       ["installed",code,0x114,100,3],["newer",code,0x114,101,3],
     ];
+    if (testSyntheticOffer) {
+      const {manufacturerCode:syntheticCode,imageType:syntheticType,fileVersion:syntheticVersion}=simulatedTuyaImage;
+      variants.push(
+        ["synthetic-eligible",syntheticCode,syntheticType,syntheticVersion-1,3],
+        ["synthetic-installed",syntheticCode,syntheticType,syntheticVersion,3],
+        ["synthetic-newer",syntheticCode,syntheticType,syntheticVersion+1,3],
+        ["synthetic-wrong-code",syntheticCode+1,syntheticType,syntheticVersion-1,3],
+        ["synthetic-wrong-type",syntheticCode,syntheticType+1,syntheticVersion-1,3],
+        ["synthetic-wrong-model",syntheticCode,syntheticType,syntheticVersion-1,3,{model:"unlisted-audit-model"}],
+        ["synthetic-wrong-manufacturer",syntheticCode,syntheticType,syntheticVersion-1,3,{manufacturer:"unlisted-audit-manufacturer"}],
+        ["synthetic-hardware-low",syntheticCode,syntheticType,syntheticVersion-1,1],
+        ["synthetic-hardware-high",syntheticCode,syntheticType,syntheticVersion-1,5],
+        ["synthetic-hardware-unknown",syntheticCode,syntheticType,syntheticVersion-1,undefined],
+      );
+    }
     row.ota_validation={identity_source:"synthetic",manufacturer_code:code,profile_allows_ota:native.allows_ota,matched:0,total:variants.length};
     const result=row.ota_validation;
     if (isTuya) {
       result.identity_source=publicIdentity ? "public_manifest" : "not_established";
+      result.public_firmware=publicIdentity ? "fixture_match" : "no_match_in_fixture";
       result.evidence_url=tuyaIndexSource;
       result.physical_installation="not_tested";
-      if (!publicIdentity) result.reason="No exact fingerprint in the OTA evidence fixture";
-      else Object.assign(result,{image_type:type,version});
+      if (publicIdentity) Object.assign(result,{image_type:type,version});
     }
     if (mapped.ota!==true) {result.reason="Custom upstream OTA metadata";continue;}
-    active.push([row,variants,!isTuya || publicIdentity]);
+    active.push([row,variants,testSyntheticOffer]);
     const endpoint=240;
     const topology=[...native.endpoints,{id:endpoint,in_clusters:[0x19],out_clusters:[0x19]}];
     result.route_verified=native.ota_route?.client_endpoint===endpoint &&
@@ -121,7 +151,7 @@ export async function compareOtaPolicies(rows, work, Device, protocolByVendor, m
       inputs.push({model:profile.model,manufacturer:profile.manufacturer,query:{current:{manufacturer,image_type,version},hardware}});
       const result=await Device.prototype.checkOta.call(device,{url:file},
         {manufacturerCode:manufacturer,imageType:image_type,fileVersion:version,hardwareVersion:hardware},{});
-      if (isTuya) assert.equal(result.available,publicIdentity && name==="older",
+      if (isTuya) assert.equal(result.available,(publicIdentity && name==="older") || name==="synthetic-eligible",
         `Unexpected upstream OTA selection for ${row.manufacturer} (${name})`);
       const image=result.availableMeta;
       expected.push(result.available?{manufacturer:image.manufacturerCode,image_type:image.imageType,version:image.fileVersion}:null);
@@ -133,15 +163,26 @@ export async function compareOtaPolicies(rows, work, Device, protocolByVendor, m
   const actual=JSON.parse(readFileSync(join(work,"ota-selected.json")));
   assert.equal(actual.length,expected.length);
   let i=0;
-  for (const [row,variants,positiveIdentity] of active) {
+  for (const [row,variants,testSyntheticOffer] of active) {
     const result=row.ota_validation;
+    const synthetic={matched:0,total:0,offer_verified:false};
     for (const [name] of variants) {
       const reference=expected[i], local=result.profile_allows_ota ? actual[i] : null;
-      try {assert.deepEqual(local,reference);result.matched++;}
+      const syntheticCase=name.startsWith("synthetic-");
+      if (syntheticCase) synthetic.total++;
+      try {
+        assert.deepEqual(local,reference);
+        result.matched++;
+        if (syntheticCase) synthetic.matched++;
+        if (name==="synthetic-eligible") synthetic.offer_verified=local!==null;
+      }
       catch { (result.differences??=[]).push({name,reference,local}); }
       i++;
     }
-    result.simulation_verified=positiveIdentity && result.profile_allows_ota===true && result.route_verified===true &&
+    if (testSyntheticOffer) result.synthetic_selection=synthetic;
+    const positivePathVerified=row.vendor!=="Tuya" || result.public_firmware==="fixture_match" ||
+      synthetic.offer_verified && synthetic.matched===synthetic.total;
+    result.simulation_verified=positivePathVerified && result.profile_allows_ota===true && result.route_verified===true &&
       result.protocol_verified===true && result.matched===result.total;
     result.physical_installation="not_tested";
   }

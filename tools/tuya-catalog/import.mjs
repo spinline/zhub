@@ -30,6 +30,13 @@ const exposes = {
   "e.formaldehyd": { key: "formaldehyd", label: "Formaldehyde", unit: "mg/m³" },
   "e.soil_moisture": { key: "soil_moisture", label: "Soil moisture", unit: "%" },
   "e.battery": { key: "battery", label: "Battery", unit: "%", place: "diagnostic" },
+  "e.battery_low": { key: "battery_low", label: "Battery low", binary: true, place: "diagnostic" },
+  "e.tamper": { key: "tamper", label: "Tamper", binary: true },
+  "e.smoke": { key: "smoke", label: "Smoke", binary: true },
+  "e.gas": { key: "gas", label: "Gas", binary: true },
+  "e.carbon_monoxide": { key: "carbon_monoxide", label: "Carbon monoxide", binary: true },
+  "e.test": { key: "test", label: "Test", binary: true },
+  "tuya.exposes.faultAlarm": { key: "fault_alarm", label: "Fault alarm", binary: true, place: "diagnostic" },
   "e.vibration": { key: "vibration", label: "Vibration", binary: true, description: "Indicates whether the device detected vibration" },
   "e.tilt": { key: "tilt", label: "Tilt", binary: true, description: "Indicates whether the device detected tilt" },
   "e.contact": { key: "contact", label: "Contact", binary: true },
@@ -37,10 +44,15 @@ const exposes = {
   "tuya.exposes.switchType": { key: "switch_type", label: "Switch type", place: "config", writable: true, enumValues: ["toggle", "state", "momentary"] },
   "tuya.exposes.batteryState": { key: "battery_state", label: "Battery state", place: "diagnostic" },
   "tuya.exposes.temperatureUnit": { key: "temperature_unit", label: "Temperature unit", place: "config", writable: true },
+  "tuya.exposes.temperatureCalibration": {key:"temperature_calibration",label:"Temperature calibration",
+    unit:"°C",place:"config",writable:true,limits:{min:-2,max:2,step:0.1},description:"Temperature calibration"},
+  "tuya.exposes.humidityCalibration": {key:"humidity_calibration",label:"Humidity calibration",
+    unit:"%",place:"config",writable:true,limits:{min:-30,max:30,step:1},description:"Humidity calibration"},
 };
 
 const converters = {
-  raw: (expose) => numericExpose(expose, 1),
+  raw: (expose) => expose.binary && !expose.mqttOnOff
+    ? binaryExpose(expose, 1, 0) : numericExpose(expose, 1),
   divideBy2: (expose) => numericExpose(expose, 2),
   divideBy10FromOnly: expose => readOnlyScale(expose, 1, 10),
   multiplyBy10: expose => readOnlyScale(expose, 10, 1),
@@ -61,6 +73,12 @@ const converters = {
   switchType2: (expose) => checkedEnum(expose, "switch_type", ["toggle", "state", "momentary"]),
   backlightModeOffNormalInverted: (expose) => checkedEnum(expose, "backlight_mode", ["off", "normal", "inverted"]),
   backlightModeOffLowMediumHigh: (expose) => checkedEnum(expose, "backlight_mode", ["off", "low", "medium", "high"]),
+  temperature_humidity_alarm: expose => {
+    const labels=["lower_alarm","upper_alarm","cancel"];
+    requireThat(["temperature_alarm","humidity_alarm"].includes(expose.key) && !expose.writable,
+      `unsupported temperature/humidity alarm ${expose.key}`);
+    return checkedEnum(expose,expose.key,labels);
+  },
   batteryState: (expose) => enumExpose(expose, "battery_state", "number", ["low", "medium", "high"]),
   countdown: (expose) => numericExpose(expose, 1),
   powerOnBehavior: (expose) => enumExpose(expose, "power_on_behavior", "number", ["off", "on", "previous"]),
@@ -75,6 +93,17 @@ function requireThat(condition, message) {
 
 function numericExpose(expose, divisor) {
   requireThat(expose.unit !== undefined, `numeric converter on ${expose.key}`);
+  if (expose.writable && expose.limits?.step === undefined) {
+    const {min,max} = expose.limits ?? {};
+    const knownGrid = expose.generated && [1,10,100].includes(divisor) &&
+      Number.isFinite(min) && Number.isFinite(max) && min >= 0 && min <= max &&
+      Number.isSafeInteger(min * divisor) && Number.isSafeInteger(max * divisor) &&
+      max * divisor <= 0x7fffffff;
+    if (knownGrid) return {...number(expose.unit,divisor),...expose.limits};
+    requireThat(divisor === 1 && Number.isSafeInteger(min) && Number.isSafeInteger(max),
+      `wire step is unknown for ${expose.key}`);
+    return { ...number(expose.unit), ...expose.limits, step:1 };
+  }
   return { ...number(expose.unit, divisor), ...expose.limits };
 }
 
@@ -178,10 +207,21 @@ function call(node, name) {
   return node && ts.isCallExpression(node) && node.expression.getText() === name;
 }
 
-function displayName(definition, manufacturer) {
+function displayName(definition, manufacturer, zigbeeModel) {
   const labels = property(definition, "whiteLabel");
   if (labels && ts.isArrayLiteralExpression(labels)) {
     for (const label of labels.elements) {
+      if (ts.isObjectLiteralExpression(label)) {
+        const fingerprints = property(label, "fingerprint");
+        if (fingerprints && ts.isArrayLiteralExpression(fingerprints) && fingerprints.elements.some((fingerprint) => {
+          if (!ts.isObjectLiteralExpression(fingerprint) || !fingerprint.properties.length) return false;
+          return fingerprint.properties.every(field =>
+            ts.isPropertyAssignment(field) && ts.isStringLiteral(field.initializer) &&
+            ((field.name.getText() === "manufacturerName" && field.initializer.text === manufacturer) ||
+             (field.name.getText() === "modelID" && field.initializer.text === zigbeeModel)));
+        })) return literal(property(label, "model"), "white-label model");
+        continue;
+      }
       if (!call(label, "tuya.whitelabel")) continue;
       const fingerprints = label.arguments[3];
       if (fingerprints && ts.isArrayLiteralExpression(fingerprints)
@@ -364,6 +404,10 @@ function standaloneExpose(node) {
   methods.delete("withLabel");
   const feature = { key, label, description, writable, place: writable ? "config" : "card" };
   if (name === "e.binary") {
+    if (on?.kind === ts.SyntaxKind.TrueKeyword && off?.kind === ts.SyntaxKind.FalseKeyword) {
+      requireThat(node.arguments.length === 4 && methods.size === 0, `unsupported binary expose ${key}`);
+      return { ...feature, binary: true };
+    }
     requireThat(node.arguments.length === 4 && literal(on, "on value") === "ON"
       && literal(off, "off value") === "OFF" && methods.size === 0, `unsupported binary expose ${key}`);
     return { ...feature, binary: true, mqttOnOff: true };
@@ -390,7 +434,7 @@ function standaloneExpose(node) {
     limits[limitNames[method]] = Number(text);
   }
   requireThat(!writable || (Number.isFinite(limits.min) && Number.isFinite(limits.max)
-    && limits.min <= limits.max && limits.step > 0), `missing or invalid numeric bounds for ${key}`);
+    && limits.min <= limits.max && (limits.step === undefined || limits.step > 0)), `missing or invalid numeric bounds for ${key}`);
   return { ...feature, unit, limits };
 }
 
@@ -412,7 +456,100 @@ function announceQuery(option, manufacturer) {
   return (manufacturer === body.right.text) === (body.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken);
 }
 
-function convert(definition, manufacturer, zigbeeModel) {
+export function fingerprintExposes(node, manufacturer, comparedManufacturers) {
+  if (node && ts.isArrayLiteralExpression(node)) return node.elements.map(standaloneExpose);
+  requireThat(manufacturer && node && ts.isArrowFunction(node) && node.parameters.length === 1 &&
+    ts.isIdentifier(node.parameters[0].name) && !node.parameters[0].initializer &&
+    !node.parameters[0].dotDotDotToken && !node.modifiers?.length, "unsupported dynamic Tuya exposes");
+  const device = node.parameters[0].name.text;
+  return items(node.body, "dynamic Tuya exposes").flatMap(entry => {
+    if (!ts.isSpreadElement(entry)) return [standaloneExpose(entry)];
+    const expression = ts.isParenthesizedExpression(entry.expression) ? entry.expression.expression : entry.expression;
+    requireThat(ts.isConditionalExpression(expression), "unsupported dynamic Tuya expose spread");
+    const {condition, whenTrue, whenFalse} = expression;
+    requireThat(ts.isBinaryExpression(condition) &&
+      condition.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken &&
+      ts.isPropertyAccessExpression(condition.left) && ts.isIdentifier(condition.left.expression) &&
+      condition.left.expression.text === device && condition.left.name.text === "manufacturerName" &&
+      ts.isStringLiteral(condition.right), "unsupported Tuya expose predicate");
+    const enabled = manufacturer === condition.right.text;
+    comparedManufacturers?.add(condition.right.text);
+    const inactive = items(enabled ? whenFalse : whenTrue, "inactive Tuya exposes").map(standaloneExpose);
+    requireThat(inactive.every(expose=>!expose.writable), "inactive Tuya exposes must be read-only");
+    return [
+      ...items(enabled ? whenTrue : whenFalse, "active Tuya exposes").map(standaloneExpose),
+      // The upstream datapoint converter can still publish the property even
+      // where the fingerprint omits it from Exposes. Retain the state mapping.
+      ...inactive.map(expose=>({...expose, place:"hidden"})),
+    ];
+  });
+}
+
+function legacyEnvironmentSensor(definition, manufacturer, model) {
+  const inbound = items(property(definition, "fromZigbee"), "legacy sensor converters");
+  const converter = inbound[0]?.getText();
+  const lightSensor = converter === "legacy.fromZigbee.tuya_illuminance_temperature_humidity_sensor";
+  const batterySensor = converter === "legacy.fromZigbee.tuya_temperature_humidity_sensor";
+  if (inbound.length !== 1 || !(lightSensor || batterySensor)) return null;
+  requireThat(manufacturer && items(property(definition, "toZigbee"), "legacy sensor writers").length === 0,
+    "legacy environmental sensor requires a fingerprint and no writers");
+  const fields = new Set(["fingerprint", "model", "vendor", "description", "exposes", "fromZigbee", "toZigbee"]);
+  requireThat(definition.properties.every(entry => ts.isPropertyAssignment(entry) && fields.delete(entry.name.getText())),
+    "legacy environmental sensor has additional behavior");
+  const temperature = {key:"temperature", label:"Temperature", place:"card", dp:lightSensor ? 8 : 1,
+    kind:lightSensor ? number("°C",10) : {type:"transform",unit:"°C",operations:[
+      {op:"offset_above",threshold:0x2000,offset:-0xffff},
+      {op:"scale",multiply:1,divide:10,offset:0},
+    ]}};
+  const humidity = {key:"humidity",label:"Humidity",place:"card",dp:lightSensor ? 9 : 2,kind:number("%")};
+  const battery = {key:"battery",label:"Battery",place:"diagnostic",dp:lightSensor ? 3 : 4,kind:number("%")};
+  const features = [temperature,humidity,battery];
+  const exposes = property(definition,"exposes");
+  if (lightSensor) {
+    requireThat(items(exposes,"legacy environmental exposes").map(node=>standaloneExpose(node).key).join() ===
+      "temperature,humidity,illuminance,battery", "unexpected legacy light sensor exposes");
+    features.push({key:"illuminance",label:"Illuminance",place:"card",dp:7,kind:number("lx")});
+  } else {
+    // The captured legacy branch exposes both interpretations of DP3 for this
+    // fingerprint family. Other variants need a separate metadata contract.
+    const body = exposes && ts.isArrowFunction(exposes) && exposes.body;
+    requireThat(body && ts.isBlock(body) && body.statements.length === 3, "unknown legacy battery expose factory");
+    const [setup,branch,result] = body.statements;
+    const declaration = ts.isVariableStatement(setup) && setup.declarationList.declarations[0];
+    const device = exposes.parameters[0]?.name.getText();
+    const list = declaration && declaration.name.getText();
+    function variants(node) {
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.BarBarToken)
+        return [...variants(node.left), ...variants(node.right)];
+      if (node.getText() === `!${device}`) return [];
+      requireThat(ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsEqualsEqualsToken &&
+        node.left.getText() === `${device}.manufacturerName`, "unknown legacy battery predicate");
+      return [literal(node.right,"battery manufacturer")];
+    }
+    requireThat(declaration && setup.declarationList.declarations.length === 1 &&
+      items(declaration.initializer,"legacy base exposes").map(node=>standaloneExpose(node).key).join() === "temperature,humidity,battery" &&
+      ts.isIfStatement(branch) && !branch.elseStatement && ts.isBlock(branch.thenStatement) &&
+      ts.isReturnStatement(result) && result.expression?.getText() === list,
+    "unknown legacy battery expose factory");
+    const added = branch.thenStatement.statements;
+    requireThat(added.length === 2 && added.every(stmt=>ts.isExpressionStatement(stmt) && call(stmt.expression,`${list}.push`) && stmt.expression.arguments.length === 1) &&
+      call(added[0].expression.arguments[0],"e.battery_low") && added[0].expression.arguments[0].arguments.length === 0,
+    "unknown legacy battery exposes");
+    const level = standaloneExpose(added[1].expression.arguments[0]);
+    requireThat(level.key === "battery_level" && level.enumValues?.join() === "low,middle,high" && !level.writable &&
+      variants(branch.expression).includes(manufacturer), "legacy sensor needs an unadvertised battery datapoint review");
+    features.push({key:"battery_low",label:"Battery low",place:"diagnostic",dp:3,kind:{type:"binary",wire:"enum",on:0,off:1}},
+      {key:"battery_level",label:level.label,place:"card",dp:3,description:level.description,kind:enumeration("enum",level.enumValues)});
+  }
+  return {model,manufacturer,name:displayName(definition,manufacturer,model),
+    description:literal(property(definition,"description"),"description"),card:"sensor",legacy_tuya_sensor:true,features};
+}
+
+function convert(definition, manufacturer, zigbeeModel, {generated=false}={}) {
+  if (property(definition,"fromZigbee")) {
+    const legacy = legacyEnvironmentSensor(definition, manufacturer, zigbeeModel);
+    if (legacy) return legacy;
+  }
   const allowed = new Set(["fingerprint", "zigbeeModel", "model", "vendor", "description", "whiteLabel", "extend", "exposes", "meta", "ota", "endpoint", "version"]);
   for (const entry of definition.properties) {
     const key = entry.name?.getText();
@@ -451,6 +588,16 @@ function convert(definition, manufacturer, zigbeeModel) {
   const ids = new Set();
   for (const row of dpRows) {
     const [id, name, converter, ...extra] = items(row, "datapoint");
+    if (name?.kind === ts.SyntaxKind.NullKeyword && converter?.kind === ts.SyntaxKind.NullKeyword) {
+      requireThat(id && ts.isNumericLiteral(id) && extra.length === 0, "invalid ignored datapoint");
+      const dp = Number(id.text);
+      requireThat(Number.isInteger(dp) && dp >= 0 && dp <= 255 && !ids.has(dp),
+        "invalid or duplicate ignored datapoint");
+      // Z2M intentionally ignores entries with neither a name nor a converter.
+      // Reserve the ID so an ignored entry cannot hide a real converter.
+      ids.add(dp);
+      continue;
+    }
     const key = literal(name, "datapoint name");
     requireThat(id && ts.isNumericLiteral(id) && converter && extra.length === 0, `unsupported datapoint ${key}`);
     const dp = Number(id.text);
@@ -458,9 +605,12 @@ function convert(definition, manufacturer, zigbeeModel) {
     ids.add(dp);
     datapoints.set(key, { dp, converter });
   }
-  const nodes = items(property(definition, "exposes"), "exposes");
-  const profileExposes = relays ? relayExposes(nodes, relays.channels) : nodes.map(standaloneExpose);
-  const features = profileExposes.map((expose) => {
+  const exposesNode = property(definition, "exposes");
+  const profileExposes = relays ? relayExposes(items(exposesNode, "relay exposes"), relays.channels)
+    : fingerprintExposes(exposesNode, manufacturer);
+  const legacyRadar = manufacturer === "_TZE284_gnpflcoq";
+  const features = profileExposes.map((spec) => {
+    const expose = {...spec, generated:generated && !legacyRadar};
     const dp = datapoints.get(expose.key);
     requireThat(dp, `missing datapoint for ${expose.key}`);
     datapoints.delete(expose.key);
@@ -470,6 +620,11 @@ function convert(definition, manufacturer, zigbeeModel) {
     const lookup = call(dp.converter, "tuya.valueConverterBasic.lookup");
     const scaling = ts.isCallExpression(dp.converter) && scalingCalls.has(dp.converter.expression.getText());
     requireThat(lookup || scaling || (expression.startsWith(prefix) && Object.hasOwn(converters, converter)), `unsupported conversion ${expression}`);
+    const kind = lookup ? literalLookup(expose, dp.converter)
+      : scaling ? parameterizedConverter(expose, dp.converter) : converters[converter](expose);
+    // This variant reports its presence flag as a Tuya enum byte.
+    if (manufacturer === "_TZE284_gnpflcoq" && expose.key === "presence" && expression === "tuya.valueConverter.trueFalse0")
+      kind.wire = "enum";
     return {
       key: expose.localKey ?? expose.key,
       label: expose.label,
@@ -478,20 +633,46 @@ function convert(definition, manufacturer, zigbeeModel) {
       ...(expose.writable ? { writable: true } : {}),
       ...(expose.description !== undefined ? { description: expose.description } : {}),
       ...(expose.mqttOnOff ? { mqtt_on_off: true } : {}),
-      kind: lookup ? literalLookup(expose, dp.converter)
-        : scaling ? parameterizedConverter(expose, dp.converter) : converters[converter](expose),
+      kind,
     };
   });
   requireThat(datapoints.size === 0, `unhandled datapoints: ${[...datapoints.keys()].join(", ")}`);
+
+  // Keep the presentation of the original two user-facing profiles during
+  // migration. Their datapoint mappings and write limits come from upstream.
+  const legacySensor = manufacturer === "_TZE200_ysm4dsb1";
+  if (legacySensor || legacyRadar) {
+    const descriptions = {
+      temperature:"Measured temperature", humidity:"Measured relative humidity",
+      battery:"Remaining battery", temperature_unit:"Unit shown on the device",
+      temperature_calibration:"Offset applied to the temperature reading",
+      humidity_calibration:"Offset applied to the relative humidity reading",
+      presence:"Whether presence is detected", illuminance:"Measured illuminance",
+      fading_time:"Delay before reporting vacant",
+    };
+    for (const feature of features) {
+      if (descriptions[feature.key]) feature.description = descriptions[feature.key];
+      if (feature.key === "battery") feature.place = "card";
+      if (feature.key === "sensitivity") feature.label = "Radar sensitivity";
+      if (feature.key === "fading_time") feature.label = "Vacant delay";
+      if (feature.kind.divisor === 1) delete feature.kind.divisor;
+    }
+    const order = legacySensor
+      ? ["temperature","humidity","battery","temperature_unit","temperature_calibration","humidity_calibration"]
+      : ["presence","battery","temperature","humidity","sensitivity","illuminance","fading_time"];
+    const rank = key => order.includes(key) ? order.indexOf(key) : order.length;
+    features.sort((a,b)=>rank(a.key)-rank(b.key));
+  }
+  const queryOnAnnounce = announceQuery(property(config, "queryOnDeviceAnnounce"), manufacturer);
   return {
     model: zigbeeModel,
     manufacturer,
-    name: displayName(definition, manufacturer),
+    name: displayName(definition, manufacturer, zigbeeModel),
     description: literal(property(definition, "description"), "description"),
     card: relays || features.some((feature) => feature.key === "on") ? "outlet" : "sensor",
     ...(relays ? { tuya_endpoint: relays.endpoint } : {}),
     ...(property(config, "timeStart")?.text === "1970" ? { tuya_time_since_2000: false } : {}),
-    ...(announceQuery(property(config, "queryOnDeviceAnnounce"), manufacturer) ? { query_on_announce: true } : {}),
+    ...(queryOnAnnounce ? { query_on_announce: true } : {}),
     features,
   };
 }

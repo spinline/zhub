@@ -265,3 +265,22 @@ test("compiles legacy IAS converters only with verified imports and supported se
   assert.equal(profiles[1].extends[0].notification_only, undefined);
   assert(profiles[1].extends[0].flags.includes("battery_defect"));
 });
+
+test("imports standard Tuya measurement reports and rejects custom converter behavior", () => {
+  const source = `
+    import * as fz from "../converters/fromZigbee";
+    import {presets as e} from "../lib/exposes";
+    const definitions = [
+      {zigbeeModel:["SENSOR"],model:"S",vendor:"Tuya",description:"Measurements",
+        fromZigbee:[fz.temperature,fz.humidity,fz.battery],
+        exposes:[e.temperature(),e.humidity(),e.battery(),e.battery_voltage()]},
+      {zigbeeModel:["CUSTOM"],model:"C",vendor:"Tuya",description:"Custom humidity",
+        fromZigbee:[fz.temperature,custom.humidity],exposes:[e.temperature(),e.humidity()]},
+    ];`;
+  const {profiles} = compile(definitions(source), []);
+  assert.deepEqual(profiles.map(profile=>profile.model), ["SENSOR"]);
+  assert(profiles[0].features.every(feature=>feature.zcl.report_only));
+  assert.deepEqual(profiles[0].features.find(feature=>feature.key==="humidity").kind.operations[0],
+    {op:"require_range", min:0, max:10000});
+  assert.equal(profiles[0].features.find(feature=>feature.key==="battery_low").kind.mask, 0x00f03c0f);
+});

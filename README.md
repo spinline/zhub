@@ -72,7 +72,7 @@ support; zhub trades that for a footprint that fits on a router.
 | Zigbee stack | [Ziggurat](https://github.com/zigpy/ziggurat) on the host; the dongle is only a radio | [zigbee-herdsman](https://github.com/Koenkk/zigbee-herdsman); the stack runs on the adapter |
 | Adapter firmware | OpenThread RCP (Spinel) on Silicon Labs EFR32, e.g. SONOFF ZBDongle-E | EmberZNet (Silicon Labs), Z-Stack (Texas Instruments), deCONZ (Dresden Elektronik); ZiGate, ZBOSS |
 | Network data | Kept by the host (`state.json`): reflashing or replacing the dongle needs no re-pairing | Kept on the adapter; backup and restore when changing adapters |
-| Supported devices | **2,237 profiles** in the [generated catalog build](#generated-device-catalogs), including 2,145 automatically converted profiles and 92 maintained Tuya profiles. Zhub also includes built-in definitions and generic support for standard Zigbee clusters. | [Current Zigbee2MQTT device list](https://www.zigbee2mqtt.io/supported-devices/) |
+| Supported devices | **2,291 profiles** in the [device catalog](#generated-device-catalogs), including **228 Tuya profiles**. Zhub also includes built-in definitions and generic support for standard Zigbee clusters. | [Current Zigbee2MQTT device list](https://www.zigbee2mqtt.io/supported-devices/) |
 | Web UI | Built in | Built in (separate frontend package) |
 | MQTT | Optional; Zigbee2MQTT topics, payloads and Home Assistant discovery | Required; the main interface |
 | Matter | Built-in bridge (optional build feature) | Not built in |
@@ -377,32 +377,25 @@ schedule limits. Zhub reads these profiles directly from the binary.
 
 ## Tuya device support
 
-The [Tuya profile catalog](profiles/catalog.json) contains 92 profiles for
-relays with up to 12 channels, environmental sensors, presence radars and
-motion sensors with night lights. Zhub matches profiles by Zigbee model and
-manufacturer identifier.
-The catalog lists the exact identifiers and features for each profile.
-Relay profiles include per-channel countdowns and power-on behavior where
-the device exposes these settings.
+The device catalog includes Tuya relays with up to 12 channels, environmental
+sensors, presence radars and motion sensors with night lights. Zhub matches
+each profile by Zigbee model and manufacturer identifier. Relay profiles
+include per-channel countdowns and power-on behavior where available.
 
-The downloadable device catalog includes these 92 profiles. Existing stock
-copies in `device-profiles.json` defer to the exact fingerprint in the
-installed catalog and remain available when that fingerprint is missing,
-including offline use and rollback. Edited profiles and other local
-entries continue to take priority as custom overrides. Zhub preserves the
-legacy file on disk.
+On older installations, stock entries in `device-profiles.json` serve as
+fallbacks when the installed catalog lacks an exact fingerprint. Custom
+local profiles take priority over the catalog.
 
-Catalog mappings are derived from
-[Zigbee2MQTT definitions](https://github.com/Koenkk/zigbee-herdsman-converters/blob/1cfe81de2659a0dffdef61a2f0f584c6757ea050/src/devices/tuya.ts).
-The latest simulation audit covered **174 Tuya profiles**. Of these, **122 met
-the Fully Supported criteria**. The audit checks Exposes, converter behavior,
-configuration, lifecycle events and OTA where applicable. Hardware testing
-coverage varies by model.
+Tuya profiles are generated during the device catalog build from
+[Zigbee2MQTT definitions](https://github.com/Koenkk/zigbee-herdsman-converters/blob/0d298966f58bc0701657e3b369582c948f9ea6f3/src/devices/tuya.ts).
+All **228 Tuya profiles** meet the Fully Supported simulation criteria across
+the full Tuya audit and subsequent focused runs. The audit checks Exposes,
+converter behavior, configuration, lifecycle events and OTA where applicable.
+Hardware testing coverage varies by model.
 
 ## Generated device catalogs
 
-The audited catalog contains **2,237 profiles**, including 2,145 automatically
-converted Zigbee2MQTT profiles and 92 maintained Tuya profiles. Catalogs with
+The device catalog contains **2,291 profiles**. Catalogs with
 device-reported color temperature ranges require a Zhub build that advertises
 the `physical_color_temp_range_v1` capability. The generated CO₂ profiles use
 the `float_measurements_v1` capability to convert reports to ppm and preserve

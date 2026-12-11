@@ -62,6 +62,20 @@ fn tuya_state_feature(features: &[Feature]) -> Option<&Feature> {
         .or_else(|| features.iter().filter(|f| tuya_switch(f)).find(|f| f.key == "on"))
 }
 
+fn tuya_writable_relay(feature: &Feature) -> bool {
+    feature.access == Access::ReadWrite && tuya_switch(feature)
+        && matches!(feature.source, Source::Tuya { dp_type: crate::tuya::dp_type::BOOL, .. })
+}
+
+pub(crate) fn tuya_single_relay(device: &Device, feature: &Feature) -> bool {
+    feature.key == "on" && crate::devices::card(device) == Card::Outlet && tuya_writable_relay(feature)
+}
+
+pub(crate) fn tuya_relay_toggle(device: &Device, feature: &Feature) -> bool {
+    tuya_single_relay(device, feature)
+        || relay_channel(feature.key.as_str()).is_some() && tuya_writable_relay(feature)
+}
+
 fn binary_words(key: &str, device: Option<&Device>) -> Option<(&'static str, &'static str)> {
     if relay_channel(key).is_some() || device.is_some_and(|device|
         crate::devices::catalog::mqtt_on_off(device, key)
@@ -1100,14 +1114,22 @@ fn expose_color_temperature(range: (Option<f64>, Option<f64>), startup: bool) ->
 /// Zigbee2MQTT's `exposes` for a device: lights and thermostats as composites with
 /// Zigbee2MQTT's property names, the other features under their own names
 pub fn exposes(view: &DeviceView) -> Vec<Json> {
+    let legacy_ias = view.features.iter().any(|f| matches!(f.source, Source::Attr {
+        conv: crate::devices::Conv::IasNotificationBit { power_config_alarm: true, .. }, ..
+    }));
     let feature = |key: &str| view.features.iter().find(|f| f.key == key);
     let access = |f: &Feature| match f.access {
+        Access::Read if matches!(f.source, Source::Attr {write: crate::devices::Write::ReportOnly, ..}) => 1,
+        Access::Read if legacy_ias && matches!(f.source, Source::Attr {
+            cluster: crate::zcl::cluster::POWER_CONFIG, attr: 0x0020 | 0x0021, ..
+        }) => 1,
         Access::Read if matches!(f.source,
             Source::Attr { cluster: crate::zcl::cluster::POWER_CONFIG, attr: 0x0020 | 0x0021, .. }
             | Source::Attr { conv: crate::devices::Conv::Meter { .. }, .. }
             | Source::Attr { cluster: 0x0400 | 0x0402 | 0x0403 | 0x0405 | 0x0406 | 0x0408, attr: 0, .. }) => 5,
         Access::Read => 1,
         Access::Write => 2,
+        Access::ReadWrite if tuya_single_relay(&view.device, f) => 7,
         Access::ReadWrite if matches!(f.source, Source::Tuya { .. }) => 3,
         Access::ReadWrite => 7,
     };
@@ -1127,7 +1149,13 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
             }
             // The light slider snaps locally. Zigbee2MQTT does not advertise
             // that UI step as a constraint on these MQTT properties.
+            // This radar's integer wire encoding is a UI step, absent from
+            // its upstream expose. Keep the internal step for command rounding.
+            let implicit_radar_step = name == "fading_time"
+                && view.device.manufacturer.as_deref() == Some("_TZE284_gnpflcoq")
+                && matches!(f.source, Source::Tuya { dp: 12, .. });
             if let Some(step) = step
+                && !implicit_radar_step
                 && !matches!(name, "brightness" | "color_temp" | "color_temp_startup")
             {
                 e["value_step"] = json!(step);
@@ -1239,7 +1267,10 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
                 "value_min":0,"value_max":31,"value_step":0.125}),
         ]);
     }
-    for f in view.features.iter().filter(|f| !covered.contains(&f.key.as_str())) {
+    for f in view.features.iter().filter(|f|
+        !covered.contains(&f.key.as_str()) &&
+        !(f.place == Place::Hidden && (legacy_ias || matches!(f.source, Source::Tuya { .. })))
+    ) {
         let base = |kind: &str| json!({"type": kind, "name": f.key, "property": f.key, "label": f.label, "access": access(f)});
         let mut expose = match &f.kind {
             Kind::Numeric { .. } => numeric(f, f.key.as_str()),
@@ -1252,7 +1283,8 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
                 if let Some(endpoint) = endpoint && f.access == Access::ReadWrite {
                     let mut state = json!({"type":"binary","name":"state","property":f.key,"label":f.label,
                         "access":access(f),"value_on":"ON","value_off":"OFF"});
-                    if matches!(f.source, Source::Attr { write: crate::devices::Write::OnOff, .. }) {
+                    if matches!(f.source, Source::Attr { write: crate::devices::Write::OnOff, .. })
+                        || tuya_relay_toggle(&view.device, f) {
                         state["value_toggle"] = json!("TOGGLE");
                     }
                     out.push(json!({"type":"switch","endpoint":endpoint,"features":[state]}));
@@ -1272,6 +1304,9 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
                     if f.key == "on" {
                         e["name"] = json!("state");
                         e["property"] = json!("state");
+                    }
+                    if tuya_single_relay(&view.device, f) {
+                        e["value_toggle"] = json!("TOGGLE");
                     }
                     (json!("ON"), json!("OFF"))
                 } else {
@@ -2073,7 +2108,8 @@ pub(crate) fn get_request(key: &str, target: Option<(&crate::store::Device, &[Fe
         }
         if matches!(key, "battery" | "voltage")
             && let Some(feature) = features.iter().find(|feature| feature.key == key &&
-                matches!(feature.source, Source::Attr {cluster:cluster::POWER_CONFIG, attr: 0x0020 | 0x0021, ..}))
+                matches!(feature.source, Source::Attr {cluster:cluster::POWER_CONFIG, attr: 0x0020 | 0x0021, write, ..}
+                    if write != crate::devices::Write::ReportOnly))
             && let Some(endpoint) = feature.attribute_endpoint(device, cluster::POWER_CONFIG)
         {
             return GetRequest::OptionalAttributes(cluster::POWER_CONFIG, &[0x0021, 0x0020], Some(endpoint));

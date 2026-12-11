@@ -57,7 +57,6 @@ native binary.
 ```sh
 npm ci --prefix tools/tuya-catalog --ignore-scripts
 node --test tools/tuya-catalog/import.test.mjs tools/z2m-compiler/compiler.test.mjs
-node tools/z2m-compiler/compiler.mjs verify-reference /path/to/pinned/tuya.ts
 node tools/z2m-compiler/compiler.mjs build /path/to/zigbee-herdsman-converters catalog-artifacts
 zhub --catalog-validate catalog-artifacts/device-catalog.zpc
 ```
@@ -73,10 +72,9 @@ The compiler reads the TypeScript AST without executing converter code. The
 automatic path covers recognized Tuya datapoint mappings and a conservative
 subset of Modern Extend. Custom functions, advanced configuration, cluster
 commands and unrecognized endpoint mappings are reported for manual work.
-Existing native device behavior stays available. The 92-profile reference
-compares the JSON output field by field. Runtime validation also checks declared
-writes and read conversions against Zhub's encoders. These tests use simulated
-values and cover no new physical Zigbee devices.
+The compiler generates Tuya profiles from upstream TypeScript. Migration tests
+use the legacy Tuya snapshot. Runtime validation also checks declared writes
+and read conversions against Zhub's encoders with simulated values.
 
 ## Measured lookup costs
 
@@ -94,7 +92,7 @@ catalog path from the hub, radio and Matter.
 | 5,000 | 15,810,114 | 7.09 | 23 | 15.81 | 12.80 |
 | 10,000 | 31,620,114 | 7.05 | 21 | 16.33 | 12.99 |
 
-Create the fixtures with `node tools/z2m-compiler/benchmark.mjs /tmp/zhub-benchmark`
+Create the fixtures with `node tools/z2m-compiler/benchmark.mjs /tmp/zhub-benchmark catalog-artifacts/catalog.json`
 and run `zhub --catalog-benchmark` with a generated package path. To measure
 production memory separately, sample the running hub on the target host.
 
@@ -337,8 +335,46 @@ does not influence which cases are generated. New fingerprints have their own
 results and remaining blockers. The comparison fails if any previously Fully
 Supported Tuya fingerprint regresses or disappears.
 
+Use `--model` and `--manufacturer` to run the same checks on selected profiles
+during development. Focused reports identify their filters and cannot serve as
+the baseline for a full Tuya comparison.
+
 ```sh
 node tools/z2m-compiler/parity.mjs catalog-artifacts/device-catalog.zpc \
   /path/to/zigbee-herdsman-converters tuya-expanded \
   --vendor Tuya --coverage-baseline previous-artifacts/parity.json
+```
+
+For a single Tuya fingerprint during development, use a separate output
+directory so the scoped reports do not replace a full audit:
+
+```sh
+node tools/z2m-compiler/parity.mjs catalog-artifacts/device-catalog.zpc \
+  /path/to/zigbee-herdsman-converters /tmp/zhub-parity-one \
+  --vendor Tuya --model TS0601 --manufacturer _TZE200_rbbx5mfq
+```
+
+Drop the model and manufacturer filters to verify all Tuya profiles. Reuse the
+built upstream checkout, the existing packed catalog when its contents have
+not changed, and a stable `CARGO_TARGET_DIR` to keep Rust build artifacts warm.
+CI runs the unfiltered release audit. The representative differential suite
+runs once per invocation and its results are used across all audit batches.
+
+Use `--profiles <fingerprints.json>` to run a group of exact fingerprints in
+one invocation. The file is a JSON array such as
+`[{"model":"TS0601","manufacturer":"_TZE200_rbbx5mfq"}]`. Use
+`"manufacturer":null` for a model-only profile. The audit fails if a listed
+profile is missing, duplicated, or excluded by an additional filter such as
+`--vendor Tuya`. The report records the selected fingerprints.
+
+To select newly added and modified profiles automatically, build the catalog
+with the previous `catalog.json` as the comparison input. Use the new compiler
+report with `--changed-from-report`.
+
+```sh
+node tools/z2m-compiler/compiler.mjs build /path/to/zigbee-herdsman-converters \
+  catalog-artifacts previous-artifacts/catalog.json
+node tools/z2m-compiler/parity.mjs catalog-artifacts/device-catalog.zpc \
+  /path/to/zigbee-herdsman-converters /tmp/zhub-parity-changes \
+  --vendor Tuya --changed-from-report catalog-artifacts/report.json
 ```

@@ -179,6 +179,7 @@ pub enum Conv {
     BatteryHalfPercent,
     /// ZCL BatteryPercentageRemaining, excluding readings above 100%.
     BatteryZclPercentage,
+    BitMask(u32),
     Illuminance,
     Meter { scale: meter::Scale, report_change: Option<f64> },
     Transform {
@@ -198,6 +199,7 @@ impl Conv {
                 Some(round2(raw as f64 / divisor))
             }
             Self::Bool { on, .. } => Some(Json::Bool(raw == on)),
+            Self::BitMask(mask) => Some(Json::Bool(raw & i64::from(mask) != 0)),
             Self::OptionFlag(bit) | Self::Bit(bit) => Some(Json::Bool(raw >> bit & 1 == 1)),
             Self::InvertedBit(bit) => Some(Json::Bool(raw >> bit & 1 == 0)),
             Self::IasNotificationBit { bit, inverted, .. } => Some(Json::Bool((raw >> bit & 1 != 0) ^ inverted)),
@@ -257,7 +259,7 @@ impl Conv {
             }
             Self::Transform { encode: Some(ref operations), .. } =>
                 transform::encode(operations, value.as_f64().context("expected a number")?),
-            Self::Meter { .. } | Self::Bit(_) | Self::InvertedBit(_) | Self::IasNotificationBit { .. } | Self::BatteryHalfPercent | Self::BatteryZclPercentage | Self::Illuminance | Self::Transform { encode: None, .. } | Self::Text => bail!("this feature is read-only"),
+            Self::Meter { .. } | Self::Bit(_) | Self::BitMask(_) | Self::InvertedBit(_) | Self::IasNotificationBit { .. } | Self::BatteryHalfPercent | Self::BatteryZclPercentage | Self::Illuminance | Self::Transform { encode: None, .. } | Self::Text => bail!("this feature is read-only"),
         }
     }
 }
@@ -270,6 +272,8 @@ fn round2(value: f64) -> Json {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Write {
     No,
+    /// Consume reports without advertising or issuing on-demand attribute reads.
+    ReportOnly,
     Attribute,
     /// On/Off cluster: Off (0x00) / On (0x01)
     OnOff,
@@ -443,7 +447,7 @@ pub enum Source {
 impl Source {
     const fn access(&self) -> Access {
         let writable = match self {
-            Self::Attr { write, .. } => !matches!(write, Write::No),
+            Self::Attr { write, .. } => !matches!(write, Write::No | Write::ReportOnly),
             Self::Tuya { conv, .. } => matches!(conv, Conv::Number { .. } | Conv::Bool { .. } | Conv::Enum(_) | Conv::CatalogEnum(_) | Conv::Transform { encode: Some(_), .. }),
             Self::TuyaSchedule { .. } | Self::ThermostatSchedule => true,
             Self::Command(_) => return Access::Write,

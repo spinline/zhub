@@ -1,9 +1,43 @@
-import { tuyaSteppedWrites } from "./parity-cases.mjs";
+import { tuyaRawIntegerWrites, tuyaSteppedWrites } from "./parity-cases.mjs";
 import { compareSetup } from "./parity-setup.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { normalizeExposes, compareExposes } from "./parity-schema.mjs";
 import { assessBehavior, brightnessContractComplete, markdown, summarize } from "./parity-report.mjs";
+import { measurementContracts } from "./measurement-contract.mjs";
+import { createHash } from "node:crypto";
+
+test("reuses a complete measurement comparison only for the same reference and endpoint", () => {
+  const types = ["attributeReport", "readResponse"];
+  let calls = 0;
+  const battery = {
+    cluster:"genPowerCfg", type:types,
+    convert(_model, {data}) {
+      calls++;
+      return data.batteryVoltage === 255 ? {} : {voltage:data.batteryVoltage * 100};
+    },
+  };
+  const wire = Buffer.alloc(256 * 9);
+  for (let raw = 0; raw < 255; raw++) {
+    wire[raw * 9] = 1;
+    wire.writeDoubleLE(raw * 100, raw * 9 + 1);
+  }
+  const sha256 = createHash("sha256").update(wire).digest("hex");
+  const source = {endpoint:1, cluster:1, measurement_contract:{min:0, max:255, sha256}};
+  const profile = {features:[{key:"voltage", source}]};
+  const definition = {fromZigbee:[battery]};
+  const compare = measurementContracts({battery});
+  assert.equal(compare(profile, definition, definition).voltage.sha256, sha256);
+  assert.equal(compare(profile, definition, definition).voltage.sha256, sha256);
+  assert.equal(calls, 512);
+  assert.deepEqual(compare(profile, definition, {fromZigbee:[{...battery}]}), {});
+  assert.deepEqual(compare(profile, definition, {...definition, meta:{multiEndpoint:true}}), {});
+  source.endpoint = 2;
+  assert.deepEqual(compare(profile, definition, definition), {});
+  source.endpoint = 1;
+  source.measurement_contract.sha256 = "wrong digest";
+  assert.deepEqual(compare(profile, definition, definition), {});
+});
 
 test("normalizes documented MQTT aliases without removing access or range differences", () => {
   const reference = normalizeExposes([{type:"light",features:[
@@ -538,4 +572,23 @@ test("Tuya numeric boolean contract requires the same active value and unique da
   assert.deepEqual(compare([[3,"presence",trueFalse1],[4,"presence",trueFalse1]]),[]);
   trueFalse1.from=value=>value>=1;
   assert.deepEqual(compare([[3,"presence",trueFalse1]]),[]);
+});
+
+test("bounds a Tuya raw integer wire grid without an advertised step", () => {
+  const expose = {type:"numeric",value_min:10,value_max:180};
+  assert.deepEqual(tuyaRawIntegerWrites(expose,171), Array.from({length:171},(_,index)=>index+10));
+  assert.deepEqual(tuyaRawIntegerWrites(expose,170), []);
+  assert.deepEqual(tuyaRawIntegerWrites({...expose,value_step:1},171), []);
+  assert.deepEqual(tuyaRawIntegerWrites({...expose,value_min:10.1},171), []);
+  assert.deepEqual(tuyaRawIntegerWrites({...expose,value_min:-1},200), []);
+  assert.deepEqual(tuyaRawIntegerWrites({...expose,value_max:0x80000000},171), []);
+});
+
+test("covers the exact scaled Tuya wire grid without an advertised step", () => {
+  const expose = {type:"numeric", value_min:0, value_max:60};
+  assert.deepEqual(tuyaRawIntegerWrites(expose, 601, 10),
+    Array.from({length:601}, (_, index) => index / 10));
+  assert.deepEqual(tuyaRawIntegerWrites(expose, 600, 10), []);
+  assert.deepEqual(tuyaRawIntegerWrites({...expose, value_min:0.05}, 601, 10), []);
+  assert.deepEqual(tuyaRawIntegerWrites({...expose, value_min:null}, 601, 10), []);
 });

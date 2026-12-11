@@ -13,6 +13,32 @@ if (!packagePath || !reportPath || !upstreamPath)
 const {upstream, require, reference, Zcl, provenance, readManufacturerCode} = openReference(packagePath,upstreamPath);
 const audit = auditPath ? JSON.parse(readFileSync(auditPath,"utf8")) : {inbound:[],outbound:[],custom_clusters:{}};
 const customClusters = fixture => fixture.catalogAudit ? audit.custom_clusters[fingerprint(fixture)] ?? {} : {};
+
+// The dense Tuya matrices vary the datapoint value, while the simulated
+// device identity and endpoints usually stay the same. Keep a single prepared
+// definition per direction. Devices and converter state remain case-local.
+function matrixDefinition() {
+  let previousIdentity;
+  let previousDefinition;
+  return async (fixture, device) => {
+    if (!fixture.catalogAudit || !fixture.topology ||
+        !["tuya_dp_wire", "tuya_stepped_write"].includes(fixture.domain)) {
+      return reference.findByDevice(device);
+    }
+    const identity = JSON.stringify([
+      device.modelID, device.manufacturerName, device.manufacturerID,
+      device.type, device.powerSource, device.softwareBuildID, device.ieeeAddr,
+      fixture.topology,
+    ]);
+    if (identity !== previousIdentity) {
+      previousDefinition = await reference.findByDevice(device);
+      previousIdentity = identity;
+    }
+    return previousDefinition;
+  };
+}
+const inboundDefinition = matrixDefinition();
+const outboundDefinition = matrixDefinition();
 const tuya = require(join(upstream, "dist/lib/tuya.js"));
 const modern = require(join(upstream, "dist/lib/modernExtend.js"));
 const philips = require(join(upstream,"dist/lib/philips.js"));
@@ -334,7 +360,7 @@ async function runReference(fixture, options = {}) {
     : fixture.model === meterModel ? reference.prepareDefinition({model:meterModel,vendor:"Test",description:"Meter fixture",
       extend:[modern.electricityMeter({cluster:"electrical",configureReporting:false,voltage:false,current:false})]})
     : byColorModel.has(fixture.model) ? colorReference(byColorModel.get(fixture.model))
-    : await reference.findByDevice(device);
+    : await inboundDefinition(fixture, device);
   if (!mapped) throw new Error(`No Zigbee2MQTT definition for ${fixture.name}`);
   const wire = Buffer.from(fixture.data);
   const frame = Zcl.Frame.fromBuffer(fixture.cluster, Zcl.Header.fromBuffer(wire), wire, customClusters(fixture));
@@ -587,6 +613,12 @@ function framesOnly(result) {
   return result.rejected ? {rejected:true,frames:result.frames ?? []} : {frames:result.frames};
 }
 
+// Parity keeps the first shard's regression results for every subsequent
+// shard. Keep the generated inbound sequence numbers and identities intact.
+if (audit.skipRepresentativeRegression === true) {
+  fixtures.splice(0,fixtures.length-audit.inbound.length);
+  outbound.length=0;
+}
 for (const fixture of audit.outbound) outbound.push(fixture);
 
 async function outboundReference(fixture) {
@@ -684,7 +716,7 @@ async function outboundReference(fixture) {
   } else if (byColorModel.has(fixture.model)) {
     mapped = colorReference(byColorModel.get(fixture.model));
   } else {
-    mapped = await reference.findByDevice(device);
+    mapped = await outboundDefinition(fixture, device);
   }
   if (!mapped) throw new Error(`Missing outbound Zigbee2MQTT definition: ${fixture.model}`);
   if (fixture.tuya_snapshot) {
@@ -825,6 +857,11 @@ try {
         Object.keys(actual).length===0 && Object.keys(expected ?? {}).length===1 && expected.battery===fixture.input/2) {
       diagnosis = {category:"reference_publishes_out_of_range_battery"};
     }
+    if (!matched && !error && fixture.tuya_signed8 && (fixture.input < -128 || fixture.input > 255) &&
+        Object.keys(actual).length===0 && Object.keys(expected ?? {}).length===1 &&
+        expected[fixture.feature]===(fixture.input>=128 ? fixture.input-256 : fixture.input)) {
+      diagnosis = {category:"reference_publishes_invalid_tuya_signed8"};
+    }
     const {topology, reference_ieee, ...details} = fixture;
     (fixture.catalogAudit ? auditIncoming : comparisons).push({ ...details, expected:expected ?? null, actual, matched,
       status:error ? "unverified" : matched ? "matched" : "different",
@@ -850,7 +887,26 @@ try {
     const {topology, ...details} = fixture;
     const explicitRejection = matched && actual.rejected === true && expected?.rejected === true &&
       !actual.frames.length && !expected.frames?.length;
+    const referenceRejectsToggle = expected?.rejected && !expected.frames?.length &&
+      Object.values(fixture.message).includes("TOGGLE") &&
+      expected.reason?.includes("Key 'TOGGLE' not found in: [ON, OFF]");
+    const referenceLacksGet = fixture.read_key && !expected && reason?.startsWith("No GET converter");
     let extension;
+    if (fixture.catalogAudit && fixture.tuya_relay_query && !fixture.mock_error && referenceLacksGet && !actual.rejected) {
+      const frames = [{endpoint:fixture.endpoint,frame_type:1,cluster:0xef00,command:3,manufacturer:null,payload:[]}];
+      if (isDeepStrictEqual(actual.frames,frames)) {
+        extension = {category:"tuya_relay_state_query",validated_frames:frames};
+      }
+    }
+    if (fixture.catalogAudit && referenceRejectsToggle && Number.isInteger(fixture.tuya_dp) &&
+        typeof fixture.tuya_relay_state === "boolean" && !actual.rejected &&
+        fixture.tuya_toggle_case === (fixture.tuya_relay_state ? "on" : "off")) {
+      const frames = [{endpoint:fixture.endpoint,frame_type:1,cluster:0xef00,command:0,manufacturer:null,
+        payload:[fixture.tuya_dp,1,0,1,Number(!fixture.tuya_relay_state)]}];
+      if (isDeepStrictEqual(actual.frames,frames)) {
+        extension = {category:"tuya_relay_toggle",validated_frames:frames};
+      }
+    }
     if (fixture.tuya_snapshot && !matched && !actual.rejected && expected?.snapshot_contract?.length===1 &&
         isDeepStrictEqual(actual.frames,expected.snapshot_contract)) {
       extension={category:"tuya_read_only_initial_snapshot",validated_frames:expected.snapshot_contract};
@@ -871,13 +927,17 @@ try {
     }
     const verifiedDefaultRestore=(fixture.ikea_restore?.variant==="defaults" || fixture.tuya_snapshot==="complete") && matched &&
       !actual.rejected && !expected?.rejected && !actual.frames.length && expected?.frames?.length===0;
-    const status = fixture.mock_error || !expected ? "unverified" : extension ? "intentional_extension" :
+    const status = fixture.mock_error ? "unverified" : extension ? "intentional_extension" : !expected ? "unverified" :
       explicitRejection ? "matched_rejection" :
       matched && !expected.frames?.length && !verifiedDefaultRestore ? "unverified" : matched ? "matched" : "different";
     if (fixture.mock_error) reason = fixture.mock_error;
     else if (fixture.catalogAudit && status === "different") reason = "Different Zigbee command sequence";
     if (extension) reason = extension.category==="tuya_read_only_initial_snapshot"
       ? "Configure sends no query; the emitted read-only query matches the independent ZCL serializer"
+      : extension.category==="tuya_relay_toggle"
+      ? "Reference rejects TOGGLE; Zhub sends the inverse value on the verified channel datapoint"
+      : extension.category==="tuya_relay_state_query"
+      ? "Reference has no GET converter; Zhub requests a fresh Tuya datapoint report"
       : "Reference sends no command; cached colors re-encoded with independently verified Philips2 payload";
     let equivalence;
     if (status==="different" && fixture.capture_mqtt && fixture.gradient_case==="native-effect" &&
@@ -910,9 +970,9 @@ try {
       if (fixture.color_case==="rgb-invalid" && actual.reason==="expected a six-digit RGB color")
         diagnosis={category:"reference_transmits_invalid_rgb"};
     }
-    if (explicitRejection && Object.values(fixture.message).includes("TOGGLE") && expected.reason?.includes("Key 'TOGGLE' not found in: [ON, OFF]")) {
+    if (referenceRejectsToggle && (explicitRejection || extension?.category === "tuya_relay_toggle")) {
       diagnosis = {category:"reference_advertises_but_rejects_toggle"};
-    } else if (fixture.read_key && !expected && reason?.startsWith("No GET converter")) {
+    } else if (referenceLacksGet) {
       diagnosis = {category:"reference_advertises_get_without_converter"};
     } else if (expected?.rejected && expected.reason?.includes("reading 'x'") && actual.frames.length > 0 &&
                isDeepStrictEqual(expected.frames,actual.frames)) {

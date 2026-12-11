@@ -205,6 +205,7 @@ pub struct Hub {
     wake_interviews: Mutex<HashSet<String>>,
     /// Devices being written to right now: one write at a time per device
     writing: Mutex<HashSet<String>>,
+    tuya_writes: Mutex<()>,
     /// Sleepy devices whose writes are being attempted right now
     eager_writes: Mutex<HashSet<String>>,
     /// The last action frame per device (cluster, ZCL sequence), to drop repeats
@@ -435,7 +436,7 @@ fn feature_read_plan(device: &Device, key: &str) -> Result<FeatureRead> {
     let features = devices::feature_snapshot(device);
     let feature = features.iter().find(|f| f.key == key).with_context(|| format!("unknown feature: {key}"))?;
     match feature.source {
-        Source::Attr { cluster, attr, manufacturer, ref conv, .. } => {
+        Source::Attr { cluster, attr, manufacturer, ref conv, write, .. } if write != Write::ReportOnly => {
             let endpoint = feature.attribute_endpoint(device, cluster).context("the device does not have this attribute endpoint")?;
             let (ids, count) = match conv {
                 devices::Conv::Meter { scale, .. } if scale.factor(device, endpoint, cluster).is_none()
@@ -447,7 +448,7 @@ fn feature_read_plan(device: &Device, key: &str) -> Result<FeatureRead> {
             Ok(FeatureRead::Attributes { endpoint, cluster, manufacturer, ids, count })
         }
         Source::Tuya { .. } if feature.access != devices::Access::Write => {
-            if device.state.get(key).is_some_and(|value| !value.is_null()) {
+            if !crate::mqtt::tuya_single_relay(device, feature) && device.state.get(key).is_some_and(|value| !value.is_null()) {
                 return Ok(FeatureRead::Cached);
             }
             Ok(FeatureRead::TuyaQuery(tuya_endpoint(device).context("the device has no matching Tuya endpoint")?))
@@ -485,11 +486,14 @@ fn interview_attributes(device: &Device, features: &[Feature], factor_reads: &At
             report,
             manufacturer,
             ref conv,
-            ..
+            write,
         } = feature.source
         else {
             continue;
         };
+        if write == Write::ReportOnly {
+            continue;
+        }
         let Some(endpoint) = feature.attribute_endpoint(device, cluster) else { continue; };
         let attrs = reads.entry((endpoint, cluster, manufacturer)).or_default();
         if let devices::Conv::Meter { scale, .. } = conv
@@ -568,6 +572,41 @@ fn ias_enrolled_here(records: &[zcl::AttributeRecord], coordinator: &[u8; 8]) ->
     let cie = records.iter().find(|record| record.id == 0x0010).and_then(|record| record.value.as_ref());
     zone_state.and_then(Value::as_i64) == Some(1)
         && matches!(cie, Some(Value::Bytes(address)) if address.as_slice() == coordinator)
+}
+
+/// Give an awake zone time to commit enrollment. A missing reply already
+/// consumed the transport timeout, so don't keep probing a sleeping sensor.
+async fn confirm_ias_enrollment<F: Future<Output = Result<bool>>>(mut read: impl FnMut() -> F) -> Result<bool> {
+    const ATTEMPTS: usize = 3;
+    const INTERVAL: Duration = Duration::from_millis(500);
+    for _ in 0..ATTEMPTS {
+        tokio::time::sleep(INTERVAL).await;
+        if read().await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn enroll_ias_zone<Read, Write>(
+    coordinator: &[u8; 8],
+    mut read: impl FnMut() -> Read,
+    write_cie: impl FnOnce() -> Write,
+    send_response: impl FnOnce(),
+) -> Result<bool>
+where
+    Read: Future<Output = Result<Vec<zcl::AttributeRecord>>>,
+    Write: Future<Output = ()>,
+{
+    if read().await.is_ok_and(|records| ias_enrolled_here(&records, coordinator)) {
+        return Ok(true);
+    }
+    write_cie().await;
+    send_response();
+    confirm_ias_enrollment(|| {
+        let reply = read();
+        async move { Ok(ias_enrolled_here(&reply.await?, coordinator)) }
+    }).await
 }
 
 fn apply_ias_notification(device: &mut Device, endpoint: u8, payload: &[u8]) {
@@ -738,6 +777,22 @@ fn apply_tuya_frame<'a>(device: &mut Device, datapoints: &'a [tuya::Datapoint]) 
     (unknown, action)
 }
 
+fn apply_tuya_report(device: &mut Device, command: u8, payload: &[u8]) -> Option<String> {
+    let legacy = devices::catalog::legacy_tuya_sensor(device);
+    if legacy && !matches!(command, tuya::cmd::DATA_RESPONSE | tuya::cmd::DATA_REPORT) {
+        return None;
+    }
+    let mut datapoints = tuya::parse_datapoints(payload);
+    if legacy {
+        datapoints.truncate(1);
+    }
+    let (unknown, action) = apply_tuya_frame(device, &datapoints);
+    for dp in unknown {
+        info!("{} Tuya DP {} (type {}): {:02x?}", device.ieee, dp.id, dp.ty, dp.data);
+    }
+    action
+}
+
 #[cfg(test)]
 fn apply_tuya_datapoints<'a>(device: &mut Device, datapoints: &'a [tuya::Datapoint]) -> Vec<&'a tuya::Datapoint> {
     apply_tuya_frame(device, datapoints).0
@@ -751,6 +806,23 @@ fn tuya_datapoint(id: u8, dp_type: u8, raw: i64) -> Result<tuya::Datapoint> {
         tuya::dp_type::VALUE => tuya::Datapoint::value(id, i32::try_from(raw).context("value does not fit")?),
         other => bail!("Tuya datapoint type {other} cannot be written"),
     })
+}
+
+fn tuya_feature_write(device: &Device, feature: &Feature, value: Json) -> Result<(tuya::Datapoint, Json)> {
+    let Source::Tuya { dp, dp_type, .. } = feature.source else {
+        bail!("{} is not a Tuya datapoint", feature.label);
+    };
+    let value = if value.as_str().is_some_and(|word| word.eq_ignore_ascii_case("TOGGLE"))
+        && crate::mqtt::tuya_relay_toggle(device, feature)
+    {
+        let on = device.state.get(feature.key.as_str()).and_then(Json::as_bool)
+            .with_context(|| format!("{} state is unknown. Set ON or OFF before toggling", feature.label))?;
+        json!(!on)
+    } else {
+        value
+    };
+    let value = feature.validate(device, value)?;
+    Ok((tuya_datapoint(dp, dp_type, feature.encode(&value)?)?, value))
 }
 
 /// Prepare the exact foundation write used by both immediate and queued writes.
@@ -817,10 +889,15 @@ fn tuya_needs_initial_state(device: &Device) -> bool {
 }
 
 fn tuya_interview_commands(device: &Device) -> impl Iterator<Item = (u8, u8, &'static [u8])> {
-    [
-        tuya_endpoint(device).filter(|_| tuya_needs_initial_state(device)).map(|ep| (ep, tuya::cmd::DATA_QUERY, &[][..])),
-        tuya_version_endpoint(device).map(|ep| (ep, tuya::cmd::MCU_VERSION_REQUEST, &tuya::MCU_VERSION_REQUEST_BODY[..])),
-    ].into_iter().flatten()
+    let commands = if devices::catalog::legacy_tuya_sensor(device) {
+        [None, None]
+    } else {
+        [
+            tuya_endpoint(device).filter(|_| tuya_needs_initial_state(device)).map(|ep| (ep, tuya::cmd::DATA_QUERY, &[][..])),
+            tuya_version_endpoint(device).map(|ep| (ep, tuya::cmd::MCU_VERSION_REQUEST, &tuya::MCU_VERSION_REQUEST_BODY[..])),
+        ]
+    };
+    commands.into_iter().flatten()
 }
 
 fn apply_tuya_firmware_response(device: &mut Device, endpoint: u8, payload: &[u8]) {
@@ -988,6 +1065,7 @@ impl Hub {
             pending_writes: Mutex::new(pending_writes),
             wake_interviews: Mutex::new(HashSet::new()),
             writing: Mutex::new(HashSet::new()),
+            tuya_writes: Mutex::new(()),
             eager_writes: Mutex::new(HashSet::new()),
             last_action_seq: Mutex::new(HashMap::new()),
             ncp_version,
@@ -2105,18 +2183,12 @@ impl Hub {
                 let Some(ieee) = ieee else {
                     return;
                 };
-                let datapoints = tuya::parse_datapoints(payload);
                 let mut action = None;
                 self.update_device(ieee, |device| {
                     if devices::catalog::tuya_endpoint(device).is_some_and(|id| id != ep) {
                         return;
                     }
-                    let (unknown, new_action) = apply_tuya_frame(device, &datapoints);
-                    action = new_action.map(|value| (device.name.clone(), value));
-                    for dp in unknown {
-                        // Logged to map the datapoints when adding a new model
-                        info!("{ieee} Tuya DP {} (type {}): {:02x?}", dp.id, dp.ty, dp.data);
-                    }
+                    action = apply_tuya_report(device, command, payload).map(|value| (device.name.clone(), value));
                 });
                 if let Some((name, action)) = action
                     && self.last_action_seq.lock().unwrap().insert(ieee.to_owned(), (ep, tuya::CLUSTER, header.seq))
@@ -2708,26 +2780,24 @@ impl Hub {
     /// Enrolls the IAS zone with the hub: writes the CIE address and sends the enroll
     /// response up front (some sensors wait without sending an enroll request)
     async fn enroll(&self, ieee: &str, nwk: u16, ep: u8) {
-        if self.read_attributes(nwk, ep, cluster::IAS_ZONE, None, IAS_ENROLLMENT_ATTRIBUTES).await
-            .is_ok_and(|records| ias_enrolled_here(&records, &self.ieee.0))
-        {
-            return;
-        }
-        let payload = ias_cie_write(&self.ieee.0);
-        match self
-            .zcl_request(nwk, ep, cluster::IAS_ZONE, 0x00, zcl::cmd::WRITE_ATTRIBUTES, &payload)
-            .await
-        {
-            Ok((header, body))
-                if header.command == zcl::cmd::WRITE_ATTRIBUTES_RSP && zcl::all_success(&body) => {}
-            Ok((_, body)) => warn!("{ieee} rejected the IAS CIE address: {body:02x?}"),
-            Err(e) => warn!("{ieee} IAS CIE address not written: {e:#}"),
-        }
-        self.send_enroll_response(nwk, ep, None);
-        if let Ok(records) = self.read_attributes(nwk, ep, cluster::IAS_ZONE, None, IAS_ENROLLMENT_ATTRIBUTES).await
-            && !ias_enrolled_here(&records, &self.ieee.0)
-        {
-            debug!("{ieee} IAS enrollment was not confirmed by readback");
+        let result = enroll_ias_zone(
+            &self.ieee.0,
+            || self.read_attributes(nwk, ep, cluster::IAS_ZONE, None, IAS_ENROLLMENT_ATTRIBUTES),
+            || async {
+                let payload = ias_cie_write(&self.ieee.0);
+                match self.zcl_request(nwk, ep, cluster::IAS_ZONE, 0x00, zcl::cmd::WRITE_ATTRIBUTES, &payload).await {
+                    Ok((header, body))
+                        if header.command == zcl::cmd::WRITE_ATTRIBUTES_RSP && zcl::all_success(&body) => {}
+                    Ok((_, body)) => warn!("{ieee} rejected the IAS CIE address: {body:02x?}"),
+                    Err(e) => warn!("{ieee} IAS CIE address not written: {e:#}"),
+                }
+            },
+            || self.send_enroll_response(nwk, ep, None),
+        ).await;
+        match result {
+            Ok(true) => {}
+            Ok(false) => debug!("{ieee} IAS enrollment was not confirmed after readback retries"),
+            Err(error) => debug!("{ieee} IAS enrollment readback unavailable: {error:#}"),
         }
     }
 
@@ -2750,7 +2820,9 @@ impl Hub {
             }
             return Ok(false);
         }
-        let value = feature.validate(&device, value)?;
+        let value = if matches!(feature.source, Source::Tuya { .. }) { value } else {
+            feature.validate(&device, value)?
+        };
 
         match feature.source {
             Source::Attr {
@@ -2882,8 +2954,12 @@ impl Hub {
                 }
                 Ok(false)
             }
-            Source::Tuya { dp, dp_type, .. } => {
-                let datapoint = tuya_datapoint(dp, dp_type, feature.encode(&value)?)?;
+            Source::Tuya { .. } => {
+                let _guard = self.tuya_writes.lock().unwrap();
+                // Serialize the state read, queue operation and optimistic update
+                // so successive toggle requests observe each other's writes.
+                let device = self.device(ieee).context("device not found")?;
+                let (datapoint, value) = tuya_feature_write(&device, &feature, value)?;
                 self.send_tuya_datapoint(&device, datapoint)?;
                 // The device's own datapoint report confirms it; the UI need not wait
                 self.update_device(ieee, |d| {
@@ -2945,7 +3021,7 @@ impl Hub {
                 payload.extend_from_slice(&transition.to_le_bytes());
                 (0x0A, payload)
             }
-            Write::No | Write::Attribute => bail!("{} is not written with a command", feature.label),
+            Write::No | Write::ReportOnly | Write::Attribute => bail!("{} is not written with a command", feature.label),
         };
         self.cluster_command(
             device,
@@ -3990,7 +4066,7 @@ mod tests {
                 results.push(json!({"firmware":device.firmware}));
                 continue;
             } else if fixture.cluster == tuya::CLUSTER && tuya::cmd::carries_datapoints(header.command) {
-                action = apply_tuya_frame(&mut device, &tuya::parse_datapoints(body)).1;
+                action = apply_tuya_report(&mut device, header.command, body);
             } else if header.command == zcl::cmd::REPORT_ATTRIBUTES {
                 apply_zcl_records(&mut device, Some(fixture.endpoint.unwrap_or(1)), fixture.cluster, header.manufacturer, &zcl::parse_report(body));
             } else if header.command == zcl::cmd::READ_ATTRIBUTES_RSP && !header.cluster_specific() {
@@ -4073,6 +4149,7 @@ mod tests {
             ikea_restore: Option<IkeaRestore>,
             tuya_announce: Option<bool>,
             tuya_snapshot: Option<String>,
+            tuya_relay_state: Option<bool>,
         }
         let directory = std::path::PathBuf::from(std::env::var("ZHUB_DIFFERENTIAL_DIR")?);
         devices::catalog::load_local(&directory)?;
@@ -4100,6 +4177,10 @@ mod tests {
             }
             if let Some(colors) = fixture.initial_gradient {
                 device.state.insert("gradient".into(), colors);
+            }
+            if let Some(state) = fixture.tuya_relay_state {
+                let key = fixture.channel.as_ref().map(|channel| format!("state_{channel}")).unwrap_or_else(||"on".into());
+                device.state.insert(key, json!(state));
             }
             let tuya_announce = fixture.tuya_announce == Some(true);
             let tuya_snapshot = fixture.tuya_snapshot.as_deref();
@@ -4352,9 +4433,8 @@ mod tests {
                                 let (ep, frame) = attribute_write_frame(&device, feature, &value)?;
                                 (ep, 0, frame)
                             }
-                            Source::Tuya { dp, dp_type, .. } => {
-                                let value = feature.validate(&device, value)?;
-                                let datapoint = tuya_datapoint(dp, dp_type, feature.encode(&value)?)?;
+                            Source::Tuya { .. } => {
+                                let (datapoint, _) = tuya_feature_write(&device, feature, value)?;
                                 (tuya_endpoint(&device).context("missing Tuya endpoint")?, 1, CommandFrame {
                                     cluster:tuya::CLUSTER, manufacturer:None, command:tuya::cmd::DATA_REQUEST,
                                     payload:tuya::data_request(0, &[datapoint])[2..].to_vec(),
@@ -4386,6 +4466,36 @@ mod tests {
         serde_json::to_writer(&mut output, &results)?;
         std::io::Write::flush(&mut output)?;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn ias_confirmation_retries_a_pending_zone_and_stops_after_success() {
+        let mut reads = 0;
+        let confirmed = confirm_ias_enrollment(|| {
+            reads += 1;
+            std::future::ready(Ok(reads == 2))
+        }).await.unwrap();
+        assert!(confirmed);
+        assert_eq!(reads, 2);
+    }
+
+    #[tokio::test]
+    async fn ias_confirmation_is_bounded_and_stops_on_missing_reply() {
+        let mut reads = 0;
+        let confirmed = confirm_ias_enrollment(|| {
+            reads += 1;
+            std::future::ready(Ok(false))
+        }).await.unwrap();
+        assert!(!confirmed);
+        assert_eq!(reads, 3);
+
+        let mut reads = 0;
+        let error = confirm_ias_enrollment(|| {
+            reads += 1;
+            std::future::ready(Err(NoReply.into()))
+        }).await.unwrap_err();
+        assert!(error.is::<NoReply>());
+        assert_eq!(reads, 1);
     }
 
     #[test]
@@ -4551,7 +4661,7 @@ mod tests {
     async fn external_tuya_profiles_use_the_normal_read_and_write_paths() {
         let dir = std::env::temp_dir().join(format!("zhub-catalog-smoke-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("device-profiles.json"), include_bytes!("../profiles/catalog.json")).unwrap();
+        std::fs::write(dir.join("device-profiles.json"), include_bytes!("../tools/z2m-compiler/reference/legacy-tuya.json")).unwrap();
         assert_eq!(devices::catalog::load_local(&dir).unwrap(), Some(92));
 
         let mut sensor = device_with(&[tuya::CLUSTER]);
@@ -4675,7 +4785,7 @@ mod tests {
         assert_eq!(device.state["on"], json!(true));
         assert_tuya_catalog_write(&device, "on", json!(false), tuya::Datapoint::bool(16, false));
         assert!(!devices::catalog::query_on_announce(&device));
-        let catalog: Json = serde_json::from_slice(include_bytes!("../profiles/catalog.json")).unwrap();
+        let catalog: Json = serde_json::from_slice(include_bytes!("../tools/z2m-compiler/reference/legacy-tuya.json")).unwrap();
         let mut tested_relays = 0;
         for profile in catalog["profiles"].as_array().unwrap().iter().filter(|p|
             p.get("tuya_endpoint").is_some() && p["features"][0]["key"] == "state_l1"
@@ -5203,6 +5313,23 @@ mod tests {
         assert_eq!(state["state_l8"], json!(true));
         assert_eq!(state["state_l10"], json!(true));
         assert_eq!(state["state_l12"], json!(true));
+
+        *hub.captured_zcl.lock().unwrap() = Some(Vec::new());
+        let unknown = hub.set(&relay.ieee, "state_l5", json!("TOGGLE")).await.unwrap_err();
+        assert!(unknown.to_string().contains("state is unknown"));
+        let toggle = json!({"state_l8":"TOGGLE"});
+        for _ in 0..2 {
+            crate::mqtt::apply_to(&hub, crate::mqtt::ControlTarget::Device(&relay.ieee), toggle.as_object().unwrap().clone()).await.unwrap();
+        }
+        let frames = hub.captured_zcl.lock().unwrap().take().unwrap();
+        assert_eq!(frames.len(), 2);
+        for (frame, value) in frames.iter().zip([0, 1]) {
+            assert_eq!((frame.endpoint, frame.cluster, frame.command), (Some(1), tuya::CLUSTER, tuya::cmd::DATA_REQUEST));
+            assert_eq!(&frame.payload[2..], &[0x66, tuya::dp_type::BOOL, 0, 1, value]);
+        }
+        let state = hub.device(&relay.ieee).unwrap().state;
+        assert_eq!(state["state_l8"], json!(true));
+        assert_eq!(state["state_l7"], json!(true));
 
         let payload = tuya::data_request(1, &[
             tuya::Datapoint::bool(8, true), tuya::Datapoint::value(16, 0), tuya::Datapoint::enumeration(27, 2),

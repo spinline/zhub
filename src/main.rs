@@ -220,14 +220,14 @@ async fn run(args: Args, config_path: PathBuf, file: config::FileConfig,
             let listener = bind().await?;
             info!("Dongle firmware setup: http://{}", args.listen);
             let server = axum::serve(listener, web::firmware_router(setup.clone()));
-            let (radio, connected_serial, uploaded) = tokio::select! {
+            let (radio, connected_serial, remember_serial) = tokio::select! {
                 result = server => return result.map_err(Into::into),
                 connected = setup.wait_for_radio(receive, serial, args.sniff) => connected,
                 _ = terminate.recv() => return Ok(()),
                 _ = interrupt.recv() => return Ok(()),
             };
             serial = connected_serial;
-            if uploaded {
+            if remember_serial {
                 saved.radio_serial = Some(radio::InstalledFirmwareSerial {
                     device: args.device.clone(),
                     original_cli: cli_serial,
@@ -239,7 +239,7 @@ async fn run(args: Args, config_path: PathBuf, file: config::FileConfig,
     };
 
     if serial != cli_serial {
-        // A firmware upload can change the UART settings of the connected adapter.
+        // Firmware upload or detection can select different UART settings.
         startup_overrides.push("firmware_serial");
         tracing::info!("Using the adapter's saved firmware serial settings");
     }

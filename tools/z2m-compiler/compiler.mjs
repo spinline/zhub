@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { convertTuyaDefinition, importProfiles, ts } from "../tuya-catalog/import.mjs";
-import { legacyIasProfile, property, standardProfile } from "./standard.mjs";
+import { legacySensorProfile, property, standardProfile } from "./standard.mjs";
 import { sourceConstants, staticResolver } from "./static.mjs";
 import { pack } from "./pack.mjs";
 import { catalogAudit } from "./audit.mjs";
@@ -167,8 +167,11 @@ export function compile(sources, manual, { audit = false } = {}) {
           return;
         }
         for (const identity of selected) {
+          const inbound = audit && vendor === "Tuya" && property(node, "fromZigbee");
           const row = { path, label, vendor, ...identity,
-            ...(audit && {references:converterReferences(node)}) };
+            ...(audit && {references:converterReferences(node)}),
+            ...(inbound && {from_zigbee: ts.isArrayLiteralExpression(inbound)
+              ? inbound.elements.map(converter=>converter.getText()) : [inbound.getText()]}) };
           rows.push(row);
           const id = key(identity);
           if (reserved.has(id)) {
@@ -197,13 +200,17 @@ export function compile(sources, manual, { audit = false } = {}) {
     const tuya = f && ts.isCallExpression(f) && f.expression.getText() === "tuya.fingerprint";
     try {
       const value = staticResolver(constants).value;
-      const profile = tuya
-        ? convertTuyaDefinition(node, row.manufacturer, row.model)
+      const from = property(node, "fromZigbee");
+      const legacy = from && !property(node, "extend") && (!tuya ||
+        row.vendor === "Tuya" && !property(node, "meta") && ts.isArrayLiteralExpression(from) && from.elements.every(converter =>
+          !converter.getText().startsWith("legacy.")));
+      const profile = tuya && !legacy
+        ? convertTuyaDefinition(node, row.manufacturer, row.model, {generated:true})
         : {
             model: row.model, manufacturer: row.manufacturer,
             ...displayIdentity(node,row,value),
-            ...(property(node, "fromZigbee") && !property(node, "extend")
-              ? legacyIasProfile(node, modernAliases, constants)
+            ...(legacy
+              ? legacySensorProfile(node, modernAliases, constants)
               : standardProfile(node, modernAliases, constants)),
           };
       if (![profile.vendor ?? "Tuya", profile.name, profile.description].every(scalar)) throw new Error("invalid profile metadata");
@@ -259,10 +266,10 @@ export function verifyReference(source) {
     catalog = importProfiles(source, catalog, read(`tools/tuya-catalog/${batch}.json`).manufacturer_ids);
   }
   assert.equal(catalog.profiles.length, 92);
-  assert.deepEqual(catalog, read("profiles/catalog.json"));
+  assert.deepEqual(catalog, read("tools/z2m-compiler/reference/legacy-tuya.json"));
   const legacyDigests = new Set(readFileSync(new URL("profiles/legacy-tuya-digests.txt", here), "utf8").trim().split("\n"));
   for (const digest of Object.values(profileDigests(catalog))) assert(legacyDigests.has(digest),
-    "Missing migration digest for a maintained Tuya profile");
+    "Missing migration digest for a legacy Tuya profile");
 }
 
 function sourceFiles(dir) {
@@ -291,7 +298,7 @@ function catalogVersion(revision) {
   const hash = createHash("sha256");
   for (const file of ["tools/z2m-compiler/compiler.mjs", "tools/z2m-compiler/standard.mjs", "tools/z2m-compiler/static.mjs",
     "tools/z2m-compiler/pack.mjs", "tools/tuya-catalog/import.mjs", "src/devices/native_extend.rs", "src/devices/transform.rs", "src/devices/meter.rs", "src/devices/remote.rs", "src/devices/common.rs", "src/light_color.rs", "src/light_color_xy.bin", "src/z2m_light.rs", "src/devices/ikea.rs", "src/devices/philips.rs", "src/devices/hue_gradient_scenes.rs",
-    "profiles/catalog.json", "profiles/default.json", "profiles/sonoff.json", "profiles/philips.json"]) {
+    "profiles/default.json", "profiles/sonoff.json", "profiles/philips.json"]) {
     const body = readFileSync(new URL(`../../${file}`, import.meta.url));
     hash.update(`${file}:${body.length}:`).update(body);
   }
@@ -311,17 +318,20 @@ function main([action, ...args]) {
   const version = catalogVersion(revision);
   const metadata = {version, source_commit: revision, license, compiler_revision: version.split("-").at(-1),
     compatibility: {schema_version:2, minimum_zhub_version:"0.1.7", required_capabilities:["declarative_encode_v1","attribute_endpoints_v1","electricity_meter_v1","ias_zone_v1","scaled_meter_reporting_v1","relay_bank_v1","remote_on_off_v1","standard_color_v1","zigbee_ota_v1","ikea_light_v1","ikea_via_color_v1","philips_light_v1"]}};
-  const manual = ["catalog", "default", "sonoff", "philips"].map(name =>
+  const builtIn = ["default", "sonoff", "philips"].flatMap(name =>
     JSON.parse(readFileSync(new URL(`../../profiles/${name}.json`, import.meta.url), "utf8")).profiles);
   const sources = sourceFiles(join(checkout, "src/devices")).map(path =>
     ({path: relative(checkout, path), text: readFileSync(path, "utf8")}));
-  const result = compile(sources, manual.flat(), {audit:action === "audit"});
+  const result = compile(sources, builtIn, {audit:action === "audit"});
   if (action === "audit") {
-    const report = catalogAudit(result, revision, manual[0].length);
+    const report = catalogAudit(result, revision, 0);
     writeFileSync(output, JSON.stringify(report, null, 2) + "\n");
     return;
   }
-  const profiles = [...manual[0], ...result.profiles];
+  const profiles = result.profiles;
+  if (profiles.some(profile => profile.legacy_tuya_sensor)) {
+    metadata.compatibility.required_capabilities.push("legacy_tuya_sensors_v1");
+  }
   if (profiles.some(profile => profile.extends?.some(extension =>
     extension.type === "light" && extension.color_temp && extension.color_temp.min === undefined))) {
     metadata.compatibility.required_capabilities.push("physical_color_temp_range_v1");
@@ -332,6 +342,13 @@ function main([action, ...args]) {
   if (profiles.some(profile => profile.extends?.some(extension =>
     extension.type === "ias_zone" && (extension.notification_only || extension.hidden_flags)))) {
     metadata.compatibility.required_capabilities.push("legacy_ias_zone_v1");
+  }
+  if (profiles.some(profile => profile.features?.some(feature => feature.zcl?.report_only || feature.kind.type === "bit_mask" ||
+    feature.kind.operations?.some(operation => operation.op === "require_range")))) {
+    metadata.compatibility.required_capabilities.push("legacy_measurements_v1");
+  }
+  if (profiles.some(profile => profile.features?.some(feature => feature.dp != null && feature.place === "hidden"))) {
+    metadata.compatibility.required_capabilities.push("hidden_tuya_datapoints_v1");
   }
   const binary = pack(profiles, metadata);
   mkdirSync(output, {recursive: true});
@@ -352,7 +369,7 @@ function main([action, ...args]) {
     ast_definition_count: result.definitionCount,
     unique_fingerprints: new Set(result.definitions.filter(row => row.model).map(key)).size,
     outcomes: counts(result.definitions), brand_coverage: brandCoverage, blockers: blockerCounts,
-    changes: catalogChanges(profiles, previous?.profiles ?? manual[0]), definitions: result.definitions};
+    changes: catalogChanges(profiles, previous?.profiles ?? []), definitions: result.definitions};
   writeFileSync(join(output, "report.json"), JSON.stringify(report, null, 2) + "\n");
   writeFileSync(join(output, "LICENSE.upstream"), readFileSync(join(checkout, "LICENSE")));
 }

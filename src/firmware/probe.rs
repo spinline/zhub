@@ -10,6 +10,7 @@ use tokio_serial::{ClearBuffer, FlowControl, SerialPort, SerialPortBuilderExt};
 use ziggurat_spinel::{HdlcLiteFrame, SpinelCommandId, parse_spinel_parts};
 
 use super::{crc16, read_ember_ack, wait_for};
+use crate::radio::SerialSettings;
 
 const RESPONSE_TIMEOUT: Duration = Duration::from_millis(650);
 
@@ -72,6 +73,12 @@ impl Outcome {
     pub fn kind(&self) -> Option<Kind> {
         self.firmware().map(|firmware| firmware.kind)
     }
+
+    pub(super) fn fallback_serial(&self, configured: SerialSettings) -> Option<SerialSettings> {
+        let firmware = self.firmware()?;
+        (firmware.kind == Kind::OpenThread && firmware.baudrate != configured.baudrate)
+            .then_some(SerialSettings { baudrate: firmware.baudrate, ..configured })
+    }
 }
 
 pub async fn identify(device: &str, configured_baud: u32) -> Outcome {
@@ -84,7 +91,7 @@ pub async fn identify(device: &str, configured_baud: u32) -> Outcome {
         return Outcome::Found(Firmware::new(Kind::Ember, None, configured_baud));
     }
 
-    let baudrates = [115_200, configured_baud, 460_800, 230_400];
+    let baudrates = [115_200, configured_baud, 460_800, 230_400, 921_600];
     let open = |baudrate| {
         tokio_serial::new(device, baudrate)
             .flow_control(FlowControl::None)
@@ -270,6 +277,51 @@ async fn read_cpc_version(port: &mut (impl AsyncRead + Unpin)) -> io::Result<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_detected_openthread_changes_the_baudrate() {
+        let configured = SerialSettings {
+            baudrate: 460_800,
+            flow_control: crate::radio::Flow::Software,
+        };
+        let found = |kind, baudrate| Outcome::Found(Firmware::new(kind, None, baudrate));
+        assert_eq!(
+            found(Kind::OpenThread, 115_200).fallback_serial(configured),
+            Some(SerialSettings { baudrate: 115_200, ..configured }),
+        );
+        for kind in [Kind::Ember, Kind::Spinel, Kind::Cpc, Kind::ZStack, Kind::GeckoBootloader] {
+            assert_eq!(found(kind, 115_200).fallback_serial(configured), None);
+        }
+        assert_eq!(found(Kind::OpenThread, 460_800).fallback_serial(configured), None);
+        assert_eq!(Outcome::Unknown.fallback_serial(configured), None);
+        assert_eq!(Outcome::Unavailable.fallback_serial(configured), None);
+    }
+
+    #[tokio::test]
+    async fn setup_uses_the_detected_rate_only_when_connection_succeeds() {
+        let (setup, _) = super::super::Setup::new("/dev/mock".into(), "initial probe timed out".into(), None);
+        *setup.discovery.lock().unwrap() = Some(super::super::Discovery {
+            present: true,
+            usb: None,
+            dongle: None,
+            outcome: Outcome::Found(Firmware::new(Kind::OpenThread, None, 115_200)),
+        });
+        let configured = SerialSettings {
+            baudrate: 460_800,
+            flow_control: crate::radio::Flow::Software,
+        };
+        let candidate = SerialSettings { baudrate: 115_200, ..configured };
+        let failed = setup.connect_at_detected_baud(configured, |settings| async move {
+            assert_eq!(settings, candidate);
+            Err::<(), _>(anyhow::anyhow!("the radio did not answer"))
+        }).await;
+        assert_eq!(failed, None);
+        let connected = setup.connect_at_detected_baud(configured, |settings| async move {
+            assert_eq!(settings, candidate);
+            Ok(())
+        }).await;
+        assert_eq!(connected, Some(((), candidate)));
+    }
 
     #[tokio::test]
     async fn reads_the_znp_version_after_a_corrupted_response() {
