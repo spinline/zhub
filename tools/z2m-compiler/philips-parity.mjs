@@ -26,7 +26,28 @@ export async function philipsLifecycle(raw, mapped, registration, device, Zcl, n
         assert.equal(start.length,handlers.length);
         for (const [name,cluster] of start) {
           assert.equal(cluster.name,name);
+          if (mapped.model==="929003017102" && name==="genBasic") {
+            assert.equal(cluster.ID,0);
+            assert.deepEqual(Object.keys(cluster.commands),[]);
+            assert.deepEqual(Object.keys(cluster.commandsResponse),[]);
+            assert.deepEqual(Object.keys(cluster.attributes).sort(),["deviceMode","ledIndication"]);
+            const mode=cluster.attributes.deviceMode;
+            assert.deepEqual([mode.ID,mode.type,mode.manufacturerCode,mode.write],[0x34,0x30,native.philips_manufacturer,true]);
+            operations.push(name);
+            continue;
+          }
           assert.equal(cluster.manufacturerCode,native.philips_manufacturer);
+          if (mapped.model==="929003017102" && name==="manuSpecificPhilips") {
+            assert.equal(cluster.ID,0xfc00);
+            assert.deepEqual(Object.keys(cluster.commands),[]);
+            assert.deepEqual(Object.keys(cluster.commandsResponse),["hueNotification"]);
+            const command=cluster.commandsResponse.hueNotification;
+            assert.equal(command.ID,0);
+            assert.deepEqual(command.parameters.map(p=>[p.name,p.type]),[
+              ["button",32],["unknown1",34],["type",32],["unknown2",32],["time",32],["unknown3",32]]);
+            operations.push(name);
+            continue;
+          }
           const wire = (kind,cmd,payload)=>[...Zcl.Frame.create(kind,0,false,cluster.manufacturerCode,7,
             cmd,cluster,payload,{}).toBuffer()];
           assert.deepEqual(Object.keys(cluster.commandsResponse),[]);
@@ -50,6 +71,7 @@ export async function philipsLifecycle(raw, mapped, registration, device, Zcl, n
         }
       }
     }
+    if (mapped.model==="929003017102") assert.deepEqual(operations.sort(),["genBasic","manuSpecificPhilips"]);
     return {verified:true,events:9,registered:operations};
   } catch (error) { return {verified:false,reason:error.message,registered:operations}; }
 }
@@ -138,8 +160,10 @@ export async function compareOtaPolicies(rows, work, Device, protocolByVendor, m
     if (mapped.ota!==true) {result.reason="Custom upstream OTA metadata";continue;}
     active.push([row,variants,testSyntheticOffer]);
     const endpoint=240;
-    const topology=[...native.endpoints,{id:endpoint,in_clusters:[0x19],out_clusters:[0x19]}];
+    const observed=native.endpoints.find(ep=>ep.out_clusters.includes(0x19));
+    const topology=observed ? native.endpoints : [...native.endpoints,{id:endpoint,in_clusters:[0x19],out_clusters:[0x19]}];
     result.route_verified=native.ota_route?.client_endpoint===endpoint &&
+      (!observed || native.ota_route.observed_endpoint===observed.id) &&
       native.ota_route?.missing_client_rejected===true && native.ota_route?.server_only_rejected===true;
     result.protocol_verified=protocolByVendor[row.vendor]===true;
     for (const [name,manufacturer,image_type,version,hardware,identity] of variants) {

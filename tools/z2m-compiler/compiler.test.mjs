@@ -284,3 +284,47 @@ test("imports standard Tuya measurement reports and rejects custom converter beh
     {op:"require_range", min:0, max:10000});
   assert.equal(profiles[0].features.find(feature=>feature.key==="battery_low").kind.mask, 0x00f03c0f);
 });
+
+test("SONOFF reads the custom cluster, calibration encoding and text from upstream", () => {
+  const source = `
+    import {Zcl} from "zigbee-herdsman";
+    import * as m from "../lib/modernExtend";
+    const definitions = [{
+      zigbeeModel:["TEST-SENSOR"], model:"sensor",vendor:"SONOFF",description:"Sensor",ota:true,
+      extend:[
+        m.deviceAddCustomCluster("customSonoffSnzb02p",{
+          name:"customSonoffSnzb02p",ID:0xfc11,attributes:{
+            calibration:{name:"calibration",ID:0x2009,type:Zcl.DataType.INT16,write:true}
+          },commands:{},commandsResponse:{}
+        }),
+        m.temperature(),m.humidity(),m.battery(),m.bindCluster({cluster:"genPollCtrl",clusterType:"input"}),
+        m.numeric({name:"temperature_calibration",attribute:"calibration",cluster:"customSonoffSnzb02p",
+          valueMin:-2,valueMax:2,valueStep:0.1,unit:"°C",scale:10,description:"Offset " + "in degrees"})
+      ]
+    }];`;
+  const convert = text => compile(definitions(text),[]).profiles;
+  const field = convert(source)[0].features.at(-1);
+  assert.deepEqual(field.zcl,{cluster:0xfc11,attribute:0x2009,data_type:0x29});
+  assert.equal(field.kind.divisor,10);
+  assert.equal(field.description,"Offset in degrees");
+  const changed=convert(source.replace("0x2009","0x2020").replace("scale:10","scale:100"))[0].features.at(-1);
+  assert.equal(changed.zcl.attribute,0x2020);
+  assert.equal(changed.kind.divisor,100);
+  for (const mutation of ["write:false","write:true, manufacturerCode:0x1234"])
+    assert.equal(convert(source.replace("write:true",mutation)).length,0);
+  assert.equal(convert(source.replace("scale:10","scale:10, fzConvert: unknown")).length,0);
+  assert.equal(convert(source.replace("m.battery(),","")).length,0);
+});
+
+test("Hue compatibility reads the physical range and rejects unimplemented changes", () => {
+  const source = `
+    import * as philips from "../lib/philips";
+    import * as m from "../lib/modernExtend";
+    const definitions=[{zigbeeModel:["LTA009"],model:"bulb",vendor:"Philips",description:"Updated lamp",
+      extend:[philips.m.light({colorTemp:{range:[153,454]}}),m.identify()]}];`;
+  const convert=text=>compile(definitions(text),[]).profiles;
+  assert.equal(convert(source)[0].description,"Updated lamp");
+  assert.equal(convert(source.replace("153","222"))[0].extends[0].color_temp_min,222);
+  assert.equal(convert(source.replace("454","500")).length,0);
+  assert.equal(convert(source.replace("m.identify()","m.battery()")).length,0);
+});

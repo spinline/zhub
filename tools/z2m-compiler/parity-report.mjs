@@ -2,7 +2,7 @@ import { philipsColorStateComplete, philipsColorValidSetComplete, temperatureCom
 import {isDeepStrictEqual} from "node:util";
 import { fingerprint } from "./reference-context.mjs";
 import { expandedTuyaWriteLimit, legacyBatteryAlarmValues, tuyaRawIntegerWrites, tuyaSteppedWrites, tuyaReportTypes, tuyaWireValues } from "./parity-cases.mjs";
-import { tuyaSnapshotEndpoint } from "./parity-setup.mjs";
+import { sleepySetupContract, commissioningEvidence, hueAvailabilityVerified, tuyaSnapshotEndpoint } from "./parity-setup.mjs";
 
 const directionBits = [["state",1],["get",4],["set",2]];
 const number = value => value == null ? "n/a" : value.toFixed(2) + "%";
@@ -466,6 +466,105 @@ function relaySetEvidence(feature,cases) {
     ...(toggleVerified && {toggle_cases:toggleCases.map(test=>test.name)})};
 }
 
+// Require both standard command variants, all wire rates and both addressing modes.
+export function wallActionsComplete(feature,cases) {
+  const tests=cases.filter(t=>t.domain==="hue_wall_action");
+  if (tests.length!==2062 || tests.some(t=>t.status!=="matched" || t.endpoint!==1 ||
+      t.property_producers?.action?.length!==1 || !isDeepStrictEqual(t.actual,t.expected))) return false;
+  const seen=new Set();
+  for (const t of tests) {
+    const data=t.data;
+    if (t.cluster===0xfc00 && data.length===13 && data[0]===0x1d && data[1]===11 && data[2]===16 &&
+        data[4]===0 && [1,2].includes(data[5]) && data[9]<=3 && !t.group)
+      seen.add("button:"+data[5]+":"+data[9]);
+    if (data[0]!==1 || ![undefined,42].includes(t.group)) continue;
+    const cmd=data[2];
+    if (t.cluster===6 && cmd===2 && data.length===3 || t.cluster===8 && [3,7].includes(cmd) && data.length===3)
+      seen.add([cmd,t.group].join(":"));
+    if (t.cluster===8 && [1,5].includes(cmd) && data.length===5 && [0,1].includes(data[3]) &&
+        Number.isInteger(data[4]) && data[4]>=0 && data[4]<=255 &&
+        t.actual.action_rate===(data[4]===255 ? null : data[4]) && t.actual.action_group===t.group)
+      seen.add([cmd,t.group,data[3],data[4]].join(":"));
+  }
+  return seen.size===2062 && isDeepStrictEqual([...new Set(tests.map(t=>t.actual.action))].sort(),[...feature.values].sort());
+}
+
+export function sonoffGridComplete(feature,cases) {
+  const grid=tuyaSteppedWrites(feature);
+  if (!grid.length) return false;
+  const writes=cases.filter(t=>t.domain==="sonoff_grid");
+  const first=writes[0]?.actual?.frames?.[0];
+  if (!first || writes.length!==grid.length || ![513,0xfc11].includes(first.cluster)) return false;
+  const seen=new Set();
+  for (const test of writes) {
+    const frame=test.actual?.frames?.[0];
+    if (test.status!=="matched" || !isDeepStrictEqual(test.expected?.frames,test.actual?.frames) ||
+        test.actual?.frames?.length!==1 || frame?.command!==2 || frame.frame_type!==0 || frame.endpoint!==1 ||
+        frame.manufacturer!==null || frame.cluster!==first.cluster || frame.payload.length<4 ||
+        !isDeepStrictEqual(frame.payload.slice(0,3),first.payload.slice(0,3))) return false;
+    seen.add(test.message[feature.mqtt_property]);
+  }
+  return grid.every(value=>seen.has(value)) &&
+    new Set(writes.map(t=>t.actual.frames[0].payload.join(","))).size===grid.length;
+}
+
+// Compare both directions to a separately constructed ZCL weekly schedule.
+// A missing day, count, manufacturer, command or transition fails the contract.
+export function valveWeekVerified(key,inbound,outbound) {
+  const days=["sunday","monday","tuesday","wednesday","thursday","friday","saturday"];
+  const day=days.findIndex(d=>key==="weekly_schedule_"+d);
+  if (day<0) return false;
+  const select=t=>t.domain==="sonoff_week" && t.audit_property===JSON.stringify([null,key]);
+  const reads=inbound.filter(select), writes=outbound.filter(select);
+  if (reads.length!==6 || writes.length!==6) return false;
+  const points=["00:00/4","00:01/10.5","06:45/22","12:00/18.5","18:30/21.5","23:59/35"];
+  return points.every((_,index)=>{
+    const n=index+1, message={[key]:points.slice(0,n).join(" ")};
+    const bytes=Buffer.alloc(n*4);
+    for(let i=0;i<n;i++){
+      const [time,temp]=points[i].split("/");
+      const [hour,minute]=time.split(":").map(Number);
+      bytes.writeUInt16LE(60*hour+minute,i*4);
+      bytes.writeInt16LE(100*Number(temp),i*4+2);
+    }
+    const payload=[n,1<<day,1,...bytes];
+    const frames=[{endpoint:1,cluster:513,command:1,manufacturer:null,frame_type:1,payload}];
+    return reads.some(t=>t.status==="matched" && t.cluster===513 && t.endpoint===1 &&
+      t.data[0]===25 && t.data[2]===0 && isDeepStrictEqual(t.data.slice(3),payload) &&
+      isDeepStrictEqual(t.actual,message) && isDeepStrictEqual(t.expected,message)) &&
+      writes.some(t=>t.status==="matched" && isDeepStrictEqual(t.message,message) &&
+        isDeepStrictEqual(t.expected.frames,frames) && isDeepStrictEqual(t.actual.frames,frames));
+  });
+}
+
+// Every possible byte via both Report Attributes and Read Attributes Response.
+// Reserved values require both an explicit lookup failure and no Zhub state.
+export function valveByteContract(key,cases) {
+  const specs={
+    screen_orientation:[33,32,{0:"flipped",2:"standard"}],
+    temporary_mode_select:[0x6014,32,{0:"boost",1:"timer"}],
+    smart_temperature_control:[0x6017,24,null],
+  };
+  if (!Object.hasOwn(specs,key)) return;
+  const [attr,type,lookup]=specs[key], seen=new Set(), rejected=[];
+  for (const test of cases.filter(t=>t.domain==="uint8_complete")) {
+    const raw=test.input, read=test.message_type==="readResponse";
+    if (!Number.isInteger(raw) || raw<0 || raw>255 || test.endpoint!==1 || test.cluster!==64529 ||
+        test.feature!==key || !["readResponse","attributeReport"].includes(test.message_type) ||
+        test.data[0]!==24 || !isDeepStrictEqual(test.data.slice(2),
+          [read?1:10,attr&255,attr>>8,...(read?[0]:[]),type,raw])) return;
+    const value=lookup ? lookup[raw] : raw===2;
+    if (value===undefined) {
+      if (test.status!=="unverified" || test.expected!==null ||
+          test.diagnosis?.category!=="reference_rejects_raw_enum" || !isDeepStrictEqual(test.actual,{})) return;
+      rejected.push(test);
+    } else if (test.status!=="matched" || test.property_producers?.[key]?.length!==1 ||
+        !isDeepStrictEqual(test.expected,{[key]:value}) || !isDeepStrictEqual(test.actual,test.expected)) return;
+    seen.add(raw+(read?256:0));
+  }
+  if (seen.size===512) return rejected;
+}
+
 export function assessBehavior(row, inbound, outbound) {
   const differences = [], untested = [], coverage = [];
   const provenRejections=new Set();
@@ -523,6 +622,17 @@ export function assessBehavior(row, inbound, outbound) {
         (feature.type === "enum" ? feature.values : [feature.value_on,feature.value_off,feature.value_toggle])
           .filter(value=>value !== undefined).every(value=>matched.some(test=>test.domain === "finite" && Object.is(test.message[key],value))) &&
         matched.some(test=>test.domain === "finite");
+      const valveState=direction==="state" && uniqueWireProperty && valveStateContract(row,key,cases);
+      if (valveState) for (const t of [...failed,...unresolved]) provenRejections.add(t);
+      const valveBytes=direction==="state" && uniqueWireProperty && row.vendor==="SONOFF" &&
+        row.model==="TRVZB" && valveByteContract(key,cases);
+      if (valveBytes) for (const test of valveBytes) provenRejections.add(test);
+      const weekVerified=row.vendor==="SONOFF" && row.model==="TRVZB" && uniqueWireProperty &&
+        feature.type==="text" && feature.access===3 && valveWeekVerified(key,inbound,outbound);
+      const wallActions = direction==="state" && uniqueWireProperty && key==="action" && row.vendor==="Philips" &&
+        feature.type==="enum" && wallActionsComplete(feature,cases);
+      const sonoffGrid = direction==="set" && uniqueWireProperty && row.vendor==="SONOFF" &&
+        feature.type==="numeric" && sonoffGridComplete(feature,cases);
       const brightnessComplete = direction === "set" && key === "brightness" && uniqueWireProperty &&
         brightnessContractComplete(cases);
       const colorContractVendor=["Philips","IKEA","Innr","Tuya"].includes(row.vendor);
@@ -621,6 +731,10 @@ export function assessBehavior(row, inbound, outbound) {
         provenRejections.add(test);
         return [{name:test.name,rule,expected:test.expected,actual:test.actual}];
       }) : [];
+      const units=direction==="state" && key==="temperature_units" && uniqueWireProperty && row.temperature_units_contract;
+      const unitsVerified=units && units.message_types.every(type=>["celsius","fahrenheit"].every((unit,raw)=>
+        matched.some(test=>test.message_type===type && test.input===raw && test.actual.temperature_units===unit &&
+          test.endpoint===units.endpoint && test.cluster===units.cluster && test.property_producers?.[key]?.[0]===units.producer)));
       const batteryProof=direction==="state" && key==="battery" && uniqueWireProperty &&
         zclBatteryProof(cases,row.converters,row.legacy_ias_battery);
       const measurement = direction === "state" && uniqueWireProperty && row.measurement_contracts?.[key];
@@ -628,6 +742,16 @@ export function assessBehavior(row, inbound, outbound) {
         matched.some(test => test.message_type === type && test.endpoint === measurement.endpoint &&
           test.cluster === measurement.cluster && test.property_producers?.[key]?.length === 1 &&
           test.property_producers[key][0] === measurement.producer));
+      if (measurementVerified && measurement.invalid_sentinel!=null) {
+        for (const test of failed) {
+          if (test.input===measurement.invalid_sentinel && test.cluster===measurement.cluster &&
+              test.endpoint===measurement.endpoint && measurement.message_types.includes(test.message_type) &&
+              isDeepStrictEqual(test.expected,{[key]:test.input/100}) && isDeepStrictEqual(test.actual,{})) {
+            provenRejections.add(test);
+
+          }
+        }
+      }
       if (batteryProof) for (const test of batteryProof) provenRejections.add(test);
       const tuyaState=direction==="state" ? tuyaStateProof(feature,cases,row.converters,
         row.tuya_numeric_binary_contracts,row.legacy_tuya_sensor) : undefined;
@@ -638,8 +762,14 @@ export function assessBehavior(row, inbound, outbound) {
       const blockingFailures = failed.filter(test=>!provenRejections.has(test));
       const blockingUnverified = unresolved.filter(test=>!provenRejections.has(test) && !tuyaNegatives.has(test)).length - negativeEvidence.length;
       const status = blockingFailures.length ? "different" : blockingUnverified ? "unverified" :
-        booleanComplete || uint8Complete || finiteSetComplete || relayEvidence?.toggle_verified || brightnessComplete || getComplete || temperature || philipsState || philipsSpeed || philipsEffectColor || philipsColorState || gradientVerified || ikeaConfigVerified || meterVerified || batteryProof || measurementVerified || iasWaterLeakVerified || legacyIasVerified || tuyaState || tuyaSet || philipsColorValidSet && invalidSetEvidence.length>0 ? "verified" : matched.length ? "sampled_match" : "untested";
+        valveState || valveBytes || weekVerified || booleanComplete || uint8Complete || unitsVerified || wallActions || sonoffGrid || finiteSetComplete || relayEvidence?.toggle_verified || brightnessComplete || getComplete || temperature || philipsState || philipsSpeed || philipsEffectColor || philipsColorState || gradientVerified || ikeaConfigVerified || meterVerified || batteryProof || measurementVerified || iasWaterLeakVerified || legacyIasVerified || tuyaState || tuyaSet || philipsColorValidSet && invalidSetEvidence.length>0 ? "verified" : matched.length ? "sampled_match" : "untested";
       entry.directions[direction] = {status,passed:matched.length,failed:failed.length,unverified:unresolved.length,
+        ...(unitsVerified && {temperature_units_domain:units}),
+        ...(valveState && {valve_state:valveState,strict_status:failed.length?"different":unresolved.length?"unverified":"matched"}),
+        ...(valveBytes && {raw_bytes_verified:512,reserved_rejections:valveBytes.length}),
+        ...(weekVerified && {weekly_round_trip_verified:true}),
+        ...(wallActions && {wall_actions_verified:true}),
+        ...(sonoffGrid && {numeric_grid_verified:true}),
         ...(temperature && {physical_range_verified:true}),
         ...(philipsColorState && {color_wire_contract_verified:true}),
         ...(philipsColorValidSet && {valid_color_commands_verified:true}),
@@ -711,10 +841,17 @@ export function assessBehavior(row, inbound, outbound) {
   const fingerprintExposes = row.dynamic_exposes_validation?.scope === "tuya_fingerprint_expose_predicate" &&
     row.dynamic_exposes_validation.hidden_features.every(([id,feature])=>
       tuyaStateProof(feature,inbound.filter(test=>test.audit_property===id),row.converters));
-  if (row.dynamic_exposes && !matchingBatteryExposes && !fingerprintExposes || row.context_conflict)
+  const valveFirmware=row.model==="TRVZB" && row.vendor==="SONOFF" &&
+    row.dynamic_exposes_validation?.scope==="sonoff_screen_firmware" &&
+    isDeepStrictEqual(row.dynamic_exposes_validation.variants,
+      ["1.3.9","1.4.0","1.4.9","?"].map(firmware=>({firmware,matched:true})));
+  if (row.dynamic_exposes && !matchingBatteryExposes && !fingerprintExposes && !valveFirmware || row.context_conflict)
     prerequisites.push("Device-dependent exposes or matching require additional scenarios");
   if (row.source !== "generated") prerequisites.push("Packed profile is shadowed by another source");
-  if (!["sampled_match","not_applicable"].includes(row.setup?.status) && !snapshotVerified && !iasInterviewVerified)
+  const sleepySetup=sleepySetupContract(row,inbound,outbound);
+  const batteryExtension=Boolean(sleepySetup && batteryAccessExtension(row,coverage));
+  const availabilityVerified=hueAvailabilityVerified(row);
+  if (!["sampled_match","not_applicable"].includes(row.setup?.status) && !snapshotVerified && !iasInterviewVerified && !availabilityVerified && !sleepySetup)
     prerequisites.push("Configure/reporting/binding differ or remain incompletely simulated");
   if (row.converters?.on_event && row.lifecycle_validation?.verified !== true) prerequisites.push("Manufacturer onEvent paths lack device-level validation");
   if (row.converters?.ota && row.ota_validation?.simulation_verified !== true)
@@ -735,20 +872,25 @@ export function assessBehavior(row, inbound, outbound) {
     !(extension.category==="tuya_read_only_initial_snapshot" && snapshotVerified)))
     prerequisites.push("Verified Zhub extension has no equivalent standalone reference behavior");
   const blockers = [
-    ...(row.exposes && (row.exposes.matching.length !== row.exposes.total || row.exposes.duplicates.zhub.length) ? ["Exposes mismatch"] : []),
+    ...(row.exposes && ((row.exposes.matching.length !== row.exposes.total && !batteryExtension) || row.exposes.duplicates.zhub.length) ? ["Exposes mismatch"] : []),
     ...prerequisites,
     ...(untested.length ? ["Incomplete converter coverage"] : []),
     ...(differences.length ? ["Converter differences"] : []),
   ];
-  const fully = row.exposes?.total > 0 && row.exposes.matching.length === row.exposes.total &&
+  const fully = row.exposes?.total > 0 && (row.exposes.matching.length === row.exposes.total || batteryExtension) &&
     !row.exposes.duplicates.zhub.length && !differences.length && !untested.length && !prerequisites.length;
   const status = fully ? "Fully Supported" : differences.length || row.setup?.status === "different" ? "Differences found" :
     inbound.length || outbound.length ? "Partially validated" : "Unverified";
   return {
+    commissioning_note:commissioningEvidence(row),
     status, simulated:true, physical_hardware:"not_tested", prerequisites, blockers,
     coverage, untested, differences, intentional_extensions:intentionalExtensions, unexercised_converters:{from:fromUntested,to:toUntested},
     ...(iasInterviewVerified && {ias_interview_functional_validation:{strict_status:"different",
       scope:"legacy_ias_controller_interview",scenarios:iasScenarios,zhub_timeout:iasTimeout}}),
+    ...(sleepySetup && {configure_functional_validation:sleepySetup}),
+    ...(batteryExtension && {verified_extra_get:"battery"}),
+    ...(availabilityVerified && {configure_functional_validation:{scope:"optional_availability_reporting",
+      strict_status:"different",operations:row.setup.reporting_comparison.operations.length}}),
     ...(snapshotVerified && {configure_functional_validation:{scope:"tuya_read_only_initial_snapshot",
       strict_status:"different",cases:snapshots.map(({name,status})=>({name,status}))}}),
     cases:{inbound:inbound.length,outbound:outbound.length,
@@ -880,6 +1022,16 @@ export function markdown(report) {
     `**${s.compared}/${s.profiles}** profiles compared, **${s.matched_features}/${s.expected_features}** reference fields matched (${number(s.exposes_percentage)}). **${s.exact_exposes}** profiles have exact Exposes parity, **${s.fully_supported}** satisfy the modeled converter criteria, **0** physically tested.`,
     `Generated checks: ${cases.inbound} inbound and ${cases.outbound} outbound. ${cases.matched} matched, ${cases.different} differed and ${cases.unverified} were unverified. Both converters explicitly rejected ${cases.matched_rejection ?? 0} cases without sending frames. Zhub intentional extensions verified independently: ${cases.intentional_extension ?? 0}.`,
     `Configure scenarios: ${s.configure.sampled_match ?? 0} sampled matches, ${s.configure.different ?? 0} differences, ${s.configure.incomplete ?? 0} incomplete, ${s.configure.not_applicable ?? 0} without expected operations.`,
+    ...report.profiles.flatMap(row=>row.setup?.reporting_comparison?.scope==="optional_availability_reporting"
+      ? [`${row.model}: ${row.setup.reporting_comparison.operations.length} bind/report operations matched byte-for-byte with optional availability reporting enabled. Default Configure still differs.`]
+      : []),
+    ...profiles.filter(row=>row.behavior.verified_extra_get).map(row=>
+      `${row.model}: functional coverage includes verified battery GET beyond the reference STATE permission. Strict Exposes and default commissioning remain different.`),
+    ...profiles.filter(row=>row.behavior.coverage?.some(c=>c.directions.state?.valve_state)).map(row=>
+      `${row.model}: functional checks retain legacy MQTT keys, reject unsupported heat-only modes and validate stage bits independently. Raw 0x000c means heat stage 2 plus fan in ZCL, while the reference returns cool. See strict case counts above.`),
+    ...profiles.filter(row=>row.behavior.commissioning_note).map(row=>row.model+": "+row.behavior.commissioning_note),
+    ...profiles.filter(row=>row.battery_get_validation?.verified).map(row=>
+      `${row.model}: extra battery GET verified against the ZCL Read Attributes frame. Reference access remains STATE-only.`),
     "Comparisons use synthetic endpoints, fixed meter factors and selected raw values. Device-dependent data, custom hooks, radio timing and physical effects require separate tests. Additional Zhub features are listed without inflating the reference denominator.",
     "## Strict and functional evidence",
     table(["Category","Scenarios"],Object.entries(report.categories ?? {})),
@@ -887,8 +1039,8 @@ export function markdown(report) {
     ...(profiles.some(row=>row.behavior.ias_interview_functional_validation) ? [
       `IAS controller interview: ${profiles.filter(row=>row.behavior.ias_interview_functional_validation).length} profiles with matching enrollment sequences. Zhub's bounded retry policy remains distinct from the reference.`,
     ] : []),
-    ...(profiles.some(row=>row.behavior.configure_functional_validation) ? [
-      `Tuya startup snapshot: ${profiles.filter(row=>row.behavior.configure_functional_validation).length} profiles verified with cold, missing and complete state. The read-only extra query remains a strict Configure difference.`,
+    ...(profiles.some(row=>row.behavior.configure_functional_validation?.scope==="tuya_read_only_initial_snapshot") ? [
+      `Tuya startup snapshot: ${profiles.filter(row=>row.behavior.configure_functional_validation?.scope==="tuya_read_only_initial_snapshot").length} profiles verified with cold, missing and complete state. The read-only extra query remains a strict Configure difference.`,
     ] : []),
     ...(relayRows.length ? [
       "### Tuya relay SET evidence",
@@ -989,4 +1141,77 @@ export function markdown(report) {
       number(row.exposes?.percentage),row.behavior.status,(row.behavior.blockers ?? []).join(", ")])),
     "",
   ].join("\n\n");
+}
+
+// The canonical temperature and the compatibility MQTT keys must agree on
+// every sample. The converter digest separately covers the entire wire domain.
+export function valveStateContract(row,key,cases) {
+  if (row.vendor!=="SONOFF" || row.model!=="TRVZB" || row.reference?.model!=="TRVZB") return;
+  const numeric={
+    local_temperature:[0,41,100,["temperature"]],
+    occupied_heating_setpoint:[18,41,100,["setpoint","current_heating_setpoint"]],
+    local_temperature_calibration:[16,40,10,["temperature_calibration"]],
+  };
+  const running=key==="running_state", mode=key==="system_mode";
+  if (!running && !mode && !Object.hasOwn(numeric,key)) return;
+  const [attr,type,scale,aliases]=numeric[key]??(running?[41,25]:[28,48]);
+  const proof=row.measurement_contracts?.[key];
+  if (scale && (!proof || proof.min!==(type===40?-128:-32768) || proof.max!==-proof.min-1 ||
+      proof.cluster!==513 || proof.endpoint!==1 || !proof.sha256 ||
+      !isDeepStrictEqual(proof.message_types,["attributeReport","readResponse"]))) return;
+  const required=mode?Array.from({length:256},(_,i)=>i):running?
+    [0,1,2,4,5,6,8,9,10,12,14,15,22,33,34,65,66,97,32768,32769,65535]:
+    type===40?[-128,-125,0,127]:[-32768,-27316,-27315,-27314,-125,0,400,2153,3500,32767];
+  const seen=new Set();
+  const modes={0:"off",1:"auto",3:"cool",4:"heat",5:"emergency_heating",6:"precooling",7:"fan_only",8:"dry",9:"sleep"};
+  const states={0:"idle",1:"heat",2:"cool",4:"fan_only",5:"heat",6:"cool",8:"heat",9:"heat",
+    10:"cool",12:"cool",14:"cool",15:"cool",22:"cool",33:"heat",34:"cool",65:"heat",66:"cool",32768:"idle",32769:"heat"};
+  for (const t of cases) {
+    const raw=t.input, read=t.message_type==="readResponse";
+    if (t.feature!==key || !Number.isInteger(raw) || t.endpoint!==1 || t.cluster!==513 ||
+        (!read && t.message_type!=="attributeReport") || t.data[0]!==24 ||
+        !isDeepStrictEqual(t.data.slice(2),[read?1:10,attr,0,...(read?[0]:[]),type,raw&255,...([25,41].includes(type)?[raw>>8&255]:[])])) return;
+    let expected, actual;
+    if (scale) {
+      const value=raw/scale;
+      expected=value < -273.15 ? {} : {[key]:value};
+      actual={...expected};
+      if (key in expected) {
+        if (!isDeepStrictEqual(t.property_producers?.[key],[proof.producer])) return;
+        for (const alias of aliases) actual[alias]=value;
+      }
+    } else {
+      const reference=(mode?modes:states)[raw];
+      expected=reference===undefined ? null : {[key]:reference};
+      if (mode) actual=[0,1,4].includes(raw)?{system_mode:modes[raw]}:{};
+      else {
+        // ZCL 0x0029 is a bitmap, not an enum. 0x000c is second-stage
+        // heat plus fan; keep the reference's 'cool' in the strict report.
+        if ([0,32768].includes(raw)) actual={heating:false,running_state:"idle"};
+        else if ([1,5,8,9,12,33,65,32769].includes(raw)) actual={heating:true,running_state:"heat"};
+        else actual={};
+      }
+      if (!expected && !t.reason?.startsWith("Key '"+raw+"' not found in:")) return;
+    }
+    const status=expected===null?"unverified":isDeepStrictEqual(expected,actual)?"matched":"different";
+    if (t.status!==status || !isDeepStrictEqual(t.actual,actual) || !isDeepStrictEqual(t.expected,expected)) return;
+    seen.add(t.message_type+"/"+raw);
+  }
+  if (required.every(raw=>["readResponse","attributeReport"].every(msg=>seen.has(msg+"/"+raw))))
+    return {attribute:attr,samples:seen.size,wire_values:scale?proof.max-proof.min+1:required.length,
+      scope:scale?"canonical_and_legacy_mqtt":mode?"heating_modes_only":"heating_stage_bitmap"};
+}
+
+// STATE is mandatory. An additional GET must be demonstrated on the same
+// endpoint and must not change range, units, write access or STATE decoding.
+export function batteryAccessExtension(row,coverage) {
+  const e=row.exposes, g=row.battery_get_validation;
+  if (!e || !g?.verified || e.missing.length || e.different.length!==1 ||
+      e.matching.length+1!==e.total || g.endpoint!==1 || g.cluster!==1 ||
+      !isDeepStrictEqual(g.wire,[0,7,0,33,0])) return false;
+  const {expected,actual,id}=e.different[0];
+  const state=coverage.find(c=>c.id===id)?.directions.state;
+  return id==='[null,"battery"]' && expected.mqtt_property==="battery" && expected.access===1 &&
+    expected.type==="numeric" && expected.unit==="%" && expected.value_min===0 && expected.value_max===100 &&
+    isDeepStrictEqual(actual,{...expected,access:5}) && state?.status==="verified" && state.zcl_battery_verified===true;
 }

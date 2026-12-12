@@ -440,7 +440,11 @@ impl Action {
                 }
                 match header.command {
                     0x01 | 0x05 => {
-                        let direction = if *payload.first()? == 1 { "down" } else { "up" };
+                        let direction = match payload {
+                            [0, _, ..] => "up",
+                            [1, _, ..] => "down",
+                            _ => return None,
+                        };
                         Some(format!("brightness_move_{direction}"))
                     }
                     0x03 | 0x07 => Some("brightness_stop".to_owned()),
@@ -580,6 +584,18 @@ impl Feature {
         if let Source::Tuya { conv: Conv::Number { divisor, invalid }, .. } = self.source {
             return (invalid != Some(raw)).then(|| json!(raw as f64 / divisor));
         }
+        // SONOFF reports the external reading in hundredths but publishes
+        // tenths. Duration reports retain the full fraction of a minute.
+        if let Source::Attr { cluster: 0xfc11, attr, conv: Conv::Number { divisor, invalid }, .. } = self.source {
+            if invalid == Some(raw) { return None; }
+            match attr {
+                0x600d if self.key == "external_temperature_input" && divisor == 100.0 =>
+                    return Some(json!((raw + 5).div_euclid(10) as f64 / 10.0)),
+                0x6015 if self.key == "temporary_mode_duration" && divisor == 60.0 =>
+                    return Some(json!(raw as f64 / divisor)),
+                _ => {}
+            }
+        }
         self.source.conv()?.decode_int(raw)
     }
 
@@ -652,7 +668,16 @@ impl Feature {
                     bail!("{}: expected a number", self.label);
                 };
                 let (min, max) = self.range(device);
-                if let Some(step) = step {
+                // LocalTemperatureCalibration is a signed count of tenths. Preserve
+                // both legacy even tenths and the half-step-offset TRVZB grid.
+                if matches!(self.source, Source::Attr { cluster: 0x0201, attr: 0x0010, .. })
+                    && device.model.as_deref() == Some("TRVZB")
+                {
+                    if min.is_some_and(|m| v < m) || max.is_some_and(|m| v > m) {
+                        bail!("Thermostat calibration out of range");
+                    }
+                    v = (v * 10.0).round() / 10.0;
+                } else if let Some(step) = step {
                     // A Tuya setting can start between steps and still allow its exact maximum.
                     let tuya = matches!(self.source, Source::Tuya { .. });
                     let at_limit = tuya && [min, max].into_iter().flatten().any(|limit| (v - limit).abs() < 1e-9);
@@ -726,7 +751,7 @@ pub enum TimeBase {
     Unix1970,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Definition {
     pub fingerprint: &'static [Fingerprint],
     /// As in Zigbee2MQTT
@@ -909,6 +934,8 @@ mod tests {
         assert_eq!(Action::Toggle.decode(cluster::ON_OFF, &header(0x02), &[]).as_deref(), Some("toggle"));
         assert_eq!(Action::Toggle.decode(cluster::ON_OFF, &header(0x01), &[]), None);
         let mv = Action::BrightnessMove;
+        assert_eq!(mv.decode(cluster::LEVEL, &header(0x01), &[0]), None);
+        assert_eq!(mv.decode(cluster::LEVEL, &header(0x05), &[2, 0x40]), None);
         assert_eq!(mv.decode(cluster::LEVEL, &header(0x05), &[0x01, 0x40]).as_deref(), Some("brightness_move_down"));
         assert_eq!(mv.decode(cluster::LEVEL, &header(0x01), &[0x00, 0x40]).as_deref(), Some("brightness_move_up"));
         assert_eq!(mv.decode(cluster::LEVEL, &header(0x07), &[]).as_deref(), Some("brightness_stop"));

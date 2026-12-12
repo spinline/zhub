@@ -39,7 +39,7 @@ const ON_OFF_BOOL: Conv = Conv::Bool { on: 1, off: 0 };
 
 // ---- SNZB-02P: temperature and humidity sensor ----
 
-/// Original compiled definition for parity tests with the bundled profile.
+/// Original compiled definition for parity tests with the catalog profile.
 #[cfg(test)]
 pub(super) static SNZB_02P: Definition = Definition {
     fingerprint: &[Fingerprint::Model("SNZB-02P")],
@@ -75,7 +75,7 @@ pub(super) static SNZB_02P: Definition = Definition {
 
 // ---- SNZB-02D: temperature and humidity sensor with screen ----
 
-/// Original compiled definition for parity tests with the bundled profile.
+/// Original compiled definition for parity tests with the catalog profile.
 #[cfg(test)]
 pub(super) static SNZB_02D: Definition = Definition {
     fingerprint: &[Fingerprint::Model("SNZB-02D")],
@@ -442,6 +442,33 @@ mod tests {
     }
 
     #[test]
+    fn valve_firmware_gate_is_per_device_and_calibration_preserves_tenths() {
+        let mut device = trvzb();
+        for (version, available) in [("1.3.9", false), ("1.4.0", true), ("1.4.9", true), ("?", false)] {
+            device.firmware = Some(version.into());
+            let definition = definition(&device).unwrap();
+            let orientation = definition.features.iter().find(|f| f.key == "screen_orientation");
+            assert_eq!(orientation.is_some(), available);
+            if let Some(f) = orientation {
+                let Source::Attr { cluster: 0xfc11, attr: 0x21, ref conv, .. } = f.source else { panic!() };
+                for (label, raw) in [("standard", 2), ("flipped", 0)] {
+                    assert_eq!(conv.encode(&json!(label)).unwrap(), raw);
+                    assert_eq!(conv.decode_int(raw), Some(json!(label)));
+                }
+                assert!(conv.decode_int(1).is_none());
+            }
+            let calibration = definition.features.iter().find(|f| f.key == "temperature_calibration").unwrap();
+            for value in [-12.7, -0.1, 0.0, 0.2, 12.7] {
+                assert_eq!(calibration.validate(&device, json!(value)).unwrap().as_f64(), Some(value));
+            }
+            assert_eq!(calibration.validate(&device, json!(0.35)).unwrap(), json!(0.4));
+            for value in [-12.8, 12.8] {
+                assert!(calibration.validate(&device, json!(value)).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn trvzb_system_mode_maps_heat_to_four() {
         let definition = definition(&trvzb()).unwrap();
         let mode = definition.features.iter().find(|f| f.key == "system_mode").unwrap();
@@ -465,6 +492,10 @@ mod tests {
         let duration = definition.features.iter().find(|f| f.key == "temporary_mode_duration").unwrap();
         let Source::Attr { ref conv, .. } = duration.source else { panic!() };
         assert_eq!(conv.decode_int(1800), Some(json!(30.0)));
+        assert_eq!(duration.decode_int(97), Some(json!(97.0 / 60.0)));
+        let external = definition.features.iter().find(|f| f.key == "external_temperature_input").unwrap();
+        assert_eq!(external.decode_int(2153), Some(json!(21.5)));
+        assert_eq!(external.decode_int(-125), Some(json!(-1.2)));
         assert_eq!(conv.encode(&json!(90)).unwrap(), 5400);
     }
 }

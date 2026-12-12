@@ -798,6 +798,13 @@ function control(ieee, f) {
   };
   const row = (widget) => el("div", { className: "ctl" }, title, widget, desc, note);
 
+  if (f.key === "effect_color" && f.kind.type === "color") {
+    const input = el("input", { type: "color", value: "#ffffff", title: f.label });
+    const apply = el("button", { textContent: "Apply" });
+    apply.onclick = () => run(setValue(ieee, f.key, input.value));
+    return { node: row(el("div", { className: "row" }, input, apply)), update: setTitle };
+  }
+
   // Commands (identify, effects): sent, never read back
   if (f.access === "write" && f.kind.type === "enum") {
     if (f.kind.values.length === 1) {
@@ -1337,6 +1344,14 @@ function exposesTab(d) {
   const node = el("div");
   for (const [place, title] of sections) {
     const features = d.features.filter(f => f.place === place);
+    if (place === "config" && d.features.some(f => f.key === "effect") &&
+        d.endpoints.some(ep => ep.in_clusters.includes(0xfc03))) {
+      features.push({ key: "effect_speed", label: "Effect speed", access: "read_write",
+        description: "Animation speed of the active effect, from 0 to 1.",
+        kind: { type: "numeric", min: 0, max: 1, step: 0.01 } },
+        { key: "effect_color", label: "Effect color", access: "write",
+          description: "Base color of the active effect, where supported.", kind: { type: "color" } });
+    }
     if (!features.length) continue;
     node.append(el("h3", { textContent: title }));
     for (const f of features) {

@@ -41,7 +41,7 @@ Pair devices, create scenes and manage your mesh from a web browser. Zhub runs t
 
 ## Device support
 
-The [catalog snapshot](https://github.com/spinline/zhub/wiki/Supported-devices) lists **2,351 profiles**. Check the Zigbee model and manufacturer together. Installed coverage depends on your catalog version. Built-in SONOFF and Philips definitions also work on a fresh offline installation.
+Find your device in the [catalog snapshot](https://github.com/spinline/zhub/wiki/Supported-devices). Check the Zigbee model and manufacturer together. Installed coverage depends on your catalog version. For a fresh offline installation, import the catalog in **Settings → Device catalog**.
 
 The compiler translates supported Zigbee2MQTT definitions during development. Zhub needs no Node.js or Python on the gateway. [Catalog releases](https://github.com/spinline/zhub/releases?q=catalog) include simulation reports. A matching profile alone does not establish physical device verification.
 

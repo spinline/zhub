@@ -1,7 +1,7 @@
 {
   "version": 1,
   "upstream": "0d298966f58bc0701657e3b369582c948f9ea6f3",
-  "count": 2142,
+  "count": 2151,
   "profiles": {
     "[\"00500c35\",null]": "7b68c64e6c1697f79c934568936afa456a435940973fb210dd66bbd9edf2452e",
     "[\"00A\",null]": "660d209f7de98ed7acb89f451ed043e1f3c016a8df582152a6b017408b38fb2f",
@@ -2144,6 +2144,15 @@
     "[\"vivi ZLight\",null]": "84f29f66087d233339d55cc4c4debfb1dc8df759cb2e70bfed842dab9248a8b5",
     "[\"zbt-dimlight-gls0006\",null]": "46427489da889033f0f01b004c905eb5d422175dd84ff2e33376c2323e11f089",
     "[\"zhaRGBW\",null]": "836311e00b2d8f42ee368eb70ff2f16f552ae4bf4209ecd0f527e82cfbae91c5",
-    "[\"zhaTunW\",null]": "cd6518c2b976acbfb5a3701624e03078a220b7fa4ecd3a10774e7982a3cd5aed"
+    "[\"zhaTunW\",null]": "cd6518c2b976acbfb5a3701624e03078a220b7fa4ecd3a10774e7982a3cd5aed",
+    "[\"9290030171\",null]": "3afcd153d6aafbd6a7c9bd4c282a2828b4fdd7552ed66e43620e92179318cfc5",
+    "[\"LTA005\",null]": "a792db5a74cd6914bef23e6ee22d72d485650cd0a5cb3198bbd5ca1833d0134e",
+    "[\"LTA009\",null]": "c64f1a8819936553fd5957edc870c0c5f96e60ff9f1cdc63f5ea44b615a15071",
+    "[\"LWA017\",null]": "8ef6ea9995cfaf49d0c299b055ca44c93aa83f34577bd8289aab3395a1a6581d",
+    "[\"RDM001\",null]": "3d3886c9f4d39b8c215c6a54037d2c234a1e22144466f2c4d9ab238be0ea5109",
+    "[\"RDM004\",null]": "bb8aa8ae774586a5957c4f42a1bcdac9659fa91ff698f2360625a1239122e31a",
+    "[\"SNZB-02D\",null]": "ae0d854949b751dc0878c55838ada84273838a6271604c39555c27f8b4f49e2c",
+    "[\"SNZB-02P\",null]": "f45cb7d0b21bc9213030c23657dac7d65256c001b13666a88da400e67fa0d60b",
+    "[\"TRVZB\",null]": "4dbf5ff523227672ae5f6e7aa2cdb753c687547c4f57370c100271ed38491ce1"
   }
 }

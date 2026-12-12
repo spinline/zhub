@@ -22,7 +22,7 @@ Use the official release URL. Checksums detect damaged downloads. They do not au
 
 ## Install or upgrade
 
-Back up your network via **Settings → Backup & Restore** and save your TOML separately. Finish active OTA transfers. Review local service overrides before upgrading. Run **one** command as root from the extracted folder.
+For existing SONOFF and Hue installations, [check the device catalog before upgrading](catalog.md#sonoff-and-philips-profiles). Back up your network via **Settings → Backup & Restore** and save your TOML separately. Finish active OTA transfers. Review local service overrides before upgrading. Run **one** command as root from the extracted folder.
 
 | Host | Command |
 |---|---|

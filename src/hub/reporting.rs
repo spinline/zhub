@@ -5,6 +5,21 @@ pub(super) const REPORTING_WRITE_PREFIX: &str = "reporting:";
 pub(super) const REPORTING_READ_PREFIX: &str = "reporting_read:";
 const POLL_OPTION: &str = "measurement_poll_interval";
 
+// Both first interview and Restore defaults (when there is no captured
+// device configuration) must use the same vendor-specific intervals.
+pub(super) fn commissioning_default(
+    device: &Device, cluster: u16, attr: u16, report: devices::Report,
+) -> devices::Report {
+    match (device.model.as_deref(), cluster, attr) {
+        (Some("SNZB-02D" | "SNZB-02P"), 1, 33) => devices::Report { min: 3600, max: 65000, change: 10 },
+        (Some("SNZB-02D" | "SNZB-02P"), 0x0402 | 0x0405, 0) => devices::Report { min: 10, max: 3600, change: 100 },
+        (Some("RDM001" | "RDM004" | "9290030171"), 1, 33) => devices::Report { min: 3600, max: 65000, change: 0 },
+        (Some("TRVZB"), 0x0201, 0) => devices::Report { min: 0, ..report },
+        (Some("TRVZB"), 0x0201, 28) => devices::Report { min: 10, ..report },
+        _ => report,
+    }
+}
+
 fn can_poll_measurements(device: &Device) -> bool {
     device.model.as_deref() == Some("TS011F")
         && device
@@ -384,11 +399,13 @@ impl Hub {
             ty,
             ref conv,
             report: Some(defaults),
+            attr,
             ..
         } = feature.source
         else {
             unreachable!()
         };
+        let defaults = commissioning_default(&device, cluster, attr, defaults);
         let initial = device.initial_reporting.get(feature.key.as_str()).copied();
         let config = match request.configuration.or(initial) {
             Some(configuration) => configuration,

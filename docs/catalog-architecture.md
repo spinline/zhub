@@ -378,3 +378,17 @@ node tools/z2m-compiler/parity.mjs catalog-artifacts/device-catalog.zpc \
   /path/to/zigbee-herdsman-converters /tmp/zhub-parity-changes \
   --vendor Tuya --changed-from-report catalog-artifacts/report.json
 ```
+
+## Vendor adapters and Rust test data
+
+The compiler reads Hue light limits, wall switch fingerprints, SONOFF thermostat
+capabilities and custom ZCL attributes from the pinned TypeScript source.
+The native Hue adapter retains the original UI and wire behavior for LWA017,
+LTA009 and LTA005. Changes to reviewed JavaScript hooks require a new review.
+The compiler reports unsupported behavior separately from catalog inclusion.
+
+Standalone Rust tests read a small generated ZPC sample from
+`tests/fixtures/automatic.zpc`. Neither release compilation nor the gateway
+reads this sample. CI compares it to the new compiler output. After reviewing
+upstream changes and the regression report, regenerate it with
+`node tools/z2m-compiler/test-fixture.mjs catalog-artifacts --write`.

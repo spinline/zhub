@@ -670,6 +670,18 @@ pub(crate) fn as_light_command(key: &str, value: &serde_json::Value) -> Option<s
 }
 
 async fn set(State(hub): State<Arc<Hub>>, Path(ieee): Path<String>, Json(body): Json<SetBody>) -> ApiResult {
+    if matches!(body.key.as_str(), "effect_speed" | "effect_color") {
+        let valid = match body.key.as_str() {
+            "effect_speed" => body.value.as_f64().is_some_and(|v| (0.0..=1.0).contains(&v)),
+            _ => body.value.as_str().is_some_and(|v| crate::light_color::hex_rgb(v).is_ok()),
+        };
+        if !valid || !hub.device_view(&ieee).is_some_and(|d| crate::devices::philips::can_use_native_light(&d.device)) {
+            return Err(anyhow::anyhow!("Invalid or unsupported Hue effect parameter").into());
+        }
+        let command = serde_json::Map::from_iter([(body.key, body.value)]);
+        crate::mqtt::apply_to(&hub, crate::mqtt::ControlTarget::Device(&ieee), command).await?;
+        return Ok(Json(json!({ "ok": true, "pending": false })));
+    }
     let light = hub.device_view(&ieee).is_some_and(|d| d.features.iter().any(|f| f.key == "on"));
     if light && let Some(command) = as_light_command(&body.key, &body.value) {
         crate::mqtt::apply_to(&hub, crate::mqtt::ControlTarget::Device(&ieee), command).await?;

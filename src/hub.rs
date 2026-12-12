@@ -129,6 +129,8 @@ pub enum Event {
         action: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         action_group: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        action_rate: Option<Option<u8>>,
     },
 }
 
@@ -163,8 +165,32 @@ pub struct DeviceView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum PendingKey {
     Zdo { cluster: u16, tsn: u8 },
-    Zcl { nwk: u16, seq: u8 },
+    Zcl { nwk: u16, seq: u8, ep: u8, cluster: u16 },
     OtaVersion { ieee: [u8; 8], ep: u8 },
+}
+
+struct PendingReply {
+    sender: oneshot::Sender<Vec<u8>>,
+    request: Option<zcl::Header>,
+}
+
+// A report uses the device's own sequence counter. It can collide with an
+// outstanding write, and must never consume its reply channel.
+fn answers_zcl(request: zcl::Header, response: zcl::Header, body: &[u8]) -> bool {
+    use zcl::cmd::*;
+    if !response.server_to_client() || response.seq != request.seq ||
+        response.manufacturer != request.manufacturer || response.frame_control & 3 > 1 {
+        return false;
+    }
+    if !response.cluster_specific() && response.command == DEFAULT_RSP {
+        return body.len() == 2 && body[0] == request.command;
+    }
+    if request.cluster_specific() || response.cluster_specific() {
+        return request.cluster_specific() && response.cluster_specific() && request.command == response.command;
+    }
+    matches!((request.command, response.command),
+        (READ_ATTRIBUTES, READ_ATTRIBUTES_RSP) | (WRITE_ATTRIBUTES, WRITE_ATTRIBUTES_RSP) |
+        (CONFIGURE_REPORTING, CONFIGURE_REPORTING_RSP) | (READ_REPORTING, READ_REPORTING_RSP))
 }
 
 #[cfg(test)]
@@ -192,7 +218,7 @@ pub struct Hub {
     deferred_network_save: AtomicBool,
     dirty: Notify,
     reporting_write: tokio::sync::Mutex<()>,
-    pending: Mutex<HashMap<PendingKey, oneshot::Sender<Vec<u8>>>>,
+    pending: Mutex<HashMap<PendingKey, PendingReply>>,
     seq: AtomicU8,
     events: broadcast::Sender<Event>,
     permit_until: Mutex<Option<Instant>>,
@@ -516,6 +542,14 @@ fn interview_attributes(device: &Device, features: &[Feature], factor_reads: &At
             && !reporting::uses_polling(device, cluster)
         {
             let saved = device.reporting.get(feature.key.as_str());
+            // Apply vendor defaults only at commissioning. Re-interviews keep
+            // explicit user overrides and the existing reporting configuration.
+            let saved = saved.or_else(|| match device.model.as_deref() {
+                Some("SNZB-02D" | "SNZB-02P" | "TRVZB" | "RDM001" | "RDM004" | "9290030171") =>
+                    device.active_reporting.get(feature.key.as_str()),
+                _ => None,
+            });
+            let report = reporting::commissioning_default(device, cluster, attr, report);
             let Some(change) = saved.map(|r| r.reportable_change).or_else(||
                 devices::meter::report_change(device, endpoint, cluster, ty, conv, report.change)
             ) else { continue; };
@@ -624,6 +658,23 @@ fn apply_ias_notification(device: &mut Device, endpoint: u8, payload: &[u8]) {
     apply_zcl_records_from(device, Some(endpoint), cluster::IAS_ZONE, None, &[record], true);
 }
 
+fn valve_reading(feature: &Feature, attribute: u16, raw: i64) -> Option<Json> {
+    match attribute {
+        0 | 0x12 if raw < -27315 => None,
+        // ZCL RunningState: heat stages 1/2 are bits 0/3, cooling is 1/4.
+        // Bit 15 occurs on devices reporting the vendor idle/heat variants.
+        0x29 if feature.key == "heating" => {
+            let heating = raw & 0x09 != 0;
+            let fan = raw & 0x64;
+            if raw & !0x806d != 0 || fan.count_ones() > 1 || (!heating && fan != 0) {
+                return None;
+            }
+            Some(Json::Bool(heating))
+        }
+        _ => feature.decode_int(raw),
+    }
+}
+
 fn apply_zcl_records_from(device: &mut Device, endpoint: Option<u8>, cluster_id: u16, manufacturer: Option<u16>,
     records: &[zcl::AttributeRecord], ias_notification: bool) {
     if cluster_id == cluster::BASIC {
@@ -717,6 +768,11 @@ fn apply_zcl_records_from(device: &mut Device, endpoint: Option<u8>, cluster_id:
                     _ if cluster_id == cluster::COLOR && manufacturer.is_none()
                         && matches!(record.id, 7 | 0x400b | 0x400c)
                         && !crate::light_color::valid_reported_color_temp(raw) => None,
+                    // A heating-only valve cannot report cooling or fan-only
+                    // operation. Do not overwrite its previous state with idle.
+                    _ if cluster_id == cluster::THERMOSTAT && manufacturer.is_none()
+                        && device.model.as_deref() == Some("TRVZB") =>
+                        valve_reading(feature, record.id, raw),
                     _ => feature.decode_int(raw),
                 }),
                 None => None,
@@ -829,13 +885,20 @@ fn tuya_feature_write(device: &Device, feature: &Feature, value: Json) -> Result
     Ok((tuya_datapoint(dp, dp_type, feature.encode(&value)?)?, value))
 }
 
-/// Prepare the exact foundation write used by both immediate and queued writes.
-fn decode_action(device: &Device, endpoint: u8, cluster: u16, header: &zcl::Header, payload: &[u8], group: Option<u16>) -> Option<(devices::Shared<str>, String, Option<u16>)> {
+// A missing rate and a Move command using the default rate have distinct MQTT representations.
+fn decode_action(device: &Device, endpoint: u8, cluster: u16, header: &zcl::Header, payload: &[u8], group: Option<u16>) -> Option<(devices::Shared<str>, String, Option<u16>, Option<Option<u8>>)> {
     devices::features(device).into_iter().find_map(|feature| match feature.source {
         Source::Actions(actions) => actions.iter().find_map(|action| action.decode(cluster, header, payload))
-            .map(|name| (feature.key, name, None)),
+            .map(|name| {
+                let action_group = group.filter(|&id| id != 0 && matches!(cluster, cluster::ON_OFF | cluster::LEVEL));
+                let rate = if cluster == cluster::LEVEL && matches!(header.command, 1 | 5) {
+                    // 0xff requests the device default, represented as null by herdsman.
+                    payload.get(1).map(|&rate| (rate != 0xff).then_some(rate))
+                } else { None };
+                (feature.key, name, action_group, rate)
+            }),
         Source::RemoteOnOff(remote) => remote.decode(endpoint, cluster, header)
-            .map(|name| (feature.key, name, group.filter(|&id| id != 0))),
+            .map(|name| (feature.key, name, group.filter(|&id| id != 0), None)),
         _ => None,
     })
 }
@@ -1879,7 +1942,17 @@ impl Hub {
 
     fn complete(&self, key: PendingKey, payload: Vec<u8>) {
         if let Some(waiter) = self.pending.lock().unwrap().remove(&key) {
-            let _ = waiter.send(payload);
+            let _ = waiter.sender.send(payload);
+        }
+    }
+
+    fn complete_zcl(&self, nwk: u16, ep: u8, cluster: u16, header: zcl::Header, body: &[u8], data: &[u8]) {
+        let key = PendingKey::Zcl { nwk, ep, cluster, seq: header.seq };
+        let mut pending = self.pending.lock().unwrap();
+        if let std::collections::hash_map::Entry::Occupied(entry) = pending.entry(key)
+            && entry.get().request.is_some_and(|request| answers_zcl(request, header, body))
+        {
+            let _ = entry.remove().sender.send(data.to_vec());
         }
     }
 
@@ -1984,13 +2057,9 @@ impl Hub {
                 }
                 _ => {}
             }
-            self.complete(
-                PendingKey::Zcl {
-                    nwk: source,
-                    seq: header.seq,
-                },
-                data.to_vec(),
-            );
+            if header.command != zcl::cmd::REPORT_ATTRIBUTES && dst_ep == HUB_ENDPOINT {
+                self.complete_zcl(source, src_ep, cluster_id, header, payload, data);
+            }
             return;
         }
 
@@ -2005,14 +2074,8 @@ impl Hub {
 
         // A cluster-specific response (e.g. Add Group Response) answers a request of ours;
         // a frame nobody waits for passes through unchanged
-        if header.server_to_client() {
-            self.complete(
-                PendingKey::Zcl {
-                    nwk: source,
-                    seq: header.seq,
-                },
-                data.to_vec(),
-            );
+        if header.server_to_client() && dst_ep == HUB_ENDPOINT {
+            self.complete_zcl(source, src_ep, cluster_id, header, payload, data);
         }
 
         if cluster_id == cluster::THERMOSTAT
@@ -2096,7 +2159,7 @@ impl Hub {
         let Some(device) = self.device(ieee) else {
             return false;
         };
-        let Some((key, name, action_group)) = decode_action(&device, endpoint, cluster_id, header, payload, group) else {
+        let Some((key, name, action_group, action_rate)) = decode_action(&device, endpoint, cluster_id, header, payload, group) else {
             return false;
         };
         // Repeat suppression is endpoint-local, as separate buttons can use the same sequence.
@@ -2115,6 +2178,7 @@ impl Hub {
                 key: key.to_string(),
                 action: name,
                 action_group,
+                action_rate,
             });
         }
         true
@@ -2203,7 +2267,7 @@ impl Hub {
                         != Some((ep, tuya::CLUSTER, header.seq))
                 {
                     let _ = self.events.send(Event::Action {
-                        ieee:ieee.to_owned(), name, key:"action".into(), action, action_group:None,
+                        ieee:ieee.to_owned(), name, key:"action".into(), action, action_group:None, action_rate:None,
                     });
                 }
             }
@@ -2356,12 +2420,16 @@ impl Hub {
         let (tx, rx) = oneshot::channel();
         {
             let mut pending = self.pending.lock().unwrap();
-            if matches!(key, PendingKey::OtaVersion { .. })
-                && pending.get(&key).is_some_and(|waiter| !waiter.is_closed())
-            {
-                bail!("A firmware version read is already in progress");
+            if pending.get(&key).is_some_and(|waiter| !waiter.sender.is_closed()) {
+                if matches!(key, PendingKey::OtaVersion { .. }) {
+                    bail!("A firmware version read is already in progress");
+                }
+                bail!("Zigbee request sequence already in use");
             }
-            pending.insert(key, tx);
+            let request = if matches!(key, PendingKey::Zcl { .. }) {
+                Some(zcl::Header::parse(&data).context("invalid outgoing ZCL header")?.0)
+            } else { None };
+            pending.insert(key, PendingReply { sender: tx, request });
         }
         if let Err(e) = self.send(nwk, profile, cluster_id, src_ep, dst_ep, data, true) {
             self.pending.lock().unwrap().remove(&key);
@@ -2453,7 +2521,7 @@ impl Hub {
             let (header, body) = zcl::Header::parse(&reply).unwrap();
             return Ok((header, body.to_vec()));
         }
-        let key = PendingKey::Zcl { nwk, seq };
+        let key = PendingKey::Zcl { nwk, seq, ep, cluster: cluster_id };
         let response = self
             .request(key, nwk, HA_PROFILE, cluster_id, HUB_ENDPOINT, ep, frame, wait)
             .await?;
@@ -4019,6 +4087,26 @@ mod tests {
     use crate::store::Endpoint;
 
     #[test]
+    fn unrelated_zcl_reports_cannot_complete_a_pending_write() {
+        use zcl::cmd::*;
+        let request = zcl::Header { frame_control: 0, manufacturer: None, seq: 42, command: WRITE_ATTRIBUTES };
+        let reply = zcl::Header { frame_control: zcl::FC_SERVER_TO_CLIENT, command: WRITE_ATTRIBUTES_RSP, ..request };
+        let report = zcl::Header { command: REPORT_ATTRIBUTES, ..reply };
+        assert!(!answers_zcl(request, report, &[0, 0, 0x29, 0x66, 8]));
+        assert!(!answers_zcl(request, zcl::Header { command: READ_ATTRIBUTES_RSP, ..reply }, &[0]));
+        assert!(!answers_zcl(request, zcl::Header { seq: 43, ..reply }, &[0]));
+        assert!(!answers_zcl(request, zcl::Header { manufacturer: Some(4107), ..reply }, &[0]));
+        assert!(answers_zcl(request, reply, &[0]));
+        assert!(answers_zcl(request, reply, &[0x86, 14, 96]));
+        let default = zcl::Header { command: DEFAULT_RSP, ..reply };
+        assert!(!answers_zcl(request, default, &[READ_ATTRIBUTES, 0]));
+        assert!(answers_zcl(request, default, &[WRITE_ATTRIBUTES, 0x86]));
+        let scene = zcl::Header { frame_control: 1, command: 4, ..request };
+        assert!(!answers_zcl(scene, reply, &[0]));
+        assert!(answers_zcl(scene, zcl::Header { frame_control: 9, ..reply }, &[0]));
+    }
+
+    #[test]
     #[ignore = "run via the Zigbee2MQTT differential test harness"]
     fn catalog_differential_fixtures() -> Result<()> {
         #[derive(serde::Deserialize)]
@@ -4049,6 +4137,7 @@ mod tests {
                 .unwrap_or_else(|| Device::new("00:12:4b:00:00:00:00:01".into(), 1));
             device.model = Some(fixture.model);
             device.manufacturer = fixture.manufacturer;
+            if fixture.firmware.is_some() { device.firmware = fixture.firmware; }
             if let Some(topology) = fixture.topology { device.endpoints = topology; }
             if let Some(sync) = fixture.color_sync {
                 device.options.insert("color_sync".into(),json!(sync));
@@ -4069,7 +4158,6 @@ mod tests {
             let mut action = None;
             if fixture.cluster == tuya::CLUSTER && header.command == tuya::cmd::MCU_VERSION_RESPONSE {
                 device.application_version = fixture.application_version;
-                device.firmware = fixture.firmware;
                 apply_tuya_firmware_response(&mut device, fixture.endpoint.unwrap_or(1), body);
                 results.push(json!({"firmware":device.firmware}));
                 continue;
@@ -4079,13 +4167,19 @@ mod tests {
                 apply_zcl_records(&mut device, Some(fixture.endpoint.unwrap_or(1)), fixture.cluster, header.manufacturer, &zcl::parse_report(body));
             } else if header.command == zcl::cmd::READ_ATTRIBUTES_RSP && !header.cluster_specific() {
                 apply_zcl_records(&mut device, Some(fixture.endpoint.unwrap_or(1)), fixture.cluster, header.manufacturer, &zcl::parse_read_response(body));
+            } else if fixture.cluster == cluster::THERMOSTAT && header.cluster_specific() &&
+                header.server_to_client() && header.command == crate::thermostat::GET_WEEKLY_SCHEDULE_RSP {
+                let (days, day) = crate::thermostat::parse_get_rsp(body).context("invalid schedule response")?;
+                let merged = crate::thermostat::merge(device.state.get("weekly_schedule"), &days, &day);
+                device.state.insert("weekly_schedule".into(), merged);
             } else if fixture.cluster == cluster::IAS_ZONE && header.cluster_specific() && header.server_to_client() && header.command == 0 {
                 apply_ias_notification(&mut device, fixture.endpoint.unwrap_or(1), body);
             } else if header.cluster_specific() {
-                let (_, action, action_group) = decode_action(&device, fixture.endpoint.unwrap_or(1), fixture.cluster, &header, body, fixture.group)
+                let (_, action, action_group, action_rate) = decode_action(&device, fixture.endpoint.unwrap_or(1), fixture.cluster, &header, body, fixture.group)
                     .with_context(|| format!("unknown remote command: {}", fixture.name))?;
                 let mut result = json!({"action": action});
                 if let Some(group) = action_group { result["action_group"] = json!(group); }
+                if let Some(rate) = action_rate { result["action_rate"] = json!(rate); }
                 results.push(result);
                 continue;
             } else {
@@ -4457,6 +4551,19 @@ mod tests {
                                 }
                                 continue;
                             }
+                            Source::ThermostatSchedule => {
+                                let Kind::WeeklySchedule { min, max, step, max_transitions } = feature.kind else {
+                                    bail!("expected weekly schedule");
+                                };
+                                let limits = crate::thermostat::Limits { min, max, step, max_transitions: max_transitions.into() };
+                                let week = crate::thermostat::parse_week(&value, limits)?;
+                                let ep = device.endpoint_with(cluster::THERMOSTAT).context("missing thermostat")?;
+                                for payload in crate::thermostat::set_payloads(&week) {
+                                    frames.push(json!({"endpoint":ep,"frame_type":1,"cluster":cluster::THERMOSTAT,
+                                        "command":crate::thermostat::SET_WEEKLY_SCHEDULE,"manufacturer":null,"payload":payload}));
+                                }
+                                continue;
+                            }
                             _ => bail!("unsupported outbound fixture feature"),
                         };
                         frames.push(json!({"endpoint":ep,"frame_type":frame_type,"cluster":frame.cluster,"command":frame.command,
@@ -4619,6 +4726,76 @@ mod tests {
         assert_eq!(device.state["countdown"], json!(60.0));
         apply_zcl_records(&mut device, None, cluster::ON_OFF, None, &[record(0x4001, Value::Uint(0))]);
         assert_eq!(device.state["countdown"], json!(0.0));
+    }
+
+    #[test]
+    fn reporting_defaults_preserve_device_and_user_settings() {
+        let mut device = device_with(&[1, 0x0402, 0x0405]);
+        device.model = Some("SNZB-02P".into());
+        let features = devices::features(&device);
+        let intervals = |device: &Device| {
+            let (_, reports) = interview_attributes(device, &features, &AttributeReads::new());
+            let value = &reports[&(11, 0x0402, None)][0].1;
+            (value.min_interval, value.max_interval, value.reportable_change)
+        };
+        assert_eq!(intervals(&device), (10,3600,100));
+        let current = reporting::ReportingIntervals {
+            minimum_report_interval:30, maximum_report_interval:1800, reportable_change:20,
+        };
+        device.active_reporting.insert("temperature".into(), current);
+        assert_eq!(intervals(&device), (30,1800,20));
+        device.reporting.insert("temperature".into(), reporting::ReportingIntervals {
+            minimum_report_interval:60, ..current
+        });
+        assert_eq!(intervals(&device), (60,1800,20));
+    }
+
+    #[test]
+    fn valve_reports_preserve_last_valid_state() {
+        let mut d = device_with(&[cluster::THERMOSTAT]);
+        d.model = Some("TRVZB".into());
+        for (raw, heat) in [(8,true),(10,true),(0xffff,true),(0,false),(4,false),(97,false),(0x8001,true)] {
+            apply_zcl_records(&mut d, Some(11), cluster::THERMOSTAT, None, &[record(41, Value::Uint(raw))]);
+            assert_eq!(d.state["heating"], json!(heat));
+        }
+        for raw in [2150,-27316,-32768] {
+            apply_zcl_records(&mut d, Some(11), cluster::THERMOSTAT, None, &[record(0, Value::Int(raw))]);
+            assert_eq!(d.state["temperature"], json!(21.5));
+        }
+    }
+
+    #[test]
+    fn hue_wall_reinterview_preserves_all_switch_modes() {
+        for model in ["RDM001", "9290030171", "RDM004"] {
+            let mut device = device_with(&[cluster::BASIC, cluster::POWER_CONFIG]);
+            device.model = Some(model.into());
+            device.endpoints[0].id = 1;
+            let features = devices::features(&device);
+            for (raw, mode) in ["single_rocker", "single_push_button", "dual_rocker", "dual_push_button"].iter().enumerate() {
+                apply_zcl_records(&mut device, Some(1), cluster::BASIC, Some(0x100b),
+                    &[record(52, Value::Uint(raw as _))]);
+                let (reads, reports) = interview_attributes(&device, &features, &AttributeReads::new());
+                assert_eq!(reads[&(1, cluster::BASIC, Some(0x100b))], [52]);
+                assert_eq!(device.state["device_mode"], json!(mode));
+                let report = &reports[&(1, cluster::POWER_CONFIG, None)][0].1;
+                assert_eq!((report.min_interval, report.max_interval, report.reportable_change), (3600,65000,0));
+            }
+        }
+    }
+
+    #[test]
+    fn trv_and_wall_reports_use_the_same_restore_and_interview_defaults() {
+        let mut device = device_with(&[cluster::THERMOSTAT, cluster::POWER_CONFIG]);
+        device.model = Some("TRVZB".into());
+        let features = devices::features(&device);
+        let (_, reports) = interview_attributes(&device, &features, &AttributeReads::new());
+        for (attr, minimum) in [(0,0),(28,10)] {
+            let defaults = devices::Report { min: 7, max: 3600, change: 0 };
+            let restored = reporting::commissioning_default(&device, cluster::THERMOSTAT, attr, defaults);
+            let report = &reports[&(11, cluster::THERMOSTAT, None)].iter()
+                .find(|(_, config)| config.attribute == attr).unwrap().1;
+            assert_eq!((restored.min, report.min_interval), (minimum, minimum));
+        }
     }
 
     #[test]

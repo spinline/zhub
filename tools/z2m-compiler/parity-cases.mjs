@@ -37,6 +37,7 @@ function attributeSamples(source) {
   const edge = 2 ** (size*8-Number(signed))-1;
   const values = type === 0x10 ? [0,1] : signed ? [-edge-1,-125,0,Math.min(2153,edge),edge] :
     [0,1,Math.min(97,edge),edge];
+  if (source.cluster===0xfc11 && source.attribute===0x21 && type===0x20) values.push(2);
   if (source.cluster===0x0405 && source.attribute===0 && type===0x21) {
     values.push(9999,10000,10001);
   }
@@ -118,11 +119,13 @@ export function tuyaRawIntegerWrites(expose, limit, multiplier=1) {
   return tuyaSteppedWrites({...expose,value_step:1/multiplier},limit);
 }
 
-export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {philipsLight, tuyaWireMultiplier, tuyaSigned8Converter, legacyIasOccupancy, hiddenTuyaFeatures=[], expandPhilips=true, ikeaRestore=false}={}) {
+export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {customClusters={},philipsLight, tuyaWireMultiplier, tuyaSigned8Converter, legacyIasOccupancy, hiddenTuyaFeatures=[], expandPhilips=true, ikeaRestore=false}={}) {
   const inbound = [], outbound = [], expandedTuya = [];
   let expandedTuyaRemaining = expandedTuyaProfileLimit;
   const {model,manufacturer,endpoints:topology} = profile;
-  const base = {model,manufacturer,topology,deviceType,catalogAudit:true,generated:true};
+  const base = {model,manufacturer,topology,deviceType,catalogAudit:true,generated:true,firmware:profile.firmware ?? undefined};
+  const mqttNames = model==="TRVZB" ? {...properties,temperature:"local_temperature",setpoint:"occupied_heating_setpoint",
+    temperature_calibration:"local_temperature_calibration",heating:"running_state"} : properties;
   const endpointMap = Object.fromEntries([...schema.features.values()].filter(f=>f.endpoint && f.endpoint_id != null)
     .map(f=>[f.endpoint,f.endpoint_id]));
   if (ikeaRestore) {
@@ -174,7 +177,7 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
   const zclSources = new Map();
   for (const converter of mapped.fromZigbee) {
     try {
-      const id = Zcl.Utils.getCluster(converter.cluster,undefined,{}).ID;
+      const id = Zcl.Utils.getCluster(converter.cluster,undefined,customClusters).ID;
       const types = zclSources.get(id) ?? new Set();
       for (const type of Array.isArray(converter.type) ? converter.type : [converter.type]) types.add(type);
       zclSources.set(id,types);
@@ -276,6 +279,43 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
 
   for (const feature of profile.features) {
     const source = feature.source;
+    if (model==="TRVZB" && feature.key==="weekly_schedule") {
+      const ep=topology.find(e=>e.in_clusters.includes(513));
+      for (const [bit,day] of ["sunday","monday","tuesday","wednesday","thursday","friday","saturday"].entries()) {
+        const key="weekly_schedule_"+day;
+        const audit_property=JSON.stringify([null,key]);
+        if (!ep || !schema.features.has(audit_property)) continue;
+        for (let count=1;count<=6;count++) {
+          const steps=[[0,400],[1,1050],[405,2200],[720,1850],[1110,2150],[1439,3500]].slice(0,count);
+          const bytes=steps.flatMap(([time,value])=>[time&255,time>>8,value&255,value>>8]);
+          pushInbound({key,audit_property},{endpoint:ep.id,cluster:513},
+            [0x19,0,0,count,1<<bit,1,...bytes],count,"commandGetWeeklyScheduleRsp","sonoff_week");
+          const two=n=>String(n).padStart(2,"0");
+          const text=steps.map(([t,v])=>two(Math.floor(t/60))+":"+two(t%60)+"/"+v/100).join(" ");
+          outbound.push({...base,endpoint:ep.id,clusters:ep.in_clusters,audit_property,light:false,
+            name:model+"/SET/"+key+"/"+count,message:{[key]:text},domain:"sonoff_week"});
+        }
+      }
+    }
+    if (source.kind==="hue_buttons" && mapped.model==="929003017102") {
+      for (const ep of topology) {
+        const send=(cluster,data,input,group)=>pushInbound(feature,{endpoint:ep.id,cluster},data,input,
+          "command","hue_wall_action",group ? {group} : {});
+        if (ep.in_clusters.includes(0xfc00)) {
+          for (const button of [1,2]) for (const type of [0,1,2,3]) {
+            send(0xfc00,[0x1d,0x0b,0x10,0,0,button,0,0,0,type,0,1,0],`button-${button}-${type}`);
+          }
+        }
+        for (const group of [0,42]) {
+          if (ep.out_clusters.includes(6)) send(6,[1,0,2],`toggle-${group}`,group);
+          if (ep.out_clusters.includes(8)) {
+            for (const cmd of [1,5]) for (const direction of [0,1]) for (let rate=0;rate<=255;rate++)
+              send(8,[1,0,cmd,direction,rate],`move-${cmd}-${direction}-${rate}-${group}`,group);
+            for (const cmd of [3,7]) send(8,[1,0,cmd],`stop-${cmd}-${group}`,group);
+          }
+        }
+      }
+    }
     if (source.kind === "remote_on_off") {
       for (const ep of topology.filter(ep=>ep.out_clusters.includes(6))) {
         for (const [command, payload] of [[0,[]],[1,[]],[2,[]],[0x40,[0,0]]]) {
@@ -301,6 +341,12 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
             else wire.writeUIntLE(value,0,size);
             return {value,wire};
           }).filter(Boolean) : attributeSamples(source);
+          if (model==="TRVZB" && source.cluster===513 && [0,18,41].includes(source.attribute)) {
+            const values=source.attribute===41 ? [2,4,5,6,8,9,10,12,14,15,22,33,34,65,66,32768,32769] :
+              [-27316,-27315,-27314,400,3500];
+            for (const value of values) if (!samples.some(t=>t.value===value))
+              samples.push({value,wire:[value&255,(value>>8)&255]});
+          }
           if (source.cluster === 0x0300 && [7, 0x4010].includes(source.attribute)) {
             // Report the advertised physical range as positive cases. Preserve
             // wire sentinels as negative cases and keep startup's 0xffff
@@ -318,7 +364,7 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
             }
           }
           const wireProperty = [...schema.features.values()].find(expose =>
-            expose.mqtt_property === (properties[feature.key] ?? feature.key) &&
+            expose.mqtt_property === (mqttNames[feature.key] ?? feature.key) &&
             (expose.endpoint == null || endpointMap[expose.endpoint] === source.endpoint));
           const powerOn = wireProperty?.path[0] === "power_on_behavior" && source.cluster === 6 &&
             source.attribute === 0x4003 && !source.manufacturer && [0x20,0x30].includes(source.data_type);
@@ -326,7 +372,12 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
             source.attribute === 0 && source.data_type === 0x20 && !source.manufacturer;
           const extendedPowerOn = ["Philips","IKEA","Innr"].includes(mapped.vendor) && powerOn && wireProperty.type === "enum";
           const ikeaBrightness = mapped.vendor==="IKEA" && brightness && levelEndpoint.length===1;
-          const exhaustive = (finiteLight || standardBrightness) && (powerOn || brightness) || extendedPowerOn || ikeaBrightness;
+          const wallMode = mapped.model==="929003017102" && wireProperty?.mqtt_property==="device_mode" &&
+            source.cluster===0 && source.attribute===0x34 && source.data_type===0x30 && source.manufacturer===0x100b;
+          const valveByte = model==="TRVZB" && wireProperty && source.endpoint===1 &&
+            ((source.cluster===0xfc11 && [0x18,0x20,0x30].includes(source.data_type)) ||
+             (source.cluster===513 && source.attribute===28 && source.data_type===0x30));
+          const exhaustive = valveByte || wallMode || (finiteLight || standardBrightness) && (powerOn || brightness) || extendedPowerOn || ikeaBrightness;
           const zclBattery = wireProperty?.mqtt_property==="battery" && wireProperty.endpoint==null &&
             source.cluster===1 && source.attribute===0x21 && source.data_type===0x20 &&
             source.manufacturer==null && mapped.meta?.battery?.voltageToPercentage==null &&
@@ -334,7 +385,7 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
           const booleanSource = source.data_type === 0x10;
           const inputs = exhaustive || zclBattery ? Array.from({length:256},(_,value)=>({value,wire:[value]})) : samples;
           for (const {value,wire} of inputs) {
-            const inputFeature = zclBattery ? {...feature,key:wireProperty.mqtt_property,
+            const inputFeature = zclBattery || (model==="TRVZB" && wireProperty && mqttNames[feature.key]) ? {...feature,key:wireProperty.mqtt_property,
               audit_property:JSON.stringify([wireProperty.endpoint,...wireProperty.path])} :
               exhaustive ? {...feature,key:wireProperty.mqtt_property} : feature;
             pushInbound(inputFeature,source,
@@ -366,7 +417,7 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
         }
       }
     }
-    const field = properties[feature.key] ?? feature.key;
+    const field = mqttNames[feature.key] ?? feature.key;
     const candidates = [...schema.features.entries()].filter(([,expose])=>expose.path.length === 1 &&
       (expose.mqtt_property === field || expose.endpoint && field === `${expose.path[0]}_${expose.endpoint}`) &&
       (expose.endpoint == null || endpointMap[expose.endpoint] === source.endpoint || source.kind === "tuya"));
@@ -431,6 +482,12 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
           addStandardColorWrites(outbound,common,expose,profile,colorRange,fullTemperature);
         }
         const values = outboundValues(expose);
+        if (mapped.vendor==="SONOFF" && source.kind==="attribute" && [513,0xfc11].includes(source.cluster)) {
+          for (const value of tuyaSteppedWrites(expose)) {
+            outbound.push({...common,light:false,name:model+"/SET/"+key+"/grid/"+value,
+              message:{[key]:value},domain:"sonoff_grid"});
+          }
+        }
         if (source.kind==="tuya" && source.dp_type===2 && expose.type==="numeric") {
           const referenceConverter = expose.value_step===undefined &&
             mapped.meta?.tuyaDatapoints?.find(([dp,name])=>dp===source.dp && name===key)?.[2];

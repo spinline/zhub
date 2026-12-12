@@ -980,7 +980,7 @@ mod tests {
             device.model = Some(model.into());
             assert_eq!(
                 crate::devices::definition_info(&device).unwrap().source,
-                "bundled"
+                "generated"
             );
             assert!(crate::devices::native_definition(&device).is_none());
             let def = definition(&device).unwrap();
@@ -1105,7 +1105,7 @@ mod tests {
         device.model = Some("LTA005".into());
         assert_eq!(
             crate::devices::definition_info(&device).unwrap().source,
-            "bundled"
+            "generated"
         );
         let ct = features(&device)
             .into_iter()
@@ -1150,7 +1150,7 @@ mod tests {
         device.model = Some("LWA017".into());
         assert_eq!(
             crate::devices::definition_info(&device).unwrap().source,
-            "bundled"
+            "generated"
         );
         let keys: Vec<_> = features(&device).into_iter().map(|f| f.key).collect();
         assert_eq!(

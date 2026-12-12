@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { convertTuyaDefinition, importProfiles, ts } from "../tuya-catalog/import.mjs";
 import { legacySensorProfile, property, standardProfile } from "./standard.mjs";
 import { sourceConstants, staticResolver } from "./static.mjs";
+import { vendorZcl } from "./vendor-zcl.mjs";
 import { pack } from "./pack.mjs";
 import { catalogAudit } from "./audit.mjs";
 import { profileDigests } from "./regression.mjs";
@@ -204,7 +205,8 @@ export function compile(sources, manual, { audit = false } = {}) {
       const legacy = from && !property(node, "extend") && (!tuya ||
         row.vendor === "Tuya" && !property(node, "meta") && ts.isArrayLiteralExpression(from) && from.elements.every(converter =>
           !converter.getText().startsWith("legacy.")));
-      const profile = tuya && !legacy
+      const adapted = vendorZcl(node, row, modernAliases, constants);
+      const profile = adapted ?? (tuya && !legacy
         ? convertTuyaDefinition(node, row.manufacturer, row.model, {generated:true})
         : {
             model: row.model, manufacturer: row.manufacturer,
@@ -212,10 +214,17 @@ export function compile(sources, manual, { audit = false } = {}) {
             ...(legacy
               ? legacySensorProfile(node, modernAliases, constants)
               : standardProfile(node, modernAliases, constants)),
-          };
-      if (![profile.vendor ?? "Tuya", profile.name, profile.description].every(scalar)) throw new Error("invalid profile metadata");
+          });
+      if (![profile.vendor ?? "Tuya", profile.name ?? (adapted && profile.model), profile.description].every(scalar)) throw new Error("invalid profile metadata");
       profiles.push(profile);
       row.status = "Fully converted";
+      if (adapted) {
+        row.adapter = "vendor-zcl";
+        const reason = profile.card === "thermostat" ? "Thermostat configuration requires independent verification"
+          : profile.card === "light" ? "Hue effects require the Philips2 endpoint"
+          : profile.vendor === "Philips" ? "Wall switch configuration requires independent verification" : undefined;
+        if (reason) Object.assign(row,{status:"Partially supported",reason});
+      }
     } catch (error) {
       const custom = ["configure", "onEvent", "fromZigbee", "toZigbee", "endpoint"].some(name => {
         const value = property(node, name);
@@ -247,7 +256,7 @@ export function compile(sources, manual, { audit = false } = {}) {
   }
   const withheld = new Set();
   for (const row of rows) {
-    if (!row.manufacturer && row.status === "Fully converted" && ambiguousModels.has(row.model)) {
+    if (!row.manufacturer && (row.status === "Fully converted" || row.adapter) && ambiguousModels.has(row.model)) {
       row.status = "Partially supported";
       row.reason = "Model fallback withheld because a specific variant needs review";
       withheld.add(row.model);
@@ -298,7 +307,7 @@ function catalogVersion(revision) {
   const hash = createHash("sha256");
   for (const file of ["tools/z2m-compiler/compiler.mjs", "tools/z2m-compiler/standard.mjs", "tools/z2m-compiler/static.mjs",
     "tools/z2m-compiler/pack.mjs", "tools/tuya-catalog/import.mjs", "src/devices/native_extend.rs", "src/devices/transform.rs", "src/devices/meter.rs", "src/devices/remote.rs", "src/devices/common.rs", "src/light_color.rs", "src/light_color_xy.bin", "src/z2m_light.rs", "src/devices/ikea.rs", "src/devices/philips.rs", "src/devices/hue_gradient_scenes.rs",
-    "profiles/default.json", "profiles/sonoff.json", "profiles/philips.json"]) {
+    "profiles/default.json", "tools/z2m-compiler/vendor-zcl.mjs"]) {
     const body = readFileSync(new URL(`../../${file}`, import.meta.url));
     hash.update(`${file}:${body.length}:`).update(body);
   }
@@ -318,8 +327,7 @@ function main([action, ...args]) {
   const version = catalogVersion(revision);
   const metadata = {version, source_commit: revision, license, compiler_revision: version.split("-").at(-1),
     compatibility: {schema_version:2, minimum_zhub_version:"0.1.7", required_capabilities:["declarative_encode_v1","attribute_endpoints_v1","electricity_meter_v1","ias_zone_v1","scaled_meter_reporting_v1","relay_bank_v1","remote_on_off_v1","standard_color_v1","zigbee_ota_v1","ikea_light_v1","ikea_via_color_v1","philips_light_v1"]}};
-  const builtIn = ["default", "sonoff", "philips"].flatMap(name =>
-    JSON.parse(readFileSync(new URL(`../../profiles/${name}.json`, import.meta.url), "utf8")).profiles);
+  const builtIn = JSON.parse(readFileSync(new URL("../../profiles/default.json", import.meta.url), "utf8")).profiles;
   const sources = sourceFiles(join(checkout, "src/devices")).map(path =>
     ({path: relative(checkout, path), text: readFileSync(path, "utf8")}));
   const result = compile(sources, builtIn, {audit:action === "audit"});

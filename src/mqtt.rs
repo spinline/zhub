@@ -534,7 +534,7 @@ impl Bridge {
                 }
                 self.publish_bridge_lists(&devices).await;
             }
-            Event::Action { ieee, name, action, action_group, .. } => {
+            Event::Action { ieee, name, action, action_group, action_rate, .. } => {
                 self.publish(&format!("{}/{}/action", self.base(), topic_name(&name)), action.clone(), false).await;
                 // Zigbee2MQTT also puts the action into a state message; not retained, so the
                 // press is not replayed
@@ -543,6 +543,7 @@ impl Bridge {
                 {
                     let mut payload = device_payload(&view);
                     payload["action"] = json!(action);
+                    if let Some(rate) = action_rate { payload["action_rate"] = json!(rate); }
                     if let Some(group) = action_group { payload["action_group"] = json!(group); }
                     self.publish(topic, payload.to_string(), false).await;
                 }
@@ -738,7 +739,7 @@ pub fn device_payload(view: &DeviceView) -> Json {
     if let Some(flags) = out.get("color_options").and_then(Json::as_f64) {
         out.insert("color_options".into(),json!({"execute_if_off":(flags as u8 & 1)!=0}));
     }
-    if crate::devices::catalog::ikea_restore_on_announce(&view.device) {
+    if crate::devices::catalog::ikea_restore_on_announce(&view.device) || crate::devices::philips::has_effect(&view.features) {
         let level_config: Map<String, Json> = IKEA_LEVEL_CONFIG_KEYS.iter().copied()
             .filter_map(|key| out.get(key).cloned().map(|value| (key.to_owned(), value))).collect();
         if !level_config.is_empty() {
@@ -750,6 +751,14 @@ pub fn device_payload(view: &DeviceView) -> Json {
             && let Some(b) = value.as_bool()
         {
             *value = json!(if b { on } else { off });
+        }
+    }
+    if view.device.model.as_deref() == Some("TRVZB") {
+        for (key, alias) in [("temperature", "local_temperature"), ("setpoint", "occupied_heating_setpoint"),
+            ("temperature_calibration", "local_temperature_calibration")] {
+            if let Some(value) = view.device.state.get(key) {
+                out.insert(alias.into(), value.clone());
+            }
         }
     }
     // Zigbee2MQTT's thermostat names
@@ -1120,6 +1129,8 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
     let feature = |key: &str| view.features.iter().find(|f| f.key == key);
     let access = |f: &Feature| match f.access {
         Access::Read if matches!(f.source, Source::Attr {write: crate::devices::Write::ReportOnly, ..}) => 1,
+        Access::Read if view.device.model.as_deref() == Some("TRVZB") &&
+            matches!(f.source, Source::Attr { cluster: 0x0201 | 0xfc11, .. }) => 5,
         Access::Read if legacy_ias && matches!(f.source, Source::Attr {
             cluster: crate::zcl::cluster::POWER_CONFIG, attr: 0x0020 | 0x0021, ..
         }) => 1,
@@ -1167,7 +1178,7 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
                 e["presets"] = json!(presets);
             }
             if !unit.is_empty() {
-                e["unit"] = json!(unit);
+                e["unit"] = if name == "temporary_mode_duration" && unit.as_str() == "min" { json!("minutes") } else { json!(unit) };
             }
         }
         e
@@ -1203,14 +1214,22 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
     if let Some(setpoint) = feature("setpoint") {
         // The measured temperature stays a feature of its own (`temperature`)
         let mut features = vec![numeric(setpoint, "current_heating_setpoint")];
+        if view.device.model.as_deref() == Some("TRVZB") {
+            features.push(numeric(setpoint, "occupied_heating_setpoint"));
+            for (key, alias) in [("temperature", "local_temperature"), ("temperature_calibration", "local_temperature_calibration")] {
+                if let Some(f) = feature(key) {
+                    features.push(numeric(f, alias));
+                }
+            }
+        }
         if let Some(f) = feature("system_mode")
             && let Kind::Enum { values } = &f.kind
         {
             features.push(json!({"type": "enum", "name": "system_mode", "property": "system_mode", "label": f.label, "access": access(f), "values": values}));
             covered.push("system_mode");
         }
-        if feature("heating").is_some() {
-            features.push(json!({"type": "enum", "name": "running_state", "property": "running_state", "label": "Running state", "access": 1, "values": ["idle", "heat"]}));
+        if let Some(heating) = feature("heating") {
+            features.push(json!({"type": "enum", "name": "running_state", "property": "running_state", "label": "Running state", "access": access(heating), "values": ["idle", "heat"]}));
             covered.push("heating");
         }
         out.push(json!({"type": "climate", "features": features}));
@@ -1959,7 +1978,8 @@ fn mqtt_startup_temperature(feature: &Feature, device: &Device, value: &Json) ->
 /// Zigbee2MQTT's names and words for the hub's other features
 pub(crate) fn translate_rest(mut command: Map<String, Json>, device: Option<&Device>) -> Vec<(String, anyhow::Result<Json>)> {
     let mut level_config = Vec::new();
-    if device.is_some_and(crate::devices::catalog::ikea_restore_on_announce)
+    if command.contains_key("level_config") && device.is_some_and(|d|
+        crate::devices::catalog::ikea_restore_on_announce(d) || crate::devices::philips::has_light_profile(d))
         && let Some(fields) = command.remove("level_config")
     {
         let fields = match fields {
@@ -2067,6 +2087,9 @@ pub(crate) fn translate_rest(mut command: Map<String, Json>, device: Option<&Dev
                 return (feature.key.to_string(), Ok(value));
             }
             let key = match key.as_str() {
+                "local_temperature_calibration" if device.is_some_and(|d| d.model.as_deref() == Some("TRVZB")) => "temperature_calibration".to_owned(),
+                "local_temperature" if device.is_some_and(|d| d.model.as_deref() == Some("TRVZB")) => "temperature".to_owned(),
+                "running_state" if device.is_some_and(|d| d.model.as_deref() == Some("TRVZB")) => "heating".to_owned(),
                 "current_heating_setpoint" | "occupied_heating_setpoint" => "setpoint".to_owned(),
                 _ => key,
             };
@@ -2097,6 +2120,14 @@ pub(crate) fn get_request(key: &str, target: Option<(&crate::store::Device, &[Fe
     use crate::zcl::cluster;
 
     if let Some((device, features)) = target {
+        if device.model.as_deref() == Some("TRVZB") {
+            match key {
+                "local_temperature" => return GetRequest::Feature("temperature".into()),
+                "local_temperature_calibration" => return GetRequest::Feature("temperature_calibration".into()),
+                "running_state" => return GetRequest::Feature("heating".into()),
+                _ => {}
+            }
+        }
         if key == "state" && let Some(feature) = tuya_state_feature(features) {
             return GetRequest::Feature(feature.key.to_string());
         }
@@ -2105,6 +2136,16 @@ pub(crate) fn get_request(key: &str, target: Option<(&crate::store::Device, &[Fe
         }
         if matches!(key, "gradient" | "gradient_style") && features.iter().any(|feature| feature.key == "gradient") {
             return GetRequest::Feature("philips_raw".into());
+        }
+        if key == "level_config" && crate::devices::philips::has_effect(features) {
+            let attributes: Vec<u16> = features.iter().filter(|f| IKEA_LEVEL_CONFIG_KEYS.contains(&f.key.as_str()))
+                .filter_map(|f| match f.source {
+                    Source::Attr { cluster: cluster::LEVEL, attr, .. } => Some(attr),
+                    _ => None,
+                }).collect();
+            if !attributes.is_empty() {
+                return GetRequest::Attributes(cluster::LEVEL, attributes.into());
+            }
         }
         if key == "level_config" && crate::devices::catalog::ikea_restore_on_announce(device) {
             return GetRequest::OptionalAttributes(cluster::LEVEL, &[0x0010, 0x0012, 0x0013, 0x4000, 0x0011, 0x000f], None);
@@ -2115,6 +2156,17 @@ pub(crate) fn get_request(key: &str, target: Option<(&crate::store::Device, &[Fe
                     if write != crate::devices::Write::ReportOnly))
             && let Some(endpoint) = feature.attribute_endpoint(device, cluster::POWER_CONFIG)
         {
+            // Percentage-only sleepy devices should not spend a second wake window
+            // on BatteryVoltage when the profile has no consumer for it.
+            // Keep the two-read sequence for the upstream battery GET converter.
+            if key == "battery" && matches!(device.model.as_deref(), Some("RDM001" | "RDM004" | "9290030171" | "TRVZB"))
+                && matches!(feature.source, Source::Attr { attr: 0x0021, .. })
+                && !features.iter().any(|other| matches!(other.source, Source::Attr {
+                    cluster: cluster::POWER_CONFIG, attr: 0x0020, ..
+                }) && other.attribute_endpoint(device, cluster::POWER_CONFIG) == Some(endpoint))
+            {
+                return GetRequest::OptionalAttributes(cluster::POWER_CONFIG, &[0x0021], Some(endpoint));
+            }
             return GetRequest::OptionalAttributes(cluster::POWER_CONFIG, &[0x0021, 0x0020], Some(endpoint));
         }
         if matches!(key, "state" | "brightness" | "color" | "color_temp" | "color_temp_percent")
@@ -2186,6 +2238,24 @@ async fn get(hub: &Arc<Hub>, name: &str, keys: Vec<String>) -> anyhow::Result<()
 mod tests {
     use super::*;
     use crate::devices;
+
+    #[test]
+    fn battery_get_preserves_the_reference_sequence_and_optional_voltage() {
+        use crate::devices::common::{BATTERY, VOLTAGE};
+        let mut device = Device::new("00:17:88:01:0b:1d:bc:29".into(), 1);
+        device.endpoints.push(crate::store::Endpoint {
+            id: 1, profile: 260, device_id: 0, in_clusters: vec![1], out_clusters: vec![],
+        });
+        for model in ["TRVZB", "RDM001", "RDM004", "9290030171", "SNZB-02D", "SNZB-02P"] {
+            device.model = Some(model.into());
+            let expected: &[u16] = if model.starts_with("SNZB") { &[33, 32] } else { &[33] };
+            for (fields, ids) in [(&[BATTERY][..], expected), (&[BATTERY, VOLTAGE][..], &[33, 32][..])] {
+                let GetRequest::OptionalAttributes(1, actual, Some(1)) = get_request("battery", Some((&device, fields)))
+                    else { panic!("unexpected read for {model}") };
+                assert_eq!(actual, ids, "{model}");
+            }
+        }
+    }
 
     #[test]
     fn mixed_group_routes_temperature_using_each_member_protocol() {
@@ -2412,6 +2482,8 @@ mod tests {
         assert!(!p.iter().any(|k| k == "setpoint" || k == "weekly_schedule"));
         assert!(p.iter().any(|k| k == "weekly_schedule_monday"));
         let payload = device_payload(&trv);
+        assert_eq!(payload["occupied_heating_setpoint"], 21.5);
+        assert_eq!(payload["local_temperature"], 20.1);
         assert_eq!(payload["current_heating_setpoint"], 21.5);
         assert_eq!(payload["running_state"], "heat");
     }

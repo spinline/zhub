@@ -445,7 +445,7 @@ pub mod thermostat {
             "Heating setpoint",
             numeric("°C", Some(min), Some(max), Some(step)),
             Place::Card,
-            attr(cluster::THERMOSTAT, 0x0012, types::INT16, number(100.0, None), Write::Attribute, report(0, 3600, 10)),
+            attr(cluster::THERMOSTAT, 0x0012, types::INT16, number(100.0, Some(-32768)), Write::Attribute, report(0, 3600, 10)),
         )
         .describe("Temperature setpoint")
     }

@@ -1,9 +1,9 @@
 import { tuyaRawIntegerWrites, tuyaSteppedWrites } from "./parity-cases.mjs";
-import { compareSetup } from "./parity-setup.mjs";
+import { hueAvailabilityVerified, compareSetup } from "./parity-setup.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { normalizeExposes, compareExposes } from "./parity-schema.mjs";
-import { assessBehavior, brightnessContractComplete, markdown, summarize } from "./parity-report.mjs";
+import { valveStateContract, batteryAccessExtension, valveByteContract, sonoffGridComplete, assessBehavior, brightnessContractComplete, markdown, summarize } from "./parity-report.mjs";
 import { measurementContracts } from "./measurement-contract.mjs";
 import { createHash } from "node:crypto";
 
@@ -611,4 +611,99 @@ test("covers the exact scaled Tuya wire grid without an advertised step", () => 
   assert.deepEqual(tuyaRawIntegerWrites(expose, 600, 10), []);
   assert.deepEqual(tuyaRawIntegerWrites({...expose, value_min:0.05}, 601, 10), []);
   assert.deepEqual(tuyaRawIntegerWrites({...expose, value_min:null}, 601, 10), []);
+});
+
+test("SONOFF verification requires every step and distinct matching wire values", () => {
+  const feature={mqtt_property:"example",type:"numeric",value_min:0,value_max:2,value_step:1};
+  function sample(value,wire=value) {
+    const frames=[{cluster:0xfc11,frame_type:0,endpoint:1,command:2,manufacturer:null,payload:[1,0,32,wire]}];
+    return {domain:"sonoff_grid",status:"matched",message:{example:value},expected:{frames},actual:{frames}};
+  }
+  const grid=[sample(0),sample(1),sample(2)];
+  assert.ok(sonoffGridComplete(feature,grid));
+  assert.ok(!sonoffGridComplete(feature,grid.slice(1)));
+  assert.ok(!sonoffGridComplete(feature,[sample(0),sample(0),sample(2)]));
+  assert.ok(!sonoffGridComplete(feature,[sample(0),sample(1,0),sample(2)]));
+  grid[1].actual=sample(2).actual;
+  assert.ok(!sonoffGridComplete(feature,grid));
+});
+
+test("TRVZB byte validation needs every read and report, including reserved values", () => {
+  const key="screen_orientation";
+  const rows=Array.from({length:512},(_,i)=>{
+    const read=i>=256, input=i%256;
+    const value=({0:"flipped",2:"standard"})[input];
+    return {input,feature:key,domain:"uint8_complete",endpoint:1,cluster:64529,
+      message_type:read?"readResponse":"attributeReport",
+      data:[24,7,read?1:10,33,0,...(read?[0]:[]),32,input],
+      ...(value ? {actual:{[key]:value},expected:{[key]:value},property_producers:{[key]:[7]},status:"matched"} :
+        {status:"unverified",expected:null,actual:{},diagnosis:{category:"reference_rejects_raw_enum"}})};
+  });
+  assert.equal(valveByteContract(key,rows).length,508);
+  assert.equal(valveByteContract(key,rows.slice(1)),undefined);
+  rows[257].actual={[key]:"standard"};
+  assert.equal(valveByteContract(key,rows),undefined);
+});
+
+test("Hue optional reporting cannot cover a missing upstream operation or a bad wire", () => {
+  const Zcl={Utils:{isAnalogDataType:type=>type===32}};
+  const operations=[6,8].flatMap(cluster=>[
+    {kind:"bind",cluster,endpoint:11,target_endpoint:1},
+    {kind:"report",cluster,endpoint:11,attribute:0,manufacturer:null,data_type:cluster===6?16:32,
+      min:cluster===6?0:1,max:300,change:cluster===6?null:1},
+  ]);
+  const native={endpoints:[{id:11,in_clusters:[6,8,0xfc03]}],reporting_wire:[6,8].map(cluster=>({
+    endpoint:11,cluster,bind:[8,7,6,5,4,3,2,1,11,cluster,0,3,24,23,22,21,20,19,18,17,1],
+    configure:[0,7,6,0,0,0,...(cluster===6?[16,0,0,44,1]:[32,1,0,44,1,1])],
+  }))};
+  const setup=compareSetup({operations:[],unknownReads:[]},operations,Zcl);
+  setup.scenarios={absent:"different",populated:"different"};
+  setup.reporting_comparison={scope:"optional_availability_reporting",operations,wires:native.reporting_wire};
+  const row={vendor:"Philips",setup,exposes:{matching:[]}};
+  assert.ok(hueAvailabilityVerified(row));
+  setup.missing.push(operations[0]);
+  assert.ok(!hueAvailabilityVerified(row));
+  setup.missing.pop();
+  setup.reporting_comparison.wires[1].configure[9]=45;
+  assert.ok(!hueAvailabilityVerified(row));
+});
+
+test("battery extension requires both complete STATE and an exact read-only wire contract",()=>{
+  const id='[null,"battery"]';
+  const expected={access:1,mqtt_property:"battery",type:"numeric",unit:"%",value_min:0,value_max:100};
+  const actual={...expected,access:5};
+  const row={exposes:{total:1,matching:[],missing:[],different:[{id,expected,actual}]},
+    battery_get_validation:{verified:true,wire:[0,7,0,33,0],cluster:1,endpoint:1}};
+  const coverage=[{id,directions:{state:{status:"verified",zcl_battery_verified:true}}}];
+  assert.ok(batteryAccessExtension(row,coverage));
+  assert.ok(!batteryAccessExtension(row,[]));
+  actual.access=7;
+  assert.ok(!batteryAccessExtension(row,coverage));
+  actual.access=5;
+  actual.value_max=200;
+  assert.ok(!batteryAccessExtension(row,coverage));
+  actual.value_max=100;
+  row.battery_get_validation.wire[3]=32;
+  assert.ok(!batteryAccessExtension(row,coverage));
+});
+
+test("thermostat aliases require the same values, both paths and a full converter digest",()=>{
+  const key="local_temperature_calibration";
+  const row={vendor:"SONOFF",model:"TRVZB",reference:{model:"TRVZB"},measurement_contracts:{
+    [key]:{min:-128,max:127,cluster:513,endpoint:1,producer:0,sha256:"ab".repeat(32),
+      message_types:["attributeReport","readResponse"]}}};
+  const cases=[false,true].flatMap(read=>[-128,-125,0,127].map(input=>({
+    input,feature:key,cluster:513,endpoint:1,message_type:read?"readResponse":"attributeReport",
+    data:[24,1,read?1:10,16,0,...(read?[0]:[]),40,input&255],
+    expected:{[key]:input/10},actual:{[key]:input/10,temperature_calibration:input/10},
+    property_producers:{[key]:[0]},status:"different",
+  })));
+  assert.equal(valveStateContract(row,key,cases).wire_values,256);
+  assert.ok(!valveStateContract(row,key,cases.slice(1)));
+  assert.ok(!valveStateContract({...row,measurement_contracts:{}},key,cases));
+  cases[0].actual.temperature_calibration=1;
+  assert.ok(!valveStateContract(row,key,cases));
+  cases[0].actual.temperature_calibration=-12.8;
+  cases[0].actual[key]=1;
+  assert.ok(!valveStateContract(row,key,cases));
 });

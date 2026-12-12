@@ -115,10 +115,6 @@ if (process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url)
   // the raw Query Next Image command body in hex, without the ZCL header.
   const queries=queryFile ? read(queryFile) : [];
   const rows=auditPhilipsOta(profiles,index,firmware,devices,queries);
-  const bundled=read(fileURLToPath(new URL("../../profiles/philips.json",import.meta.url))).profiles
-    .filter(profile=>!rows.some(row=>row.model===profile.model && row.manufacturer===(profile.manufacturer??null)))
-    .map(profile=>({...profile,manufacturer:profile.manufacturer??null,converters:{ota:true}}));
-  const bundledRows=auditPhilipsOta(bundled,index,firmware,devices,queries).filter(row=>row.paired_records || row.device_queries.length);
   const images=index.filter(row=>row.manufacturerCode===SIGNIFY)
     .map(entry=>imageEvidence(entry,firmware.get(entry.sha512)));
   const summary={profiles:rows.length,images:images.length,verified_headers:images.filter(row=>row.header).length,
@@ -126,6 +122,6 @@ if (process.argv[1] && resolve(process.argv[1])===fileURLToPath(import.meta.url)
     profiles_with_saved_records:rows.filter(row=>row.paired_records).length,
     profiles_with_header_verified_offer:rows.filter(row=>row.observed_offers.some(offer=>offer.status==="observed_offer_header_verified")).length};
   writeFileSync(output,JSON.stringify({index_revision:revision,index_sha256:digest("sha256",indexBytes),
-    herdsman:provenance.herdsman,summary,images,profiles:rows,bundled_observations:bundledRows},null,2)+"\n");
+    herdsman:provenance.herdsman,summary,images,profiles:rows},null,2)+"\n");
   console.log(summary);
 }

@@ -10,9 +10,9 @@ import { isDeepStrictEqual } from "node:util";
 import { createDevice, fingerprint, openReference } from "./reference-context.mjs";
 import { pack } from "./pack.mjs";
 import { compareExposes, normalizeExposes } from "./parity-schema.mjs";
-import { captureConfigure, compareSetup, ikeaLifecycleContract, tuyaRegistryContract, tuyaSnapshotEndpoint, tuyaNumericBinaryContracts, captureLegacyIasInterview } from "./parity-setup.mjs";
+import { valveLifecycle, verifyHueReporting, captureConfigure, compareSetup, ikeaLifecycleContract, tuyaRegistryContract, tuyaSnapshotEndpoint, tuyaNumericBinaryContracts, captureLegacyIasInterview } from "./parity-setup.mjs";
 import { buildCases } from "./parity-cases.mjs";
-import { measurementContracts } from "./measurement-contract.mjs";
+import { thermostatMeasurements, measurementContracts, sonoffMeasurements, temperatureUnitsContract } from "./measurement-contract.mjs";
 import { fingerprintExposes, ts } from "../tuya-catalog/import.mjs";
 import { assessBehavior, groupByFingerprint, ikeaLifecycleResult, markdown, summarize, compareExpandedCoverage, describeNewTuyaProfiles } from "./parity-report.mjs";
 
@@ -139,8 +139,22 @@ mkdirSync(output,{recursive:true});
 const work = mkdtempSync(join(tmpdir(),"zhub-parity-"));
 try {
   copyFileSync(packagePath,join(work,"device-catalog.zpc"));
+  // Anonymized interview descriptors for simulation. No OTA or physical test credit.
+  const observed = new Map(Object.entries({
+    "LTA005":{"firmware":"1.163.1","endpoints":[{"id":11,"profile":260,"device_id":268,"in_clusters":[0,3,4,5,6,8,4096,64515,64516,768],"out_clusters":[25]}]},
+    "LTA009":{"firmware":"1.163.1","endpoints":[{"id":11,"profile":260,"device_id":268,"in_clusters":[0,3,4,5,6,8,4096,64515,64516,768],"out_clusters":[25]}]},
+    "LWA017":{"firmware":"1.163.5","endpoints":[{"id":11,"profile":260,"device_id":257,"in_clusters":[0,3,4,5,6,8,4096,64515,64516],"out_clusters":[25]}]},
+    "RDM001":{"firmware":"2.85.5","endpoints":[{"id":1,"profile":260,"device_id":2096,"in_clusters":[0,1,3,64512],"out_clusters":[25,0,3,4,6,8]}]},
+    "RDM004":{"firmware":"2.85.1","endpoints":[{"id":1,"profile":260,"device_id":2096,"in_clusters":[0,1,3,64512],"out_clusters":[25,0,3,4,6,8]}]},
+    "SNZB-02D":{"firmware":"2.3.0","endpoints":[{"id":1,"profile":260,"device_id":770,"in_clusters":[0,1,3,32,1026,1029,64599,64529],"out_clusters":[25]}]},
+    "SNZB-02P":{"firmware":"2.2.0","endpoints":[{"id":1,"profile":260,"device_id":770,"in_clusters":[0,1,3,32,1026,1029,64599,64529],"out_clusters":[25]}]},
+    "TRVZB":{"firmware":"1.4.9","endpoints":[{"id":1,"profile":260,"device_id":769,"in_clusters":[0,1,3,6,32,513,64599,64529],"out_clusters":[10,25]}]}
+  }));
+  // The product-code alias has no interview of its own. Simulate the
+  // wall switch output clusters, without assuming a firmware version.
+  observed.set("9290030171",{endpoints:observed.get("RDM001").endpoints});
   writeFileSync(join(work,"inventory.json"),JSON.stringify(selectedProfiles.map(({model,manufacturer,extends:extensions})=>
-    ({model,manufacturer,extends:extensions}))));
+    ({model,manufacturer,extends:extensions,observed:manufacturer==null ? observed.get(model) : undefined}))));
   const inventoryEnv={...process.env,ZHUB_DIFFERENTIAL_DIR:work};
   delete inventoryEnv.ZHUB_PARITY_SCOPED_INVENTORY;
   if (selectedProfiles.length < count) inventoryEnv.ZHUB_PARITY_SCOPED_INVENTORY="1";
@@ -221,7 +235,7 @@ try {
   }
 
   const otaRows=[];
-  const otaManufacturers={Philips:Zcl.ManufacturerCode.SIGNIFY_NETHERLANDS_B_V,
+  const otaManufacturers={SONOFF:Zcl.ManufacturerCode.SHENZHEN_COOLKIT_TECHNOLOGY_CO_LTD,Philips:Zcl.ManufacturerCode.SIGNIFY_NETHERLANDS_B_V,
     IKEA:Zcl.ManufacturerCode.IKEA_OF_SWEDEN,Innr:Zcl.ManufacturerCode.INNR_LIGHTING_BV};
   const philipsLight=philips.m.light().toZigbee.find(converter=>converter.key?.includes("effect_speed"));
   const focus=process.env.ZHUB_PHILIPS_COVERAGE_GROUP;
@@ -254,6 +268,7 @@ try {
     const router = await resolveDefinition(native,"Router");
     const end = await resolveDefinition(native,"EndDevice");
     const options = [router,end].filter(context=>context.mapped);
+    if (observed.has(native.model) && native.endpoints[0]?.id===1) options.reverse();
     const primary = options.find(context=>context.mapped.model === profile.name && !context.errors.length) ??
       options.find(context=>!context.errors.length) ?? options[0];
     const alternate = primary === router ? end : router;
@@ -270,13 +285,16 @@ try {
     // findByDevice overlays the recognized white label on the base definition.
     const base=profile.name && mapped.model!==profile.name && mapped.model===alternate.mapped?.model
       ? await reference.findDefinition(primary.adapter) : undefined;
-    const whiteLabelMatch=base?.model===profile.name && base.whiteLabel?.some(label=>
+    const whiteLabelMatch=base && base.model===profile.name && base.whiteLabel?.some(label=>
       label.model===mapped.model && label.fingerprint?.some(fp=>fp.modelID===native.model &&
         fp.manufacturerName===native.manufacturer));
     row.reference = {model:mapped.model,vendor:mapped.vendor,device_type:deviceType,endpoint_map:endpointMap};
+    // The valve has a display label in the ZPC name field, not a white-label model.
+    const valve = profile.vendor==="SONOFF" && profile.model==="TRVZB" && mapped.model===profile.model &&
+      profile.name==="Radiator valve" && mapped.vendor===profile.vendor;
     row.context_conflict = !alternate.mapped || mapped.model !== alternate.mapped.model ||
       !isDeepStrictEqual(schema.features,alternate.schema.features) || alternate.errors?.length > 0 ||
-      Boolean(profile.name && mapped.model !== profile.name && !whiteLabelMatch);
+      Boolean(profile.name && mapped.model !== profile.name && !whiteLabelMatch && !valve);
     row.dynamic_exposes = typeof mapped.exposes === "function";
     row.resolution_errors = [...new Set([...primary.errors,...(alternate.errors ?? []),...(alternate.error ? [alternate.error] : [])])];
     if (primary.errors.length) continue;
@@ -366,7 +384,64 @@ try {
         set:Boolean(converter.convertSet),required:converter.key ? converter.key.some(key=>keys.has(key)) : keys.size>0})),
       on_event:Boolean(mapped.onEvent),ota:Boolean(mapped.ota),configure:Boolean(mapped.configure),
     };
+    if (profile.extends?.some(ext=>ext.type==="hue_white") && row.vendor==="Philips") {
+      row.setup.reporting_comparison=await verifyHueReporting(native,row.setup,require(join(upstream,"dist/lib/reporting.js")),
+        Zcl,require("zigbee-herdsman").Zdo);
+    }
+    if (native.battery_get && row.exposes.different.some(item=>item.expected.mqtt_property==="battery" &&
+        item.expected.access===1 && item.actual.access===5)) {
+      const cluster=Zcl.Utils.getCluster("genPowerCfg");
+      const wire=[...Zcl.Frame.create(0,0,false,undefined,7,"read",cluster,
+        [{attrId:cluster.attributes.batteryPercentageRemaining.ID}],{}).toBuffer()];
+      row.battery_get_validation={...native.battery_get,verified:isDeepStrictEqual(native.battery_get,
+        {endpoint:1,cluster:cluster.ID,wire})};
+    }
+    if (mapped.model==="929003017102") row.setup.reporting_wire=native.reporting_wire;
     const measurements = compareMeasurements(native,mapped,alternate.mapped);
+    if (valve && !row.context_conflict) {
+      Object.assign(measurements,thermostatMeasurements(native,mapped,primary.adapter,fromZigbee.thermostat));
+      row.setup.reporting_wire=native.reporting_wire;
+      const variants=[];
+      for (const firmware of ["1.3.9","1.4.0","1.4.9","?"]) {
+        const variant=await resolveDefinition({...native,firmware},deviceType);
+        const expected=new Map(schema.features);
+        if (firmware==="1.3.9" || firmware==="?") expected.delete('[null,"screen_orientation"]');
+        const keys=native.features.map(f=>f.key).filter(key=>key!=="screen_orientation" ||
+          expected.has('[null,"screen_orientation"]'));
+        const rust=native.firmware_checks.find(f=>f.firmware===firmware);
+        variants.push({firmware,matched:isDeepStrictEqual(rust?.keys,keys) &&
+          variant.mapped?.model===mapped.model && !variant.errors?.length &&
+          isDeepStrictEqual(variant.schema?.features,expected)});
+      }
+      row.firmware_checks=variants;
+      if (variants.every(v=>v.matched)) row.dynamic_exposes_validation={scope:"sonoff_screen_firmware",variants};
+    }
+    if (row.vendor==="SONOFF" && (valve || ["SNZB-02P","SNZB-02D"].includes(row.model)) && !row.context_conflict) {
+      if (!valve) row.temperature_units_contract=temperatureUnitsContract(native,mapped,primary.adapter,referenceSetup.customClusters);
+      Object.assign(measurements,sonoffMeasurements(native,mapped,primary.adapter,referenceSetup.customClusters,Zcl));
+      const raw=await reference.findDefinition(primary.adapter);
+      const handlers=[raw?.onEvent,...(raw?.extend??[]).flatMap(e=>e.onEvent??[])].filter(Boolean);
+      const registrations=[];
+      const probe={...primary.adapter,addCustomCluster(name,c){registrations.push([name,c]);}};
+      if (valve) {
+        row.lifecycle_validation=await valveLifecycle(mapped,primary.adapter,native,referenceSetup.customClusters,handlers,registration,addCustomCluster);
+      } else if (handlers.length===1 && handlers[0].toString()===registration.toString()) {
+        for (const type of ["deviceJoined","deviceAnnounce","deviceNetworkAddressChanged","deviceOptionsChanged","deviceInterview","stop"])
+          await mapped.onEvent({type,data:{device:probe,state:{},options:{}}});
+        const quiet=registrations.length===0;
+        await mapped.onEvent({type:"start",data:{device:probe,state:{},options:{}}});
+        const [[name,cluster]=[]]=registrations;
+        const fields=native.features.filter(f=>f.source.cluster===0xfc11);
+        const verified=quiet && registrations.length===1 && cluster?.ID===0xfc11 &&
+          isDeepStrictEqual(cluster,referenceSetup.customClusters[name]) &&
+          !Object.keys(cluster.commands).length && !Object.keys(cluster.commandsResponse).length &&
+          fields.length>0 && fields.length===Object.keys(cluster.attributes).length &&
+          fields.every(({source})=>Object.values(cluster.attributes).some(a=>
+            a.ID===source.attribute && a.type===source.data_type && a.write===true &&
+            (a.manufacturerCode??null)===source.manufacturer && source.endpoint===1));
+        row.lifecycle_validation={verified,scope:"sonoff_cluster_registration",name};
+      }
+    }
     if (Object.keys(measurements).length) row.measurement_contracts = measurements;
     if (!populatedSetup.error && Object.keys(populatedSetup.meterAttributes).length) {
       metadataByProfile.meter_attributes[fingerprint(native)] = populatedSetup.meterAttributes;
@@ -375,7 +450,7 @@ try {
     if (ikeaLifecycle==="empty_cluster_registration")
       row.lifecycle_validation={verified:true,scope:ikeaLifecycle};
     const generated = buildCases(native,mapped,schema,deviceType,Zcl,standard,
-      {philipsLight,tuyaWireMultiplier,tuyaSigned8Converter:tuya.valueConverter.twosComplement8Bit,legacyIasOccupancy: row.vendor==="Tuya" && row.legacy_ias_battery ? legacyIasOccupancy : undefined,ikeaRestore:ikeaLifecycle==="announce",
+      {customClusters:referenceSetup.customClusters,philipsLight,tuyaWireMultiplier,tuyaSigned8Converter:tuya.valueConverter.twosComplement8Bit,legacyIasOccupancy: row.vendor==="Tuya" && row.legacy_ias_battery ? legacyIasOccupancy : undefined,ikeaRestore:ikeaLifecycle==="announce",
         hiddenTuyaFeatures:row.dynamic_exposes_validation?.hidden_features,
         expandPhilips:!focusModels || focusModels.has(fingerprint(native)) || native.model==="Xi InterAct"});
     if (generated.expandedTuya.length) row.coverage_expansion=generated.expandedTuya;
@@ -409,7 +484,7 @@ try {
   const otaProtocol=read(otaReportPath);
   const protocolVerified=otaProtocol.version===provenance.herdsman && otaProtocol.results.length>0 &&
     otaProtocol.results.every(test=>test.passed===true);
-  const protocolByVendor=Object.fromEntries([["Philips","Signify Hue"],["IKEA","IKEA"],["Innr","Innr"],["Tuya","Tuya soil"]]
+  const protocolByVendor=Object.fromEntries([["SONOFF","SONOFF standard"],["Philips","Signify Hue"],["IKEA","IKEA"],["Innr","Innr"],["Tuya","Tuya soil"]]
     .map(([vendor,label])=>[vendor,protocolVerified && otaProtocol.results.some(test=>test.name===`${label} block size and payload`)]));
   console.log(`Comparing OTA image selection for ${otaRows.length} profiles.`);
   await compareOtaPolicies(otaRows,work,require(join(dirname(require.resolve("zigbee-herdsman")),"controller/model/device.js")).Device,

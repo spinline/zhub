@@ -10,6 +10,11 @@ fn measurement_contract(feature: &Feature, cluster: u16, attr: u16, ty: u8,
     let range = match (feature.key.as_str(), cluster, attr, ty) {
         ("temperature", 0x0402, 0, 0x29) => -32768..=32767,
         ("humidity", 0x0405, 0, 0x21) => 0..=65535,
+        (_, 0xfc11, _, 0x29) if matches!(conv, devices::Conv::Number { .. }) => -32768..=32767,
+        (_, 0xfc11, _, 0x21) if matches!(conv, devices::Conv::Number { .. }) => 0..=65535,
+        ("temperature", 513, 0, 41) | ("setpoint", 513, 18, 41) => -32768..=32767,
+        ("temperature_calibration", 513, 16, 40) => -128..=127,
+        ("temporary_mode_duration", 0xfc11, 0x6015, 0x23) => 0..=86400,
         ("voltage", 1, 0x20, 0x20) => 0..=255,
         _ => return None,
     };
@@ -24,7 +29,7 @@ fn measurement_contract(feature: &Feature, cluster: u16, attr: u16, ty: u8,
     }
     let mut digest = Sha256::new();
     for raw in range.clone() {
-        match feature.decode_int(raw) {
+        match if cluster == 513 { valve_reading(feature, attr, raw) } else { feature.decode_int(raw) } {
             Some(value) => {
                 digest.update([1]);
                 digest.update(value.as_f64()?.to_le_bytes());
@@ -61,7 +66,19 @@ fn inventory(device: &Device, features: &[Feature], measurement_cache: &mut Meas
                 "kind": "attribute", "cluster": cluster, "attribute": attr, "data_type": ty,
                 "manufacturer": manufacturer, "endpoint": feature.attribute_endpoint(device, cluster),
                 "on_off_command": matches!(write, Write::OnOff),
-                "measurement_contract": if matches!(write, Write::ReportOnly) && manufacturer.is_none() {
+                "units_domain": if feature.key == "temperature_units" && cluster == 0xfc11 && attr == 7 &&
+                    ty == 0x21 && manufacturer.is_none() && device.model.as_deref()==Some("SNZB-02D") {
+                    let mut valid = Vec::new();
+                    for raw in 0..=65535 {
+                        if let Some(value) = feature.decode_int(raw) {
+                            if valid.len() == 2 { valid.clear(); break; }
+                            valid.push(json!([raw,value]));
+                        }
+                    }
+                    Some(valid)
+                } else { None },
+                "measurement_contract": if manufacturer.is_none() && (matches!(write, Write::ReportOnly)
+                    || matches!(device.model.as_deref(), Some("SNZB-02P" | "SNZB-02D" | "TRVZB"))) {
                     measurement_contract(feature, cluster, attr, ty, conv, measurement_cache)
                 } else { None },
                 "stateful": matches!(conv, devices::Conv::Meter { .. }),
@@ -77,6 +94,8 @@ fn inventory(device: &Device, features: &[Feature], measurement_cache: &mut Meas
                 "binary_on": match conv { devices::Conv::Bool { on, .. } => Some(*on), _ => None },
                 "strict_binary_lookup": match conv { devices::Conv::StrictBool { on, off } => Some([*on,*off]), _ => None },
             }),
+            Source::Actions(actions) if actions.iter().any(|a| matches!(a, devices::Action::HueButtons(_))) =>
+                json!({"kind":"hue_buttons"}),
             Source::RemoteOnOff(_) => json!({"kind":"remote_on_off"}),
             Source::Command(command @ (devices::Command::Identify | devices::Command::StandardEffect |
                 devices::Command::StandardColorEffect | devices::Command::HueEffect | devices::Command::HueColorEffect)) => {
@@ -116,6 +135,7 @@ fn catalog_inventory() -> Result<()> {
         let mut device = Device::new("00:12:4b:00:00:00:00:01".into(), 1);
         device.model = profile["model"].as_str().map(str::to_owned);
         device.manufacturer = profile["manufacturer"].as_str().map(str::to_owned);
+        device.firmware = profile["observed"]["firmware"].as_str().map(str::to_owned);
         let definition = devices::definition_info(&device).context("missing selectable catalog profile")?;
         let features = devices::feature_snapshot(&device);
         endpoint(&mut device, 1).in_clusters.push(cluster::BASIC);
@@ -146,6 +166,9 @@ fn catalog_inventory() -> Result<()> {
                 }
             }
         }
+        if let Some(observed) = profile["observed"].get("endpoints") {
+            device.endpoints = serde_json::from_value(observed.clone())?;
+        }
         device.endpoints.sort_unstable_by_key(|ep| ep.id);
         if devices::catalog::tuya_state_report_only(&device) {
             assert!(feature_read_plan(&device, "on").is_err());
@@ -162,6 +185,7 @@ fn catalog_inventory() -> Result<()> {
         }
         let (reads, reports) = interview_attributes(&device, &features, &factors);
         let mut configuration = Vec::new();
+        let mut reporting_wire = Vec::new();
         if let Some(endpoint) = device.endpoint_with(cluster::BASIC) {
             for attribute in INTERVIEW_BASIC_ATTRIBUTES {
                 configuration.push(json!({"kind":"read","endpoint":endpoint,"cluster":cluster::BASIC,
@@ -178,6 +202,13 @@ fn catalog_inventory() -> Result<()> {
         for ((endpoint, cluster, manufacturer), fields) in reports {
             if bound.insert((endpoint, cluster), ()).is_none() {
                 configuration.push(json!({"kind":"bind","endpoint":endpoint,"cluster":cluster,"target_endpoint":HUB_ENDPOINT}));
+            }
+            if devices::philips::has_effect(&features) || matches!(device.model.as_deref(), Some("TRVZB" | "RDM001" | "RDM004" | "9290030171")) {
+                let configs: Vec<_> = fields.iter().map(|(_, config)| *config).collect();
+                reporting_wire.push(json!({"endpoint":endpoint,"cluster":cluster,
+                    "bind":zdo::bind_req([8,7,6,5,4,3,2,1],endpoint,cluster,[24,23,22,21,20,19,18,17],HUB_ENDPOINT),
+                    "configure":zcl::manufacturer_frame(0,manufacturer,7,zcl::cmd::CONFIGURE_REPORTING,
+                        &zcl::configure_reporting_payload(&configs))}));
             }
             for (_, field) in fields {
                 configuration.push(json!({"kind":"report","endpoint":endpoint,"cluster":cluster,
@@ -227,22 +258,48 @@ fn catalog_inventory() -> Result<()> {
             device,
         };
         let mut ota_device = view.device.clone();
+        // Negative controls need a device without any pre-existing OTA client.
+        let paired_route = Hub::ota_route_for_test(&ota_device);
+        for ep in &mut ota_device.endpoints {
+            ep.out_clusters.retain(|&id| id != cluster::OTA);
+        }
         let no_client_rejected = Hub::ota_route_for_test(&ota_device).is_none();
         let ota_client = endpoint(&mut ota_device, 240);
         ota_client.in_clusters.push(cluster::OTA);
         let server_only_rejected = Hub::ota_route_for_test(&ota_device).is_none();
         endpoint(&mut ota_device, 240).out_clusters.push(cluster::OTA);
         let ota_route = Hub::ota_route_for_test(&ota_device);
+        let battery_get = match crate::mqtt::get_request("battery", Some((&view.device, &view.features))) {
+            crate::mqtt::GetRequest::OptionalAttributes(cluster, ids, Some(ep)) if ids.len() == 1 =>
+                Some(json!({"endpoint":ep,"cluster":cluster,"wire":zcl::manufacturer_frame(
+                    0, None, 7, zcl::cmd::READ_ATTRIBUTES, &zcl::read_attributes_payload(ids))})),
+            _ => None,
+        };
+        let mut firmware_checks = Vec::new();
+        if view.device.model.as_deref() == Some("TRVZB") {
+            let mut variant = view.device.clone();
+            for version in ["1.3.9", "1.4.0", "1.4.9", "?"] {
+                variant.firmware = Some(version.into());
+                let snapshot = devices::feature_snapshot(&variant);
+                firmware_checks.push(json!({"firmware":version,
+                    "keys":snapshot.iter().map(|f|f.key.as_str()).collect::<Vec<_>>()}));
+            }
+        }
         rows.push(json!({
-            "ota_route":{"client_endpoint":ota_route,"missing_client_rejected":no_client_rejected,
+            "battery_get":battery_get, "firmware_checks": firmware_checks,
+            "time_checks": if view.device.model.as_deref()==Some("TRVZB") {
+                [-18000, 0, 10800].map(|offset| json!({"offset":offset,
+                    "wire":time_read_response(&[0, 7], 1_700_000_000, offset, devices::time_base(&view.device))})).to_vec()
+            } else { Vec::new() },
+            "ota_route":{"observed_endpoint":paired_route,"client_endpoint":ota_route,"missing_client_rejected":no_client_rejected,
                 "server_only_rejected":server_only_rejected},
-            "model":view.device.model,"manufacturer":view.device.manufacturer,"source":view.definition.as_ref().unwrap().source,
+            "model":view.device.model,"firmware":view.device.firmware,"manufacturer":view.device.manufacturer,"source":view.definition.as_ref().unwrap().source,
             "allows_ota":devices::catalog::allows_ota(&view.device),
             "tuya_query_on_announce":devices::catalog::query_on_announce(&view.device),
             "legacy_tuya_sensor":devices::catalog::legacy_tuya_sensor(&view.device),
             "ikea_via_color":devices::catalog::ikea_via_color(&view.device),
             "endpoints":view.device.endpoints,"exposes":crate::mqtt::exposes(&view),
-            "features":feature_sources,"configuration":configuration,
+            "features":feature_sources,"configuration":configuration,"reporting_wire":reporting_wire,
         }));
     }
     serde_json::to_writer(std::fs::File::create(directory.join("inventory-results.json"))?, &rows)?;

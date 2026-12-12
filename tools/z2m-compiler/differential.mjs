@@ -853,6 +853,12 @@ try {
         !Object.hasOwn(actual,"illuminance") && Number.isFinite(expected?.illuminance)) {
       diagnosis = {category:"reference_publishes_invalid_zcl_sentinel"};
     }
+    if (fixture.catalogAudit && !matched && !error && Object.keys(actual).length===0 &&
+        Object.keys(expected??{}).length===1 && fixture.endpoint===1 &&
+        ((fixture.cluster===1026 && fixture.input===-32768 && expected.temperature===-327.68) ||
+         (fixture.cluster===1029 && fixture.input===65535 && expected.humidity===655.35))) {
+      diagnosis={category:"reference_publishes_invalid_zcl_sentinel"};
+    }
     if (!matched && !error && fixture.domain==="zcl_battery_percent" && fixture.input>200 && fixture.input<255 &&
         Object.keys(actual).length===0 && Object.keys(expected ?? {}).length===1 && expected.battery===fixture.input/2) {
       diagnosis = {category:"reference_publishes_out_of_range_battery"};

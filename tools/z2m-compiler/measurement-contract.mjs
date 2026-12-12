@@ -55,3 +55,123 @@ export function measurementContracts(fromZigbee) {
     return result;
   };
 }
+
+// Replay the full 16-bit domains through the actual Modern Extend closures.
+// Never reuse a closure digest across attribute names or device definitions.
+export function sonoffMeasurements(native, mapped, device, clusters, Zcl) {
+  const result={};
+  for (const {key,source} of native.features) {
+    const proof=source.measurement_contract;
+    if (source.cluster===513) continue; // standard thermostat uses different MQTT names
+    const timer=key==="temporary_mode_duration" && source.cluster===0xfc11 && source.attribute===0x6015 &&
+      source.data_type===0x23 && proof?.min===0 && proof.max===86400;
+    if (!proof || source.endpoint!==1 || source.manufacturer!=null || (!timer && proof.max-proof.min!==65535)) continue;
+    const cluster=Zcl.Utils.getCluster(source.cluster,undefined,clusters);
+    const attr=Object.values(cluster.attributes).find(a=>a.ID===source.attribute);
+    if (!attr || attr.type!==source.data_type) continue;
+    const handlers=mapped.fromZigbee.filter(c=>c.cluster===cluster.name);
+    const invalid=source.attribute===0 ? ({1026:-32768,1029:65535})[source.cluster] : undefined;
+    let producer;
+    const types=["attributeReport","readResponse"];
+    const complete=types.every(type=>{
+      const data={}, bytes=Buffer.alloc((proof.max-proof.min+1)*9);
+      const msg={type,cluster:cluster.name,data,device,endpoint:device.getEndpoint(1)};
+      for (let raw=proof.min;raw<=proof.max;raw++) {
+        data[attr.name]=raw;
+        let count=0;
+        for (const handler of handlers) {
+          if (!handler.type.includes(type)) continue;
+          const output=handler.convert(mapped,msg,()=>{throw Error("Unexpected publish")},{},{device,mapped,state:{}});
+          if (output==null) continue;
+          if (output.then || Object.keys(output).length!==1 || !Number.isFinite(output[key])) return false;
+          if (producer!==undefined && producer!==handler) return false;
+          producer=handler;
+          count++;
+          if (raw===invalid) {
+            // ZCL MeasuredValue sentinel must not update the last measurement.
+            if (output[key]!==raw/100) return false;
+            continue;
+          }
+          const offset=9*(raw-proof.min);
+          bytes[offset]=1;
+          bytes.writeDoubleLE(output[key]===0 ? 0 : output[key],offset+1);
+        }
+        if (count===0 && key==="timer_mode_target_temp" && source.cluster===0xfc11 &&
+            source.attribute===0x6016 && raw===0) continue;
+        if (count!==1) return false;
+      }
+      return createHash("sha256").update(bytes).digest("hex")===proof.sha256;
+    });
+    if (complete) result[key]={...proof,endpoint:1,cluster:source.cluster,producer:mapped.fromZigbee.indexOf(producer),
+      message_types:types,invalid_sentinel:invalid};
+  }
+  return result;
+}
+
+export function temperatureUnitsContract(native, mapped, device, clusters) {
+  const field=native.features.find(f=>f.key==="temperature_units");
+  if (!field?.source.units_domain || field.source.endpoint!==1 ||
+      JSON.stringify(field.source.units_domain)!=='[[0,"celsius"],[1,"fahrenheit"]]') return;
+  const attr=clusters.customSonoffSnzb02d?.attributes.temperatureUnits;
+  if (attr?.ID!==7 || attr.type!==0x21) return;
+  const handlers=mapped.fromZigbee.filter(c=>c.cluster==="customSonoffSnzb02d");
+  let producer;
+  for (const type of ["attributeReport","readResponse"]) {
+    const msg={type,cluster:"customSonoffSnzb02d",device,endpoint:device.getEndpoint(1),data:{}};
+    for (let raw=0;raw<=65535;raw++) {
+      msg.data.temperatureUnits=raw;
+      let handled=0;
+      for (const handler of handlers) {
+        if (!handler.type.includes(type)) continue;
+        try {
+          const out=handler.convert(mapped,msg,()=>{throw Error("Unexpected publish")},{},{device,mapped,state:{}});
+          if (out==null) continue;
+          if (raw>1 || Object.keys(out).length!==1 || out.temperature_units!==field.source.units_domain[raw][1]) return;
+          if (producer && handler!==producer) return;
+          producer=handler;
+          handled++;
+        } catch (error) {
+          if (raw<2 || handler!==producer || error.message!=="Expected one of: 0, 1, got: '"+raw+"'") return;
+          handled++;
+        }
+      }
+      if (handled!==1) return;
+    }
+  }
+  return {endpoint:1,cluster:0xfc11,attribute:7,producer:mapped.fromZigbee.indexOf(producer),
+    matched_values:2,invalid_values:65534,message_types:["attributeReport","readResponse"]};
+}
+
+// Hash both upstream message paths independently, including invalid temperatures.
+export function thermostatMeasurements(native,mapped,device,converter) {
+  const producers=mapped.fromZigbee.filter(c=>c.cluster==="hvacThermostat" &&
+    c.type.some(t=>["attributeReport","readResponse"].includes(t)));
+  if (producers.length!==1 || producers[0]!==converter) return {};
+  const result={};
+  for (const [key,attr,name,property,min,max] of [
+    ["temperature",0,"localTemp","local_temperature",-32768,32767],
+    ["setpoint",18,"occupiedHeatingSetpoint","occupied_heating_setpoint",-32768,32767],
+    ["temperature_calibration",16,"localTemperatureCalibration","local_temperature_calibration",-128,127],
+  ]) {
+    const source=native.features.find(f=>f.key===key)?.source, proof=source?.measurement_contract;
+    if (source?.cluster!==513 || source.attribute!==attr || source.endpoint!==1 || source.manufacturer!==null ||
+        proof?.min!==min || proof.max!==max) continue;
+    const types=["attributeReport","readResponse"];
+    if (types.every(type=>{
+      if (!converter.type.includes(type)) return false;
+      const bytes=Buffer.alloc((max-min+1)*9);
+      const msg={type,data:{},device,endpoint:device.getEndpoint(1),cluster:"hvacThermostat"};
+      for(let raw=min;raw<=max;raw++){
+        msg.data[name]=raw;
+        const out=converter.convert(mapped,msg,undefined,{},{device,mapped,state:{}});
+        if (attr!==16 && raw < -27315 && !Object.keys(out??{}).length) continue;
+        if (!Number.isFinite(out?.[property]) || Object.keys(out).length!==1) return false;
+        const pos=(raw-min)*9;
+        bytes[pos]=1;
+        bytes.writeDoubleLE(out[property],pos+1);
+      }
+      return createHash("sha256").update(bytes).digest("hex")===proof.sha256;
+    })) result[property]={...proof,producer:mapped.fromZigbee.indexOf(converter),message_types:types,endpoint:1,cluster:513};
+  }
+  return result;
+}

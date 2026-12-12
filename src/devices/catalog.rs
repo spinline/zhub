@@ -18,15 +18,21 @@ use crate::tuya::dp_type;
 use crate::zcl::{cluster, types};
 
 const BUNDLED: &str = include_str!("../../profiles/default.json");
-const PHILIPS: &str = include_str!("../../profiles/philips.json");
-const SONOFF: &str = include_str!("../../profiles/sonoff.json");
 const FILE_NAME: &str = "device-profiles.json";
 const LEGACY_TUYA_DIGESTS: &str = include_str!("../../profiles/legacy-tuya-digests.txt");
 const MAX_CATALOG_BYTES: u64 = 1024 * 1024;
 static BUNDLED_CATALOG: OnceLock<Catalog> = OnceLock::new();
-static PHILIPS_CATALOG: OnceLock<Catalog> = OnceLock::new();
-static SONOFF_CATALOG: OnceLock<Catalog> = OnceLock::new();
 static LOCAL_CATALOG: OnceLock<LocalCatalog> = OnceLock::new();
+// Standalone unit tests read a compiler-generated sample from disk.
+// Differential runs replace it with the supplied complete release catalog.
+#[cfg(test)]
+static GENERATED: std::sync::LazyLock<std::sync::RwLock<Option<Arc<Catalog>>>> =
+    std::sync::LazyLock::new(|| {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/automatic.zpc");
+        let catalog = Catalog::packed(&path, true).unwrap();
+        std::sync::RwLock::new(Some(Arc::new(catalog)))
+    });
+#[cfg(not(test))]
 static GENERATED: std::sync::RwLock<Option<Arc<Catalog>>> = std::sync::RwLock::new(None);
 pub const PACKED_FILE: &str = "device-catalog.zpc";
 const PREVIOUS_FILE: &str = "device-catalog.previous";
@@ -163,6 +169,7 @@ struct LoadedProfile {
     model: Option<Shared<str>>,
     manufacturer: Option<Shared<str>>,
     definition: Shared<Definition>,
+    legacy_valve: Option<Shared<Definition>>,
     display_model: Option<Shared<str>>,
     revision: [u8; 32],
     query_on_announce: bool,
@@ -467,22 +474,34 @@ impl Profile {
         mqtt_on_off.extend(features.iter().filter(|feature| feature.endpoint.is_some()
             && matches!(feature.source, Source::Attr { write: Write::OnOff, .. }))
             .map(|feature| feature.key.clone()));
+        let definition = Definition {
+            fingerprint: &[],
+            vendor: self.vendor.map_or(Shared::Static("Tuya"), Shared::owned),
+            description: Shared::owned(self.description),
+            name: self.name.map(Shared::owned),
+            card: self.card,
+            features: Shared::Owned(features.into()),
+            binds: Shared::Owned(self.binds.into()),
+            time_base: self.time_base,
+            tuya_time_since_2000: self.tuya_time_since_2000,
+        };
+        // Firmware is per device, while the catalog cache is per fingerprint.
+        let legacy_valve = (self.model == "TRVZB" && definition.vendor == "SONOFF"
+            && definition.features.iter().any(|f| f.key == "screen_orientation")).then(|| {
+            let features: Vec<_> = definition.features.iter()
+                .filter(|f| f.key != "screen_orientation").cloned().collect();
+            Shared::Owned(Arc::new(Definition {
+                features: Shared::Owned(features.into()),
+                ..definition.clone()
+            }))
+        });
         LoadedProfile {
+            legacy_valve,
             model: None,
             manufacturer: None,
             revision: [0; 32],
             display_model: self.display_model.map(Shared::owned),
-            definition: Shared::Owned(Arc::new(Definition {
-                fingerprint: &[],
-                vendor: self.vendor.map_or(Shared::Static("Tuya"), Shared::owned),
-                description: Shared::owned(self.description),
-                name: self.name.map(Shared::owned),
-                card: self.card,
-                features: Shared::Owned(features.into()),
-                binds: Shared::Owned(self.binds.into()),
-                time_base: self.time_base,
-                tuya_time_since_2000: self.tuya_time_since_2000,
-            })),
+            definition: Shared::Owned(Arc::new(definition)),
             query_on_announce: self.query_on_announce,
             legacy_tuya_sensor: self.legacy_tuya_sensor,
             tuya_state_report_only: self.tuya_state_report_only,
@@ -1167,6 +1186,20 @@ impl Catalog {
 }
 
 impl LoadedProfile {
+    fn for_device(&self, device: &Device) -> Shared<Definition> {
+        if let Some(legacy) = &self.legacy_valve {
+            let version = device.firmware.as_deref().and_then(|s| {
+                let mut parts = s.split('.');
+                let v: [u32; 3] = [parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?];
+                parts.next().is_none().then_some(v)
+            });
+            if !version.is_some_and(|v| v >= [1, 4, 0]) {
+                return legacy.clone();
+            }
+        }
+        self.definition.clone()
+    }
+
     fn matches(&self, model: Option<&str>, manufacturer: Option<&str>) -> bool {
         self.model.as_deref() == model && self.manufacturer.as_deref() == manufacturer
     }
@@ -1176,10 +1209,6 @@ fn resolved_profile(device: &Device) -> Option<(&'static str, Arc<LoadedProfile>
     LOCAL_CATALOG.get().and_then(|catalog| catalog.resolve(device, || GENERATED.read().unwrap().clone()))
         .or_else(|| BUNDLED_CATALOG.get_or_init(|| Catalog::embedded(BUNDLED.as_bytes(), true)
             .expect("bundled device profiles are valid")).profile(device, true).map(|profile| ("bundled", profile)))
-        .or_else(|| SONOFF_CATALOG.get_or_init(|| Catalog::embedded(SONOFF.as_bytes(), false)
-            .expect("bundled SONOFF profiles are valid")).profile(device, false).map(|profile| ("bundled", profile)))
-        .or_else(|| PHILIPS_CATALOG.get_or_init(|| Catalog::embedded(PHILIPS.as_bytes(), false)
-            .expect("bundled Philips profiles are valid")).profile(device, false).map(|profile| ("bundled", profile)))
         .or_else(|| {
             if super::native_definition(device).is_some() { return None; }
             let catalog = GENERATED.read().unwrap().clone()?;
@@ -1197,11 +1226,11 @@ fn profile(device: &Device) -> Option<Arc<LoadedProfile>> {
 }
 
 pub(super) fn definition_with_source(device: &Device) -> Option<(Shared<Definition>, &'static str)> {
-    resolved_profile(device).map(|(source, profile)| (profile.definition.clone(), source))
+    resolved_profile(device).map(|(source, profile)| (profile.for_device(device), source))
 }
 
 pub(super) fn definition(device: &Device) -> Option<Shared<Definition>> {
-    profile(device).map(|profile| profile.definition.clone())
+    profile(device).map(|profile| profile.for_device(device))
 }
 
 pub(crate) fn query_on_announce(device: &Device) -> bool {
@@ -1389,7 +1418,7 @@ pub fn status(directory: &Path) -> serde_json::Value {
         Index::Packed { metadata, .. } => Some(metadata),
         _ => None,
     });
-    let loaded = [LOCAL_CATALOG.get().map(|local| &local.catalog), BUNDLED_CATALOG.get(), SONOFF_CATALOG.get(), PHILIPS_CATALOG.get(), generated.as_deref()]
+    let loaded = [LOCAL_CATALOG.get().map(|local| &local.catalog), BUNDLED_CATALOG.get(), generated.as_deref()]
         .into_iter().flatten().map(|catalog| catalog.cache.lock().unwrap().len()).sum::<usize>();
     serde_json::json!({
         "metadata": metadata,
@@ -1471,6 +1500,16 @@ pub fn rollback(directory: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn sensor_fixture() -> serde_json::Value {
+        let catalog = GENERATED.read().unwrap().clone().unwrap();
+        let key = fingerprint(Some("SNZB-02P"), None);
+        let record = (0..catalog.index.len()).map(|i| catalog.record(i).unwrap())
+            .find(|record| record.hash == key).unwrap();
+        let CatalogSource::Disk(file) = &catalog.source else { panic!("expected packed test fixture") };
+        let mut bytes = vec![0; record.size as usize];
+        file.lock().unwrap().read_exact_at(&mut bytes, record.offset).unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
     use serde_json::json;
 
     #[test]
@@ -1603,7 +1642,7 @@ mod tests {
         assert!(local.catalog.cache.lock().unwrap().is_empty());
         let (source, original) = local.resolve(&device, || None).unwrap();
         assert_eq!(source, "legacy_tuya");
-        let unrelated = Arc::new(Catalog::embedded(SONOFF.as_bytes(), false).unwrap());
+        let unrelated = GENERATED.read().unwrap().clone().unwrap();
         let (source, _) = local.resolve(&device, || Some(unrelated)).unwrap();
         assert_eq!(source, "legacy_tuya");
 
@@ -1629,7 +1668,7 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let staged = dir.join("incoming.next");
         let bytes = |description| {
-            let mut profile = serde_json::from_str::<serde_json::Value>(SONOFF).unwrap()["profiles"][0].clone();
+            let mut profile = sensor_fixture();
             profile["description"] = json!(description);
             packed_fixture(&profile, description)
         };
@@ -1706,38 +1745,39 @@ mod tests {
         assert!(scan_index(Cursor::new(serde_json::to_vec(&examples).unwrap()), false, |_, _, _| Ok(())).is_err());
         assert!(scan_index(Cursor::new(br#"{"version":2,"profiles":[]}"#), false, |_, _, _| Ok(())).is_err());
 
-        let mut sonoff: serde_json::Value = serde_json::from_str(SONOFF).unwrap();
+        let mut sonoff = json!({"version":1, "profiles":[sensor_fixture()]});
         sonoff["profiles"][0]["features"][0]["dp"] = json!(1);
         assert!(scan_index(Cursor::new(serde_json::to_vec(&sonoff).unwrap()), false, |_, _, _| Ok(())).is_err());
     }
 
     #[test]
-    fn bundled_snzb_02p_preserves_the_compiled_definition() {
+    fn catalog_snzb_02p_preserves_the_compiled_definition() {
         assert_profile_parity("SNZB-02P", &super::super::sonoff::SNZB_02P);
     }
 
     #[test]
-    fn bundled_snzb_02d_preserves_the_compiled_definition() {
+    fn catalog_snzb_02d_preserves_the_compiled_definition() {
         assert_profile_parity("SNZB-02D", &super::super::sonoff::SNZB_02D);
     }
 
     #[test]
-    fn bundled_trvzb_preserves_the_compiled_definition() {
+    fn catalog_trvzb_preserves_the_compiled_definition() {
         assert_profile_parity("TRVZB", &super::super::sonoff::TRVZB);
     }
 
     fn assert_profile_parity(model: &str, previous: &Definition) {
         let mut device = Device::new("00:00:00:00:00:00:00:01".into(), 1);
         device.model = Some(model.into());
-        let bundled = super::super::definition(&device).unwrap();
-        assert_eq!(bundled.vendor, previous.vendor);
-        assert_eq!(bundled.description, previous.description);
-        assert_eq!(bundled.name, previous.name);
-        assert_eq!(bundled.card, previous.card);
-        assert_eq!(&*bundled.binds, &*previous.binds);
-        assert_eq!(bundled.time_base, previous.time_base);
-        assert_eq!(bundled.tuya_time_since_2000, previous.tuya_time_since_2000);
-        assert_eq!(json!(bundled.features), json!(previous.features));
+        assert_eq!(super::super::definition_info(&device).unwrap().source, "generated");
+        let current = super::super::definition(&device).unwrap();
+        assert_eq!(current.vendor, previous.vendor);
+        assert_eq!(current.description, previous.description);
+        assert_eq!(current.name, previous.name);
+        assert_eq!(current.card, previous.card);
+        assert_eq!(&*current.binds, &*previous.binds);
+        assert_eq!(current.time_base, previous.time_base);
+        assert_eq!(current.tuya_time_since_2000, previous.tuya_time_since_2000);
+        assert_eq!(json!(current.features), json!(previous.features));
         let source = |feature: &Feature| match feature.source.clone() {
             Source::Attr {
                 cluster,
@@ -1750,7 +1790,7 @@ mod tests {
             } => (cluster, attr, ty, manufacturer, write, report, conv.clone()),
             _ => panic!("{} must be a ZCL attribute", feature.key),
         };
-        for (new, old) in bundled.features.iter().zip(previous.features.iter()) {
+        for (new, old) in current.features.iter().zip(previous.features.iter()) {
             if matches!(old.source, Source::ThermostatSchedule) {
                 assert!(matches!(new.source, Source::ThermostatSchedule));
                 continue;
@@ -1797,7 +1837,7 @@ mod tests {
             Some(previous.name.as_deref().unwrap_or(model))
         );
         device.manufacturer = Some("SONOFF".into());
-        assert_eq!(json!(super::super::definition(&device).unwrap().features), json!(bundled.features));
+        assert_eq!(json!(super::super::definition(&device).unwrap().features), json!(current.features));
         device.model = None;
         assert!(definition(&device).is_none());
     }
