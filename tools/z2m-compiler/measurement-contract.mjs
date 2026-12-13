@@ -175,3 +175,51 @@ export function thermostatMeasurements(native,mapped,device,converter) {
   }
   return result;
 }
+
+// The channel suffix, endpoint and actual upstream converters are checked
+// separately for each fingerprint. Raw states span uint16, SET stops at 12 h.
+export async function sceneTimerContracts(native,mapped,device,tuya) {
+  const result={};
+  const setter=mapped.toZigbee.find(c=>c.key?.includes("countdown") && c.convertSet);
+  if (!setter || setter!==tuya.tz.on_off_countdown) return result;
+  const standard=tuya.modernExtend.tuyaOnOff({onOffCountdown:true}).fromZigbee;
+  const readers=standard.slice(1,3).map(c=>mapped.fromZigbee.find(f=>f.cluster==="genOnOff" &&
+    f.convert.toString()===c.convert.toString() && ["attributeReport","readResponse"].every(type=>f.type.includes(type))));
+  if (readers.some(c=>!c) || readers[0]!==tuya.fz.on_off_countdown) return result;
+  for (const {key,source} of native.features) {
+    const proof=source.timer_domain;
+    if (!proof || !source.tuya_countdown || source.cluster!==6 || source.attribute!==0x4001 ||
+        source.data_type!==0x21 || source.manufacturer!=null || proof.endpoint!==source.endpoint ||
+        proof.identity!==65536 || proof.encoded!==43201 || proof.rejected!==22335) continue;
+    const ep=device.getEndpoint(source.endpoint);
+    if (!ep) continue;
+    const meta={device,mapped,state:{},options:{},message:{},endpoint_name:key==="countdown"?undefined:"l"+ep.ID};
+    try {
+      for (const [i,field] of ["onTime","offWaitTime"].entries()) {
+        for (const type of ["attributeReport","readResponse"]) {
+          const msg={device,endpoint:ep,type,cluster:"genOnOff",data:{}};
+          for (let raw=0;raw<=65535;raw++) {
+            msg.data[field]=raw;
+            const output=readers[i].convert(mapped,msg,undefined,{},meta);
+            if (output?.[key]!==raw || Object.keys(output).length!==1) throw Error(field+" at "+raw);
+          }
+        }
+      }
+      let sent=0;
+      const entity={...ep,async command(cluster,command,data,options) {
+        const seconds=meta.message.countdown;
+        if (cluster!=="genOnOff" || command!=="onWithTimedOff" || options?.manufacturerCode!=null ||
+            data.ctrlbits!==0 || data.ontime!==seconds || data.offwaittime!==seconds ||
+            Object.keys(data).length!==3) throw Error("Unexpected timer frame at "+seconds);
+        sent++;
+      }};
+      for (let seconds=0;seconds<=43200;seconds++) {
+        meta.message.countdown=seconds;
+        await setter.convertSet(entity,"countdown",seconds,meta);
+        if (sent!==seconds+1) throw Error("Unexpected timer frame count at "+seconds);
+      }
+      result[key]={...proof,verified:true};
+    } catch(error) { result[key]={verified:false,error:error.message}; }
+  }
+  return result;
+}

@@ -337,6 +337,15 @@ function main([action, ...args]) {
     return;
   }
   const profiles = result.profiles;
+  if (profiles.some(p=>p.extends?.some(e=>e.type==="remote_on_off" && e.commands.includes("tuya_scene")))) {
+    metadata.compatibility.required_capabilities.push("tuya_scene_v1");
+  }
+  if (profiles.some(p=>p.extends?.some(e=>e.tuya_countdown))) {
+    metadata.compatibility.required_capabilities.push("tuya_relay_countdown_v1");
+  }
+  if (profiles.some(profile => profile.legacy_tuya_relay)) {
+    metadata.compatibility.required_capabilities.push("legacy_tuya_relay_v1");
+  }
   if (profiles.some(profile => profile.legacy_tuya_sensor)) {
     metadata.compatibility.required_capabilities.push("legacy_tuya_sensors_v1");
   }

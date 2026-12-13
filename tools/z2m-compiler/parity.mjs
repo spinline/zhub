@@ -12,7 +12,7 @@ import { pack } from "./pack.mjs";
 import { compareExposes, normalizeExposes } from "./parity-schema.mjs";
 import { valveLifecycle, verifyHueReporting, captureConfigure, compareSetup, ikeaLifecycleContract, tuyaRegistryContract, tuyaSnapshotEndpoint, tuyaNumericBinaryContracts, captureLegacyIasInterview } from "./parity-setup.mjs";
 import { buildCases } from "./parity-cases.mjs";
-import { thermostatMeasurements, measurementContracts, sonoffMeasurements, temperatureUnitsContract } from "./measurement-contract.mjs";
+import { sceneTimerContracts, thermostatMeasurements, measurementContracts, sonoffMeasurements, temperatureUnitsContract } from "./measurement-contract.mjs";
 import { fingerprintExposes, ts } from "../tuya-catalog/import.mjs";
 import { assessBehavior, groupByFingerprint, ikeaLifecycleResult, markdown, summarize, compareExpandedCoverage, describeNewTuyaProfiles } from "./parity-report.mjs";
 
@@ -315,9 +315,14 @@ try {
     }
     if (native.features.some(feature=>feature.source.kind==="tuya")) {
       row.tuya_datapoints=true;
+      if (native.legacy_tuya_relay) row.legacy_relay_channels=native.features.length;
       if (native.legacy_tuya_sensor) row.legacy_tuya_sensor=true;
       const binaryContracts=tuyaNumericBinaryContracts(mapped,native,tuya);
       if (binaryContracts.length) row.tuya_numeric_binary_contracts=binaryContracts;
+    }
+    if (native.features.some(f=>f.source.timer_domain))
+      row.scene_timers=await sceneTimerContracts(native,mapped,primary.adapter,tuya);
+    if (row.tuya_datapoints || native.features.some(f=>f.source.tuya_scene)) {
       const lifecycle=await tuyaRegistryContract(reference,primary.adapter,mapped,native,tuya);
       if (lifecycle) row.lifecycle_validation=lifecycle;
     }

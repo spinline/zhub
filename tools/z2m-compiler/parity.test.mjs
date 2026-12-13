@@ -1,9 +1,9 @@
-import { tuyaRawIntegerWrites, tuyaSteppedWrites } from "./parity-cases.mjs";
+import { tuyaReportTypes, tuyaRawIntegerWrites, tuyaSteppedWrites } from "./parity-cases.mjs";
 import { hueAvailabilityVerified, compareSetup } from "./parity-setup.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { normalizeExposes, compareExposes } from "./parity-schema.mjs";
-import { valveStateContract, batteryAccessExtension, valveByteContract, sonoffGridComplete, assessBehavior, brightnessContractComplete, markdown, summarize } from "./parity-report.mjs";
+import { sceneStateProof, timerWireProof, legacyToggleProof, tuyaStateProof, valveStateContract, batteryAccessExtension, valveByteContract, sonoffGridComplete, assessBehavior, brightnessContractComplete, markdown, summarize } from "./parity-report.mjs";
 import { measurementContracts } from "./measurement-contract.mjs";
 import { createHash } from "node:crypto";
 
@@ -706,4 +706,97 @@ test("thermostat aliases require the same values, both paths and a full converte
   cases[0].actual.temperature_calibration=-12.8;
   cases[0].actual[key]=1;
   assert.ok(!valveStateContract(row,key,cases));
+});
+
+test("legacy brightness state proves every valid and reserved byte in both report paths", () => {
+  const values=["low","middle","high","strong"];
+  const feature={type:"enum",mqtt_property:"brightness_state",values};
+  const types=["commandDataResponse","commandDataReport"];
+  const converters={from:[{cluster:"manuSpecificTuya",types}]};
+  const cases=[];
+  for (const [message_type,cmd] of tuyaReportTypes) {
+    for (let input=0;input<256;input++) {
+      const active=types.includes(message_type);
+      const known=active && input<4;
+      const expected=known ? {brightness_state:values[input]} : {};
+      cases.push({domain:active?"tuya_dp_wire":"legacy_tuya_ignored_report",message_type,input,
+        cluster:0xef00,data:[25,1,cmd,0,1,1,4,0,1,input],status:"matched",expected,actual:{...expected},
+        property_producers:known?{brightness_state:[0]}:{},converter_indices:active?[0]:[]});
+    }
+  }
+  const proof=()=>tuyaStateProof(feature,cases,converters,null,true);
+  assert.deepEqual(proof(),[]);
+  cases[255].actual={brightness_state:"low"};
+  assert.equal(proof(),undefined);
+  cases[255].actual={};
+  cases[260].converter_indices=[];
+  assert.equal(proof(),undefined);
+  cases[260].converter_indices=[0];
+  cases.splice(2,1);
+  assert.equal(proof(),undefined);
+});
+
+test("legacy toggle proof requires inversion on the correct DP and rejection without state", () => {
+  const frame = value => [{endpoint:1,cluster:0xef00,manufacturer:null,frame_type:1,command:0,payload:[2,1,0,1,value]}];
+  const feature = {mqtt_property:"state_l2",value_toggle:"TOGGLE"};
+  const proof = {channel:"l2",dp:2,endpoint:1,on_off_verified:true};
+  const cases = [{message:{state_l2:"ON"}},{message:{state_l2:"OFF"}},
+    ...["unknown","on","off"].map((name,i)=>({
+      tuya_toggle_case:name,tuya_relay_state:[undefined,true,false][i],tuya_dp:2,endpoint:1,channel:"l2",
+      message:{state_l2:"TOGGLE"},status:i===1?"matched":"different",expected:{frames:frame(0)},
+      actual:i ? {frames:frame(i-1)} : {rejected:true,reason:"state is unknown",frames:[]}
+    }))];
+  assert.equal(legacyToggleProof(feature,cases,proof),true);
+  assert.equal(legacyToggleProof(feature,cases.slice(1),proof),false);
+  assert.equal(legacyToggleProof(feature,cases,{...proof,dp:1}),false);
+  for (const i of [2,4]) {
+    const altered = structuredClone(cases);
+    altered[i].actual = {frames:frame(0)};
+    assert.equal(legacyToggleProof(feature,altered,proof),false);
+  }
+});
+
+test("Tuya scene initialization requires Basic reads on both sides of binding", () => {
+  const basic=[4,0,1,5,7,65534].map(attribute=>({kind:"read",cluster:0,endpoint:1,attribute,manufacturer:null}));
+  const bind={kind:"bind",cluster:6,endpoint:1,target_endpoint:1};
+  const expected={operations:[...basic,bind,...basic],unknownReads:[]};
+  assert.equal(compareSetup(expected,expected.operations,{}).status,"sampled_match");
+  assert.equal(compareSetup(expected,[...basic,bind],{}).status,"different");
+  assert.equal(compareSetup(expected,[...basic,...basic,bind],{}).status,"different");
+});
+
+test("scene enum proof fails closed on dropped bytes, unexpected errors or unsafe output", () => {
+  const f={path:["switch_mode"],mqtt_property:"switch_mode_l2",endpoint:"l2",endpoint_id:2,
+    type:"enum",values:["scene","switch"]};
+  const cases=Array.from({length:512},(_,i)=>{
+    const raw=i%256, read=i>=256;
+    const actual=raw<2 ? {switch_mode_l2:raw?"scene":"switch"} : {};
+    return {feature:f.mqtt_property,domain:"tuya_scene_enum",cluster:0xe001,endpoint:2,
+      data:[24,0,read?1:10,32,208,...(read?[0]:[]),48,raw],input:raw,
+      message_type:read?"readResponse":"attributeReport",actual,expected:raw<2?actual:null,
+      status:raw<2?"matched":"unverified",reason:"Expected one of: 0, 1, got: '"+raw+"'"};
+  });
+  assert.equal(sceneStateProof(f,cases).exceptions.length,508);
+  assert.equal(sceneStateProof(f,cases.slice(1)),undefined);
+  for (const patch of [{endpoint:1},{reason:"timeout"},{actual:{switch_mode_l2:"scene"}},{input:4}]) {
+    assert.equal(sceneStateProof(f,cases.with(3,{...cases[3],...patch})),undefined);
+  }
+});
+
+test("timer write proof needs full domain evidence, correct wire target and safe rejection", () => {
+  const feature={type:"numeric",path:["countdown"],mqtt_property:"countdown_l2",endpoint:"l2",endpoint_id:2,
+    value_min:0,value_max:43200,value_step:1,unit:"s"};
+  const proof={verified:true,endpoint:2,identity:65536,encoded:43201,rejected:22335};
+  const writes=[0,1,60,255,256,43199,43200].map(value=>{
+    const frames=[{endpoint:2,cluster:6,manufacturer:null,command:66,frame_type:1,
+      payload:[0,value&255,value>>8,value&255,value>>8]}];
+    return {status:"matched",endpoint:2,message:{countdown_l2:value},expected:{frames},actual:{frames}};
+  });
+  for (const value of [-1,0.5,43201,65535]) writes.push({status:"matched_rejection",endpoint:2,
+    message:{countdown_l2:value},expected:{rejected:true},actual:{rejected:true,frames:[]}});
+  assert(timerWireProof(feature,"set",writes,proof));
+  assert(!timerWireProof(feature,"set",writes,{...proof,encoded:43200}));
+  assert(!timerWireProof(feature,"set",writes.slice(0,-1),proof));
+  writes[0].actual.frames[0].endpoint=1;
+  assert(!timerWireProof(feature,"set",writes,proof));
 });

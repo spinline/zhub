@@ -21,13 +21,17 @@ export function tuyaNumericBinaryContracts(mapped, native, tuya) {
 }
 
 export async function tuyaRegistryContract(reference, device, mapped, native, tuya) {
+  const scene=native.model==="TS0726" && native.features.some(f=>f.source.tuya_scene);
   if (!mapped.onEvent || typeof native.tuya_query_on_announce!=="boolean" ||
-      !native.features.length || native.features.some(feature=>feature.source.kind!=="tuya") ||
-      mapped.fromZigbee.some(converter=>converter.cluster!=="manuSpecificTuya")) return;
+      !native.features.length || !scene && (native.features.some(feature=>feature.source.kind!=="tuya") ||
+      mapped.fromZigbee.some(converter=>converter.cluster!=="manuSpecificTuya"))) return;
   const raw=await reference.findDefinition(device);
   const announce=native.tuya_query_on_announce;
   const options=announce ? {dp:true,queryOnDeviceAnnounce:true} : {dp:true};
-  const known=tuya.modernExtend.tuyaBase(options).onEvent;
+  if (scene && announce) return;
+  const known=[...tuya.modernExtend.tuyaBase(scene ? {} : options).onEvent];
+  if (scene && raw?.extend?.length===3)
+    known.push(...tuya.clusters.addTuyaCommonPrivateCluster().onEvent);
   const handlers=[raw?.onEvent,...(raw?.extend ?? []).flatMap(extend=>extend.onEvent ?? [])].filter(Boolean);
   if (handlers.length!==known.length || handlers.some((handler,index)=>handler.toString()!==known[index].toString())) return;
   const clusters=[], expected=[];
@@ -40,15 +44,27 @@ export async function tuyaRegistryContract(reference, device, mapped, native, tu
     for (const handler of known) await handler({type:"start",data:data(deviceFor(expected))});
     await mapped.onEvent({type:"start",data:data(probe)});
     if (!isDeepStrictEqual(clusters,expected)) return;
-    // These registrations contain no wire actions. The profile exclusively
-    // consumes the main Tuya DP cluster, which these extensions never replace.
+    // Registration must not replace the MCU data cluster. Scene switches
+    // also use the private enum attributes and the Tuya action command.
+    if (scene) {
+      const byId=new Map(clusters.map(({definition:c})=>[c.ID,c]));
+      if (byId.size!==clusters.length || byId.get(6)?.commands?.tuyaAction?.ID!==0xfd) return;
+      for (const [cluster,name,attribute] of [[6,"tuyaBacklightSwitch",0x5000],[6,"tuyaBacklightMode",0x8001],
+          [0xe001,"powerOnBehavior",0xd010],[0xe001,"switchMode",0xd020]]) {
+        const info=byId.get(cluster)?.attributes?.[name];
+        if (info?.ID!==attribute || info.type!==0x30 || !info.write) return;
+        if (name==="tuyaBacklightMode" && !native.features.some(f=>f.key==="indicator_mode")) continue;
+        const attrs=native.features.map(f=>f.source).filter(s=>s.cluster===cluster && s.attribute===attribute);
+        if (!attrs.length || attrs.some(a=>a.data_type!==info.type || a.manufacturer!=null)) return;
+      }
+    }
     if (clusters.some(({definition})=>definition.ID===0xef00)) return;
     const events=["deviceJoined","deviceNetworkAddressChanged","deviceOptionsChanged","deviceInterview","stop"];
     if (!announce) events.push("deviceAnnounce");
     for (const type of events)
       await mapped.onEvent({type,data:data(probe)});
     if (!isDeepStrictEqual(clusters,expected)) return;
-    return {verified:!announce,scope:announce ? "tuya_dp_announce_query" : "tuya_dp_registry_only",
+    return {verified:!announce,scope:scene ? "tuya_scene_registry" : announce ? "tuya_dp_announce_query" : "tuya_dp_registry_only",
       clusters:clusters.map(({name,definition})=>[name,definition.ID])};
   } catch { return undefined; }
 }
@@ -258,6 +274,14 @@ export function compareSetup(expected, native, Zcl) {
   }
   const additional = [...remaining].map(index=>normalized[index]);
   const changes = additional.filter(operation=>operation.kind !== "read");
+  // The two Tuya initialization reads straddle the binding operations.
+  // Merely finding the same set of attributes cannot prove this sequence.
+  const magic=[4,0,1,5,7,65534].map(attribute=>({kind:"read",endpoint:1,cluster:0,manufacturer:null,attribute}));
+  const binds=expected.operations.filter(op=>op.kind==="bind");
+  if (binds.length && isDeepStrictEqual(expected.operations,[...magic,...binds,...magic]) &&
+      !isDeepStrictEqual(normalized.filter(op=>op.kind==="bind" || op.kind==="read" && op.cluster===0 &&
+        magic.some(read=>read.attribute===op.attribute)),expected.operations))
+    orderDifferences.push({first:magic[0],then:binds[0],reason:"Tuya initialization must bracket all bindings"});
   const status = expected.error ? "incomplete" : missing.length || changes.length || orderDifferences.length ? "different" :
     expected.unknownReads.length ? "incomplete" : expected.operations.length || changes.length ? "sampled_match" : "not_applicable";
   const classified = changes.map(operation=>({

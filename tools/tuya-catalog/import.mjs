@@ -552,12 +552,42 @@ export function fingerprintExposes(node, manufacturer, comparedManufacturers) {
   });
 }
 
+// legacy.tuya_air_quality uses different DP layouts for the same TS0601 model.
+// Accept only the declared sensor presets. No GET, initialization or writes.
+function airQualityFeatures(exposes, manufacturer, temperature) {
+  const keeper = ["_TZE200_dwcarsat", "_TZE204_dwcarsat"].includes(manufacturer);
+  const scaled = manufacturer === "_TZE200_ryfmq5rl";
+  const alternate = keeper || scaled || manufacturer === "_TZE200_mja3fuja";
+  const fields = new Map([
+    ["e.temperature()", {...temperature, dp:18}],
+    ["e.humidity()", {key:"humidity", label:"Humidity", dp:19, kind:number("%",10)}],
+    ["e.co2()", {key:"co2", label:"CO2", dp:alternate ? 22 : 2, kind:number("ppm")}],
+    ['e.voc().withUnit("ppb")', {key:"voc", label:"VOC", dp:21, kind:number("ppb",scaled ? 10 : 1)}],
+    ['e.formaldehyd().withUnit("µg/m³")', {key:"formaldehyd", label:"Formaldehyde",
+      dp:keeper ? 20 : alternate ? 2 : 22, kind:number("µg/m³",scaled ? 100 : 1)}],
+  ]);
+  // The preset advertises 999, but the converter discards only values above 1000.
+  if (keeper) fields.set("e.pm25().withValueMin(0).withValueMax(999).withValueStep(1)", {
+    key:"pm25", label:"PM2.5", dp:2, kind:{type:"transform", unit:"µg/m³", min:0, max:999, step:1,
+      operations:[{op:"require_range", min:0, max:1000}]},
+  });
+  return items(exposes,"air quality exposes").map(node=>{
+    const key=node.getText();
+    const field=fields.get(key);
+    requireThat(field && fields.delete(key), "unverified or duplicate air quality mapping: "+key);
+    return {place:"card", ...field};
+  });
+}
+
 function legacyEnvironmentSensor(definition, manufacturer, model) {
   const inbound = items(property(definition, "fromZigbee"), "legacy sensor converters");
   const converter = inbound[0]?.getText();
   const lightSensor = converter === "legacy.fromZigbee.tuya_illuminance_temperature_humidity_sensor";
   const batterySensor = converter === "legacy.fromZigbee.tuya_temperature_humidity_sensor";
-  if (inbound.length !== 1 || !(lightSensor || batterySensor)) return null;
+  const airSensor = converter === "legacy.fromZigbee.tuya_air_quality";
+  const luxSensor = converter === "legacy.fromZigbee.tuya_illuminance_sensor";
+  const coSensor = converter === "legacy.fromZigbee.tuya_CO";
+  if (inbound.length !== 1 || !(lightSensor || batterySensor || airSensor || luxSensor || coSensor)) return null;
   requireThat(manufacturer && items(property(definition, "toZigbee"), "legacy sensor writers").length === 0,
     "legacy environmental sensor requires a fingerprint and no writers");
   const fields = new Set(["fingerprint", "model", "vendor", "description", "exposes", "fromZigbee", "toZigbee"]);
@@ -570,13 +600,34 @@ function legacyEnvironmentSensor(definition, manufacturer, model) {
     ]}};
   const humidity = {key:"humidity",label:"Humidity",place:"card",dp:lightSensor ? 9 : 2,kind:number("%")};
   const battery = {key:"battery",label:"Battery",place:"diagnostic",dp:lightSensor ? 3 : 4,kind:number("%")};
-  const features = [temperature,humidity,battery];
   const exposes = property(definition,"exposes");
-  if (lightSensor) {
+  let features = [temperature,humidity,battery];
+  if (airSensor) {
+    features = airQualityFeatures(exposes, manufacturer, temperature);
+  } else if (luxSensor) {
+    const presets = items(exposes,"illuminance exposes");
+    requireThat(presets.length===2 && call(presets[0],"e.illuminance") && call(presets[1],"e.brightness_state")
+      && presets.every(node=>node.arguments.length===0), "unexpected brightness state exposes");
+    features = [
+      {key:"illuminance", label:"Illuminance", place:"card", dp:2, kind:number("lx")},
+      {key:"brightness_state", label:"Brightness state", place:"card", dp:1,
+        kind:enumeration("enum",["low","middle","high","strong"])},
+    ];
+  } else if (coSensor) {
+    const presets = items(exposes,"CO exposes");
+    const alarm = standaloneExpose(presets[0]);
+    requireThat(presets.length===2 && alarm.key==="carbon_monoxide" && alarm.mqttOnOff && !alarm.writable
+      && call(presets[1],"e.co") && presets[1].arguments.length===0, "unexpected CO exposes");
+    features = [
+      {key:alarm.key, label:alarm.label, description:alarm.description, place:"card", dp:1,
+        mqtt_on_off:true, kind:{type:"binary",wire:"enum",on:0,off:1}},
+      {key:"co", label:"CO", place:"card", dp:2, kind:number("ppm",100)},
+    ];
+  } else if (lightSensor) {
     requireThat(items(exposes,"legacy environmental exposes").map(node=>standaloneExpose(node).key).join() ===
       "temperature,humidity,illuminance,battery", "unexpected legacy light sensor exposes");
     features.push({key:"illuminance",label:"Illuminance",place:"card",dp:7,kind:number("lx")});
-  } else {
+  } else if (batterySensor) {
     // The captured legacy branch exposes both interpretations of DP3 for this
     // fingerprint family. Other variants need a separate metadata contract.
     const body = exposes && ts.isArrowFunction(exposes) && exposes.body;
@@ -612,8 +663,134 @@ function legacyEnvironmentSensor(definition, manufacturer, model) {
     description:literal(property(definition,"description"),"description"),card:"sensor",legacy_tuya_sensor:true,features};
 }
 
+// Compare parsed syntax, including operators and literals, ignoring comments and layout.
+function sameConfigure(node,body) {
+  const expected=ts.createSourceFile("setup.ts",
+    'const configure=async (device, coordinatorEndpoint) => { await tuya.configureMagicPacket(device, coordinatorEndpoint); '+body+' };',
+    ts.ScriptTarget.Latest,true);
+  function syntax(n) {
+    const children=n.getChildren();
+    return [n.kind, children.length ? children.map(syntax) : n.getText()];
+  }
+  return node && !expected.parseDiagnostics.length && JSON.stringify(syntax(node))===
+    JSON.stringify(syntax(expected.statements[0].declarationList.declarations[0].initializer));
+}
+
+function sceneSwitch(definition,manufacturer,model) {
+  const fields=new Set(["fingerprint","vendor","model","description","fromZigbee","exposes","extend","endpoint","meta","configure","whiteLabel"]);
+  requireThat(model==="TS0726" && manufacturer && definition.properties.every(p=>
+    ts.isPropertyAssignment(p) && fields.delete(p.name.getText())), "unexpected scene switch behavior");
+  const extensions=items(property(definition,"extend"),"scene extensions");
+  const [base,relay]=extensions;
+  requireThat((extensions.length===2 || extensions.length===3) && call(base,"tuya.modernExtend.tuyaBase") && !base.arguments.length &&
+    call(relay,"tuya.modernExtend.tuyaOnOff") && relay.arguments.length===1,"additional scene switch extensions");
+  const options=relay.arguments[0];
+  const flags=["switchMode","powerOnBehavior2","backlightModeOffOn"];
+  const countdown=!!property(options,"onOffCountdown");
+  if (countdown) flags.push("onOffCountdown","indicatorModeNoneRelayPos");
+  const inching=property(options,"inchingSwitch");
+  if (inching) {
+    const predicate=ts.isArrowFunction(inching) && inching.body;
+    requireThat(countdown && extensions.length===3 && call(extensions[2],"tuya.clusters.addTuyaCommonPrivateCluster")
+      && !extensions[2].arguments.length && !inching.modifiers?.length && inching.parameters.length===1
+      && ts.isIdentifier(inching.parameters[0].name) && inching.parameters[0].getText()===inching.parameters[0].name.text
+      && ts.isBinaryExpression(predicate) && predicate.operatorToken.kind===ts.SyntaxKind.EqualsEqualsEqualsToken
+      && predicate.left.getText()===inching.parameters[0].name.text && ts.isStringLiteral(predicate.right)
+      && predicate.right.text!==manufacturer,"unsupported inching switch behavior");
+  } else requireThat(extensions.length===2,"unexpected private cluster");
+  const single=!property(options,"endpoints");
+  requireThat(options.properties?.length===flags.length+Number(!single)+Number(!!inching) &&
+    flags.every(k=>property(options,k)?.kind===ts.SyntaxKind.TrueKeyword), "scene switch needs additional relay options");
+  const channels=single ? [""] : items(property(options,"endpoints"),"switch channels").map(n=>literal(n,"channel"));
+  const exposes=items(property(definition,"exposes"),"scene actions");
+  requireThat(exposes.length===1 && call(exposes[0],"e.action") && exposes[0].arguments.length===1,"unexpected scene actions");
+  const scenes=items(exposes[0].arguments[0],"scene labels");
+  const meta=property(definition,"meta");
+  const endpoint=property(definition,"endpoint");
+  const bindings=endpoint && ts.isArrowFunction(endpoint) && ts.isParenthesizedExpression(endpoint.body) ? endpoint.body.expression :
+    endpoint && ts.isArrowFunction(endpoint) && ts.isBlock(endpoint.body) &&
+    endpoint.body.statements.length===1 && ts.isReturnStatement(endpoint.body.statements[0]) &&
+    endpoint.body.statements[0].expression;
+  if (single) requireThat(countdown && !meta && !endpoint && scenes.length===1 &&
+    literal(scenes[0],"scene label")==="scene_1","unexpected single switch topology");
+  else requireThat(channels.length>0 && channels.length<=scenes.length && scenes.length<=12 &&
+    channels.every((name,i)=>name==="l"+(i+1)) && meta?.properties?.length===1 &&
+    property(meta,"multiEndpoint")?.kind===ts.SyntaxKind.TrueKeyword && bindings?.properties?.length===scenes.length &&
+    scenes.every((node,i)=>literal(node,"scene label")==="scene_"+(i+1) &&
+      property(bindings,"l"+(i+1))?.getText()===String(i+1)), "unexpected scene endpoints");
+  const ids=scenes.map((_,i)=>i+1);
+  requireThat(sameConfigure(property(definition,"configure"),single ?
+    'await reporting.bind(device.getEndpoint(1), coordinatorEndpoint, ["genOnOff"]);' :
+    'for (const ep of ['+ids.join(",")+']) { await reporting.bind(device.getEndpoint(ep), coordinatorEndpoint, ["genOnOff"]); }'),
+    "unexpected scene binding policy");
+  const features=[{key:"backlight_mode",label:"Backlight mode",place:"config",writable:true,mqtt_on_off:true,
+    kind:{type:"binary",on:1,off:0,strict:true},zcl:{endpoint:1,cluster:6,attribute:0x5000,data_type:0x30}}];
+  if (countdown) features.push({key:"indicator_mode",label:"Indicator mode",place:"config",writable:true,
+    kind:enumeration(undefined,["none","relay","pos"]),zcl:{endpoint:1,cluster:6,attribute:0x8001,data_type:0x30}});
+  for (const [i,ch] of channels.entries()) {
+    for (const [key,label,attr,values] of [
+      ["power_on_behavior","Power-on behavior",0xd010,["off","on","previous"]],
+      ["switch_mode","Switch mode",0xd020,["switch","scene"]],
+    ]) features.push({key:single?key:key+"_"+ch,label:single?label:label+" "+ch,place:"config",writable:true,kind:enumeration(undefined,values),
+      zcl:{endpoint:i+1,cluster:0xe001,attribute:attr,data_type:0x30}});
+  }
+  return {model,manufacturer,vendor:"Tuya",name:displayName(definition,manufacturer,model),
+    description:literal(property(definition,"description"),"description"),card:"outlet",tuya_time_since_2000:false,features,
+    extends:[single ? {type:"on_off",tuya_countdown:true} : {type:"relay_bank",...(countdown && {tuya_countdown:true}),endpoints:Object.fromEntries(channels.map((name,i)=>[name,i+1]))},
+      {type:"remote_on_off",commands:["tuya_scene"],bind:true,endpoints:Object.fromEntries(ids.map(id=>[String(id),id]))}]};
+}
+
+// Legacy switches route every channel over EP1. Their genOnOff bindings
+// are independent of the DP destination. Reject any unreviewed setup code.
+function legacyRelay(definition,manufacturer,model) {
+  const fields=new Set(["model","vendor","description","fingerprint","zigbeeModel","whiteLabel",
+    "fromZigbee","toZigbee","meta","endpoint","configure","exposes"]);
+  requireThat(model==="TS0601" && manufacturer && definition.properties.every(entry=>
+    ts.isPropertyAssignment(entry) && fields.delete(entry.name.getText())), "legacy relay requires an exact fingerprint and known fields");
+  const writers=items(property(definition,"toZigbee"),"legacy relay writers");
+  requireThat(writers.length===1 && writers[0].getText()==="legacy.toZigbee.tuya_switch_state","unknown legacy relay writer");
+  const switches=items(property(definition,"exposes"),"legacy switches");
+  const count=switches.length;
+  requireThat(count>=1 && count<=4,"unsupported legacy switch count");
+  const meta=property(definition,"meta");
+  const endpoint=property(definition,"endpoint");
+  const map=endpoint && sharedRelayEndpoint(endpoint);
+  requireThat(count===1 ? !meta && !map : map?.endpoint===1 && map.channels.size===count &&
+    meta?.properties?.length===1 && property(meta,"multiEndpoint")?.kind===ts.SyntaxKind.TrueKeyword,
+    "unexpected legacy relay routing");
+  const features=switches.map((node,index)=>{
+    const dp=index+1;
+    requireThat(ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text==="setAccess" && node.arguments.length===2 &&
+      literal(node.arguments[0],"relay state")==="state" && node.arguments[1].getText()==="ea.STATE_SET",
+      "unexpected legacy switch access");
+    const base=node.expression.expression;
+    if (map) {
+      requireThat(literal(switchEndpoint(base),"relay endpoint")==="l"+dp && map.channels.has("l"+dp),
+        "invalid legacy relay channel");
+    } else requireThat(call(base,"e.switch") && !base.arguments.length,"invalid single switch");
+    return {key:map?"state_l"+dp:"on",label:map?"Relay "+dp:"State",dp,place:"card",writable:true,
+      kind:{type:"binary",wire:"bool",on:1,off:0}};
+  });
+  const bind=ep=>'await reporting.bind(device.getEndpoint('+ep+'), coordinatorEndpoint, ["genOnOff"]);';
+  const setup=count===2 ?
+    'for (const endpoint of [device.getEndpoint(1), device.getEndpoint(2)]) { if (endpoint?.supportsInputCluster("genOnOff")) await reporting.bind(endpoint, coordinatorEndpoint, ["genOnOff"]); }' :
+    bind(1)+(count===3 ? bind(2) : count===4 ? [2,3,4].map(ep=>'if (device.getEndpoint('+ep+')) '+bind(ep)).join(" ") : "");
+  requireThat(sameConfigure(property(definition,"configure"),setup),
+    "unverified legacy relay configure");
+  return {model,manufacturer,name:displayName(definition,manufacturer,model),
+    description:literal(property(definition,"description"),"description"),card:"outlet",tuya_endpoint:1,
+    legacy_tuya_relay:true,...(count===1 && {tuya_state_report_only:true}),features};
+}
+
 function convert(definition, manufacturer, zigbeeModel, {generated=false}={}) {
   if (property(definition,"fromZigbee")) {
+    const from = property(definition,"fromZigbee");
+    if (ts.isArrayLiteralExpression(from) && from.elements.length===1 && from.elements[0].getText()==="fzLocal.TS0726_action")
+      return sceneSwitch(definition,manufacturer,zigbeeModel);
+    if (ts.isArrayLiteralExpression(from) && from.elements.length===1 &&
+        from.elements[0].getText()==="legacy.fromZigbee.tuya_switch")
+      return legacyRelay(definition,manufacturer,zigbeeModel);
     const legacy = legacyEnvironmentSensor(definition, manufacturer, zigbeeModel);
     if (legacy) return legacy;
   }

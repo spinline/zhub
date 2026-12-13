@@ -20,7 +20,7 @@ export function tuyaWireValues(type,kind,legacySensor=false,signed8=false) {
     return [...Array.from({length:256},(_,value)=>value),...(type===2 ? [-2147483648,-1,256,2147483647] : [])];
   }
   if (type===2 && kind==="numeric") return [-2147483648,-65536,-257,-1,0,1,97,255,256,
-    ...(legacySensor ? [8191,8192,8193,65534] : []),65535,2147483647];
+    ...(legacySensor ? [999,1000,1001,8191,8192,8193,65534] : []),65535,2147483647];
   return [];
 }
 
@@ -174,6 +174,7 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
           input === 1 ? "unphysical_mired" : colorRange && (input < colorRange[0] || input > colorRange[1]) ? "outside_profile_range" : "reported_mired",
       }), ...extra});
   }
+  const sceneSwitch = profile.features.some(f=>f.source.tuya_scene);
   const zclSources = new Map();
   for (const converter of mapped.fromZigbee) {
     try {
@@ -182,6 +183,22 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
       for (const type of Array.isArray(converter.type) ? converter.type : [converter.type]) types.add(type);
       zclSources.set(id,types);
     } catch { /* named private clusters are covered only by explicit fixtures */ }
+  }
+  if (profile.legacy_tuya_relay) {
+    const channels = profile.features.filter(f=>f.source.kind==="tuya" && f.source.dp_type===1);
+    const bool = (field,value)=>[field.source.dp,1,0,1,value];
+    for (const [index,field] of channels.entries()) {
+      const next = channels[(index+1)%channels.length];
+      for (const [type,command] of tuyaReportTypes) {
+        const handled=zclSources.get(0xef00)?.has(type);
+        for (const value of [0,1]) {
+          const key=field.key==="on" ? "state" : field.key;
+          pushInbound({key,audit_property:JSON.stringify([channels.length===1?null:"l"+field.source.dp,"state"])},{...field.source,cluster:0xef00},
+            [0x19,0,command,0,1,...bool(field,value),...bool(next,1-value)],value,type,
+            "legacy_relay_first_dp",handled?{}:{expectNoConverter:true});
+        }
+      }
+    }
   }
   if (profile.legacy_tuya_sensor) {
     const [first, second] = profile.features.filter(({source})=>source.kind==="tuya" && source.dp_type===2);
@@ -196,10 +213,24 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
       }
     }
   }
-  const tuya = topology.find(ep=>ep.in_clusters.includes(0xef00));
+  // Test the optional MCU separately. Its presence must not change the
+  // ordinary switch topology, interview plan or routing of ZCL commands.
+  const mcuTopology=sceneSwitch ? topology.map(ep=>ep.id===1 ?
+    {...ep,in_clusters:[...new Set([...ep.in_clusters,0xef00])]} : ep) : topology;
+  const tuya = mcuTopology.find(ep=>ep.in_clusters.includes(0xef00));
+  if (sceneSwitch && tuya) {
+    for (const [type,command] of tuyaReportTypes) {
+      if (!zclSources.get(0xef00)?.has(type)) continue;
+      for (const value of [0,1]) {
+        // A stray DP1 report must not change a ZCL-backed switch.
+        pushInbound({key:"state"},{endpoint:tuya.id,cluster:0xef00},
+          [0x19,0,command,0,1,1,1,0,1,value],value,type,"scene_optional_mcu",{topology:mcuTopology});
+      }
+    }
+  }
   if (tuya && mapped.fromZigbee.some(converter=>converter.type.includes("commandMcuVersionResponse"))) {
     for (const [application_version, version, firmware] of [[0x65,0x47],[0,0x47],[0x65,0],[0x65,0x47,"real-build"]]) {
-      inbound.push({...base,name:`${model}/MCU firmware/${application_version}/${version}/${firmware ?? "unknown"}`,
+      inbound.push({...base,topology:mcuTopology,name:`${model}/MCU firmware/${application_version}/${version}/${firmware ?? "unknown"}`,
         endpoint:tuya.id,cluster:0xef00,feature:"firmware",data:[0x19,0,0x11,2,0,version],
         application_version,firmware,message_type:"commandMcuVersionResponse",domain:"sample"});
     }
@@ -318,6 +349,12 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
     }
     if (source.kind === "remote_on_off") {
       for (const ep of topology.filter(ep=>ep.out_clusters.includes(6))) {
+        if (source.tuya_scene) {
+          for (let value=0;value<=255;value++) {
+            pushInbound(feature,{endpoint:ep.id,cluster:6},[1,0,0xfd,value],value,"commandTuyaAction","tuya_scene");
+          }
+          continue;
+        }
         for (const [command, payload] of [[0,[]],[1,[]],[2,[]],[0x40,[0,0]]]) {
           pushInbound(feature,{endpoint:ep.id,cluster:6},[0x01,0,command,...payload],command,"command","sample");
         }
@@ -331,6 +368,14 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
           const pair = JSON.stringify([msg,source.cluster,source.attribute,source.endpoint,source.manufacturer]);
           if (alreadyGenerated.has(pair)) continue;
           alreadyGenerated.add(pair);
+          if (source.cluster===6 && source.attribute===0x4001 && source.tuya_countdown) {
+            for (const attribute of [0x4001,0x4002]) for (const value of [0,1,60,255,256,43199,43200]) {
+              const wire=[value&255,value>>8];
+              const timer={...source,attribute};
+              pushInbound(feature,timer,wireAttribute(timer,wire,msg==="readResponse"),value,msg,"timer_report");
+              inbound.at(-1).name+="/timer/"+attribute;
+            }
+          }
           const samples = source.stateful ? [0,1,97,12345].map(value=>{
             const format = integerTypes.get(source.data_type);
             if (!format) return null;
@@ -377,7 +422,10 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
           const valveByte = model==="TRVZB" && wireProperty && source.endpoint===1 &&
             ((source.cluster===0xfc11 && [0x18,0x20,0x30].includes(source.data_type)) ||
              (source.cluster===513 && source.attribute===28 && source.data_type===0x30));
-          const exhaustive = valveByte || wallMode || (finiteLight || standardBrightness) && (powerOn || brightness) || extendedPowerOn || ikeaBrightness;
+          const sceneEnum = sceneSwitch && source.data_type===0x30 && wireProperty &&
+            (source.cluster===6 && [0x5000,0x8001].includes(source.attribute) ||
+             source.cluster===0xe001 && [0xd010,0xd020].includes(source.attribute));
+          const exhaustive = sceneEnum || valveByte || wallMode || (finiteLight || standardBrightness) && (powerOn || brightness) || extendedPowerOn || ikeaBrightness;
           const zclBattery = wireProperty?.mqtt_property==="battery" && wireProperty.endpoint==null &&
             source.cluster===1 && source.attribute===0x21 && source.data_type===0x20 &&
             source.manufacturer==null && mapped.meta?.battery?.voltageToPercentage==null &&
@@ -385,11 +433,11 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
           const booleanSource = source.data_type === 0x10;
           const inputs = exhaustive || zclBattery ? Array.from({length:256},(_,value)=>({value,wire:[value]})) : samples;
           for (const {value,wire} of inputs) {
-            const inputFeature = zclBattery || (model==="TRVZB" && wireProperty && mqttNames[feature.key]) ? {...feature,key:wireProperty.mqtt_property,
+            const inputFeature = sceneEnum || zclBattery || (model==="TRVZB" && wireProperty && mqttNames[feature.key]) ? {...feature,key:wireProperty.mqtt_property,
               audit_property:JSON.stringify([wireProperty.endpoint,...wireProperty.path])} :
               exhaustive ? {...feature,key:wireProperty.mqtt_property} : feature;
             pushInbound(inputFeature,source,
-              wireAttribute(source,wire,msg === "readResponse"),value,msg,zclBattery ? "zcl_battery_percent" : fullTemperature && source.cluster===0x0300 && [7,0x4010].includes(source.attribute) ? "temperature_wire" : exhaustive ? "uint8_complete" : booleanSource ? "boolean" : "sample");
+              wireAttribute(source,wire,msg === "readResponse"),value,msg,sceneEnum ? "tuya_scene_enum" : zclBattery ? "zcl_battery_percent" : fullTemperature && source.cluster===0x0300 && [7,0x4010].includes(source.attribute) ? "temperature_wire" : exhaustive ? "uint8_complete" : booleanSource ? "boolean" : "sample");
           }
           if (mapped.vendor==="Innr" && [0x0702,0x0b04].includes(source.cluster) &&
               [0x21,0x25,0x29].includes(source.data_type) && wireProperty && !wireProperty.endpoint) {
@@ -442,7 +490,7 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
       for (const [id,expose] of inboundExposes) {
         for (const [messageType,command] of tuyaReportTypes) {
           const upstreamHandlesReport = zclSources.get(0xef00)?.has(messageType);
-          if (!upstreamHandlesReport && !profile.legacy_tuya_sensor) continue;
+          if (!upstreamHandlesReport && !profile.legacy_tuya_sensor && !profile.legacy_tuya_relay) continue;
           for (const value of tuyaWireValues(source.dp_type,expose.type,profile.legacy_tuya_sensor,signed8(expose))) {
             const bytes=Buffer.alloc(source.dp_type===2 ? 4 : 1);
             if (source.dp_type===2) bytes.writeInt32BE(value); else bytes[0]=value;
@@ -482,6 +530,26 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
           addStandardColorWrites(outbound,common,expose,profile,colorRange,fullTemperature);
         }
         const values = outboundValues(expose);
+        // Upstream installs one switch_mode writer per channel, all with
+        // the same key. Keep the normal first-match checks and also invoke
+        // every additional writer against its declared endpoint.
+        if (sceneSwitch && expose.path[0]==="switch_mode" && expose.endpoint) {
+          const writers=mapped.toZigbee.map((c,index)=>({c,index}))
+            .filter(({c})=>c.key?.includes("switch_mode"));
+          const target=writers[source.endpoint-1];
+          if (writers.length>1 && source.endpoint>1 && target) {
+            const extra={...common,light:false,reference_writer:target.index};
+            if (expose.access & 4) outbound.push({...extra,name:model+"/GET/"+key+"/channel",message:{},read_key:key,domain:"channel_get"});
+            for (const value of values) outbound.push({...extra,name:model+"/SET/"+key+"/channel/"+value,
+              message:{[key]:value},domain:"channel_set"});
+          }
+        }
+        if (source.cluster===6 && source.attribute===0x4001 && source.tuya_countdown) {
+          for (const value of [-1,0.5,1,60,255,256,43199,43201,65535]) {
+            outbound.push({...common,light:false,name:model+"/SET/"+key+"/timer/"+value,
+              message:{[key]:value},domain:"timer_write"});
+          }
+        }
         if (mapped.vendor==="SONOFF" && source.kind==="attribute" && [513,0xfc11].includes(source.cluster)) {
           for (const value of tuyaSteppedWrites(expose)) {
             outbound.push({...common,light:false,name:model+"/SET/"+key+"/grid/"+value,

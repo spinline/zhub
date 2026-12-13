@@ -56,6 +56,29 @@ fn endpoint(device: &mut Device, id: u8) -> &mut Endpoint {
     device.endpoints.last_mut().unwrap()
 }
 
+// Check the production conversion and command builder over every possible
+// uint16 input without materializing a fixture for every second.
+fn timer_domain(device: &Device, feature: &Feature) -> Option<Json> {
+    let ep = feature.attribute_endpoint(device, cluster::ON_OFF)?;
+    for seconds in 0..=u16::MAX {
+        if feature.decode_int(i64::from(seconds))?.as_f64()? != f64::from(seconds) {
+            return None;
+        }
+        let value = feature.validate(device, json!(seconds));
+        if seconds > 43200 {
+            if value.is_ok() { return None; }
+            continue;
+        }
+        let (target, frame) = countdown_command(device, feature, &value.ok()?).ok()?;
+        let [lo, hi] = seconds.to_le_bytes();
+        if target != ep || frame.cluster != cluster::ON_OFF || frame.command != 0x42 ||
+            frame.manufacturer.is_some() || frame.payload != [0, lo, hi, lo, hi] {
+            return None;
+        }
+    }
+    Some(json!({"endpoint":ep,"identity":65536,"encoded":43201,"rejected":22335}))
+}
+
 fn inventory(device: &Device, features: &[Feature], measurement_cache: &mut MeasurementCache) -> Vec<Json> {
     features.iter().filter_map(|feature| {
         if feature.place == devices::Place::Hidden && !matches!(feature.source, Source::Tuya { .. }) {
@@ -66,6 +89,10 @@ fn inventory(device: &Device, features: &[Feature], measurement_cache: &mut Meas
                 "kind": "attribute", "cluster": cluster, "attribute": attr, "data_type": ty,
                 "manufacturer": manufacturer, "endpoint": feature.attribute_endpoint(device, cluster),
                 "on_off_command": matches!(write, Write::OnOff),
+                "tuya_countdown": matches!(write, Write::TuyaCountdown),
+                "timer_domain": if matches!(write, Write::TuyaCountdown) && device.model.as_deref()==Some("TS0726") {
+                    timer_domain(device, feature)
+                } else { None },
                 "units_domain": if feature.key == "temperature_units" && cluster == 0xfc11 && attr == 7 &&
                     ty == 0x21 && manufacturer.is_none() && device.model.as_deref()==Some("SNZB-02D") {
                     let mut valid = Vec::new();
@@ -96,7 +123,7 @@ fn inventory(device: &Device, features: &[Feature], measurement_cache: &mut Meas
             }),
             Source::Actions(actions) if actions.iter().any(|a| matches!(a, devices::Action::HueButtons(_))) =>
                 json!({"kind":"hue_buttons"}),
-            Source::RemoteOnOff(_) => json!({"kind":"remote_on_off"}),
+            Source::RemoteOnOff(ref remote) => json!({"kind":"remote_on_off","tuya_scene":remote.tuya_scene()}),
             Source::Command(command @ (devices::Command::Identify | devices::Command::StandardEffect |
                 devices::Command::StandardColorEffect | devices::Command::HueEffect | devices::Command::HueColorEffect)) => {
                 let cluster = match command {
@@ -155,6 +182,14 @@ fn catalog_inventory() -> Result<()> {
                 let ep = devices::catalog::tuya_endpoint(&device).unwrap_or(1);
                 let clusters = &mut endpoint(&mut device, ep).in_clusters;
                 if !clusters.contains(&tuya::CLUSTER) { clusters.push(tuya::CLUSTER); }
+            }
+        }
+        let legacy = devices::catalog::legacy_tuya(&device);
+        // Simulate the full physical relay layout independently of the DP
+        // destination, which stays on EP1 even for multi-channel switches.
+        if legacy == Some(devices::catalog::LegacyTuya::Relay) {
+            for ep in 1..=features.len() as u8 {
+                endpoint(&mut device, ep).in_clusters.push(cluster::ON_OFF);
             }
         }
         for extension in profile["extends"].as_array().into_iter().flatten() {
@@ -221,6 +256,12 @@ fn catalog_inventory() -> Result<()> {
         for (endpoint, cluster) in extra_binding_targets(&device, &features) {
             if bound.insert((endpoint, cluster), ()).is_none() {
                 configuration.push(json!({"kind":"bind","endpoint":endpoint,"cluster":cluster,"target_endpoint":HUB_ENDPOINT}));
+            }
+        }
+        if let Some((endpoint, attributes)) = scene_post_bind_read(&device, &features) {
+            for attribute in attributes {
+                configuration.push(json!({"kind":"read","endpoint":endpoint,"cluster":cluster::BASIC,
+                    "manufacturer":null,"attribute":attribute}));
             }
         }
         if devices::has_ias_zone(&device)
@@ -296,7 +337,8 @@ fn catalog_inventory() -> Result<()> {
             "model":view.device.model,"firmware":view.device.firmware,"manufacturer":view.device.manufacturer,"source":view.definition.as_ref().unwrap().source,
             "allows_ota":devices::catalog::allows_ota(&view.device),
             "tuya_query_on_announce":devices::catalog::query_on_announce(&view.device),
-            "legacy_tuya_sensor":devices::catalog::legacy_tuya_sensor(&view.device),
+            "legacy_tuya_sensor":legacy == Some(devices::catalog::LegacyTuya::Sensor),
+            "legacy_tuya_relay":legacy == Some(devices::catalog::LegacyTuya::Relay),
             "ikea_via_color":devices::catalog::ikea_via_color(&view.device),
             "endpoints":view.device.endpoints,"exposes":crate::mqtt::exposes(&view),
             "features":feature_sources,"configuration":configuration,"reporting_wire":reporting_wire,

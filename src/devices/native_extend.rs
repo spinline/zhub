@@ -12,11 +12,15 @@ use crate::zcl::types;
 pub(super) enum NativeExtend {
     OnOff {
         #[serde(default)]
+        tuya_countdown: bool,
+        #[serde(default)]
         power_on_behavior: bool,
         description: Option<String>,
         report: Option<Report>,
     },
     RelayBank {
+        #[serde(default)]
+        tuya_countdown: bool,
         endpoints: std::collections::BTreeMap<String, u8>,
         #[serde(default)]
         power_on_behavior: bool,
@@ -175,20 +179,15 @@ fn append_switch(
 impl NativeExtend {
     pub(super) fn append(&self, features: &mut Vec<Feature>) {
         match self {
-            Self::OnOff {
-                power_on_behavior,
-                description,
-                report,
-            } => append_switch(
-                features,
-                *power_on_behavior,
-                *report,
-                description.as_deref(),
-            ),
-            Self::RelayBank { endpoints, power_on_behavior, description, report } => {
+            Self::OnOff { power_on_behavior, description, report, tuya_countdown } => {
+                append_switch(features, *power_on_behavior, *report, description.as_deref());
+                if *tuya_countdown { features.push(common::COUNTDOWN); }
+            }
+            Self::RelayBank { endpoints, power_on_behavior, description, report, tuya_countdown } => {
                 for (name, &endpoint) in endpoints {
                     let start = features.len();
                     append_switch(features, *power_on_behavior, *report, description.as_deref());
+                    if *tuya_countdown { features.push(common::COUNTDOWN); }
                     for feature in &mut features[start..] {
                         let key = if feature.key == "on" { "state" } else { feature.key.as_str() };
                         feature.key = Shared::owned(format!("{key}_{name}"));

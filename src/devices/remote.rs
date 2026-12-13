@@ -13,6 +13,7 @@ pub(super) enum ButtonCommand {
     On,
     Off,
     Toggle,
+    TuyaScene,
 }
 
 impl ButtonCommand {
@@ -21,6 +22,7 @@ impl ButtonCommand {
             Self::On => "on",
             Self::Off => "off",
             Self::Toggle => "toggle",
+            Self::TuyaScene => "scene",
         }
     }
 }
@@ -35,10 +37,18 @@ pub struct OnOffRemote {
 }
 
 impl OnOffRemote {
+    pub(crate) fn tuya_scene(&self) -> bool {
+        self.commands.contains(&ButtonCommand::TuyaScene)
+    }
+
     pub(super) fn validate(&self) -> Result<()> {
         ensure!((1..=3).contains(&self.commands.len()), "invalid remote command list");
         ensure!(self.commands.iter().enumerate().all(|(index, command)| !self.commands[..index].contains(command)),
             "duplicate remote command");
+        if self.tuya_scene() {
+            ensure!(self.commands.len() == 1 && !self.endpoints.is_empty() &&
+                self.endpoints.iter().all(|(name, ep)| name == &ep.to_string()), "invalid Tuya scene mapping");
+        }
         let mut ids = std::collections::BTreeSet::new();
         ensure!(self.endpoints.len() <= 12 && self.endpoints.iter().all(|(name, &endpoint)| {
             !name.is_empty() && name.len() <= 24 && name.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
@@ -61,9 +71,13 @@ impl OnOffRemote {
             .describe("Triggered action, such as a button click")
     }
 
-    pub(crate) fn decode(&self, endpoint: u8, cluster_id: u16, header: &zcl::Header) -> Option<String> {
+    pub(crate) fn decode(&self, endpoint: u8, cluster_id: u16, header: &zcl::Header, payload: &[u8]) -> Option<String> {
         if cluster_id != cluster::ON_OFF || header.server_to_client() || header.manufacturer.is_some() {
             return None;
+        }
+        if self.tuya_scene() {
+            return (header.cluster_specific() && header.command == 0xfd && !payload.is_empty() &&
+                self.endpoints.values().any(|id| *id == endpoint)).then(|| format!("scene_{endpoint}"));
         }
         let command = match header.command {
             0 | 0x40 => ButtonCommand::Off,
@@ -81,9 +95,35 @@ impl OnOffRemote {
 
     pub(crate) fn bindings<'a>(&'a self, device: &'a Device) -> impl Iterator<Item = u8> + 'a {
         device.endpoints.iter().filter_map(|endpoint| {
-            (self.bind && endpoint.out_clusters.contains(&cluster::ON_OFF) &&
+            (self.bind && (endpoint.out_clusters.contains(&cluster::ON_OFF) || self.tuya_scene() && endpoint.in_clusters.contains(&cluster::ON_OFF)) &&
                 (self.endpoints.is_empty() || self.endpoints.values().any(|&id| id == endpoint.id)))
                 .then_some(endpoint.id)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scene_events_require_a_known_button_and_valid_command_header() {
+        let remote: OnOffRemote = serde_json::from_str(
+            r#"{"commands":["tuya_scene"],"bind":true,"endpoints":{"1":1,"2":2}}"#,
+        ).unwrap();
+        remote.validate().unwrap();
+        let decode = |ep, bytes: &[u8]| {
+            let (header, data) = zcl::Header::parse(bytes).unwrap();
+            remote.decode(ep, cluster::ON_OFF, &header, data)
+        };
+        assert_eq!(decode(2, &[1, 0, 0xfd, 0]).as_deref(), Some("scene_2"));
+        assert_eq!(decode(3, &[1, 0, 0xfd, 0]), None);
+        for frame in [&[1, 0, 0xfd][..], &[9, 0, 0xfd, 0], &[0, 0, 0xfd, 0],
+                      &[5, 1, 2, 0, 0xfd, 0], &[1, 0, 2, 0]] {
+            assert_eq!(decode(1, frame), None);
+        }
+        let mut invalid = remote;
+        invalid.endpoints.insert("3".into(), 4);
+        assert!(invalid.validate().is_err());
     }
 }

@@ -1120,6 +1120,16 @@ fn expose_color_temperature(range: (Option<f64>, Option<f64>), startup: bool) ->
     presets
 }
 
+// These devices publish BatteryPercentageRemaining through reporting.
+// Keep raw attribute reads available for commissioning and diagnostics.
+fn state_only_battery(device: &crate::store::Device, feature: &Feature) -> bool {
+    feature.key == "battery"
+        && matches!(device.model.as_deref(), Some("RDM001" | "RDM004" | "9290030171" | "TRVZB"))
+        && matches!(feature.source, Source::Attr {
+            cluster: crate::zcl::cluster::POWER_CONFIG, attr: 0x0021, manufacturer: None, ..
+        })
+}
+
 /// Zigbee2MQTT's `exposes` for a device: lights and thermostats as composites with
 /// Zigbee2MQTT's property names, the other features under their own names
 pub fn exposes(view: &DeviceView) -> Vec<Json> {
@@ -1128,6 +1138,7 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
     }));
     let feature = |key: &str| view.features.iter().find(|f| f.key == key);
     let access = |f: &Feature| match f.access {
+        Access::Read if state_only_battery(&view.device, f) => 1,
         Access::Read if matches!(f.source, Source::Attr {write: crate::devices::Write::ReportOnly, ..}) => 1,
         Access::Read if view.device.model.as_deref() == Some("TRVZB") &&
             matches!(f.source, Source::Attr { cluster: 0x0201 | 0xfc11, .. }) => 5,
@@ -1364,9 +1375,10 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
             expose["description"] = json!(f.description);
         }
         if matches!(f.source, Source::Attr { .. }) && f.endpoint.is_some() && f.access == Access::ReadWrite
-            && let Some(endpoint) = f.key.strip_prefix("power_on_behavior_")
+            && let Some((name, endpoint)) = ["power_on_behavior", "switch_mode", "countdown"].into_iter().find_map(|name|
+                f.key.strip_prefix(name)?.strip_prefix('_').map(|ep| (name,ep)))
         {
-            expose["name"] = json!("power_on_behavior");
+            expose["name"] = json!(name);
             expose["endpoint"] = json!(endpoint);
         }
         if matches!(f.source, Source::Tuya { .. }) && f.access == Access::ReadWrite {
@@ -1652,7 +1664,7 @@ pub async fn apply_to(hub: &Arc<Hub>, destination: ControlTarget<'_>, mut comman
         for feature in device.features.iter() {
             let Some(("countdown", channel)) = relay_option(feature.key.as_str()) else { continue };
             let state_key = format!("state_{channel}");
-            if matches!(feature.source, Source::Tuya { .. }) && command.contains_key(&state_key)
+            if matches!(feature.source, Source::Tuya { .. } | Source::Attr { write: crate::devices::Write::TuyaCountdown, .. }) && command.contains_key(&state_key)
                 && let Some(value) = command.remove(feature.key.as_str())
             {
                 relay_countdowns.insert(state_key, (feature.key.clone(), feature.validate(&device.device, value)?));
@@ -2110,6 +2122,7 @@ pub(crate) fn translate_rest(mut command: Map<String, Json>, device: Option<&Dev
 }
 
 pub(crate) enum GetRequest {
+    StateOnly,
     Attributes(u16, std::borrow::Cow<'static, [u16]>),
     OptionalAttributes(u16, &'static [u16], Option<u8>),
     PhilipsState,
@@ -2156,16 +2169,8 @@ pub(crate) fn get_request(key: &str, target: Option<(&crate::store::Device, &[Fe
                     if write != crate::devices::Write::ReportOnly))
             && let Some(endpoint) = feature.attribute_endpoint(device, cluster::POWER_CONFIG)
         {
-            // Percentage-only sleepy devices should not spend a second wake window
-            // on BatteryVoltage when the profile has no consumer for it.
-            // Keep the two-read sequence for the upstream battery GET converter.
-            if key == "battery" && matches!(device.model.as_deref(), Some("RDM001" | "RDM004" | "9290030171" | "TRVZB"))
-                && matches!(feature.source, Source::Attr { attr: 0x0021, .. })
-                && !features.iter().any(|other| matches!(other.source, Source::Attr {
-                    cluster: cluster::POWER_CONFIG, attr: 0x0020, ..
-                }) && other.attribute_endpoint(device, cluster::POWER_CONFIG) == Some(endpoint))
-            {
-                return GetRequest::OptionalAttributes(cluster::POWER_CONFIG, &[0x0021], Some(endpoint));
+            if state_only_battery(device, feature) {
+                return GetRequest::StateOnly;
             }
             return GetRequest::OptionalAttributes(cluster::POWER_CONFIG, &[0x0021, 0x0020], Some(endpoint));
         }
@@ -2211,6 +2216,7 @@ async fn get(hub: &Arc<Hub>, name: &str, keys: Vec<String>) -> anyhow::Result<()
     let mut last_error = None;
     for key in keys {
         let result = match get_request(&key, target.map(|view| (&view.device, view.features.as_ref()))) {
+            GetRequest::StateOnly => Err(anyhow::anyhow!("{key} is reported by the device and cannot be requested")),
             GetRequest::Attributes(cluster, attrs) => hub.read_attrs(&reader, cluster, &attrs).await,
             GetRequest::OptionalAttributes(cluster, attrs, endpoint) => {
                 for &attr in attrs {
@@ -2248,11 +2254,13 @@ mod tests {
         });
         for model in ["TRVZB", "RDM001", "RDM004", "9290030171", "SNZB-02D", "SNZB-02P"] {
             device.model = Some(model.into());
-            let expected: &[u16] = if model.starts_with("SNZB") { &[33, 32] } else { &[33] };
-            for (fields, ids) in [(&[BATTERY][..], expected), (&[BATTERY, VOLTAGE][..], &[33, 32][..])] {
-                let GetRequest::OptionalAttributes(1, actual, Some(1)) = get_request("battery", Some((&device, fields)))
-                    else { panic!("unexpected read for {model}") };
-                assert_eq!(actual, ids, "{model}");
+            for fields in [&[BATTERY][..], &[BATTERY, VOLTAGE][..]] {
+                let request = get_request("battery", Some((&device, fields)));
+                if model.starts_with("SNZB") {
+                    assert!(matches!(request, GetRequest::OptionalAttributes(1, [33, 32], Some(1))), "{model}");
+                } else {
+                    assert!(matches!(request, GetRequest::StateOnly), "{model}");
+                }
             }
         }
     }

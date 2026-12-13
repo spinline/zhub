@@ -381,3 +381,78 @@ test("honors literal white-label fingerprints before later helper labels", () =>
   const [profile]=importProfiles(source,empty,["_TZE_example"]).profiles;
   assert.equal(profile.name,"First matching model");
 });
+
+test("legacy air quality routing follows the fingerprint and rejects unproven PM2.5", () => {
+  const source = `const device = {fingerprint:tuya.fingerprint("TS0601",["_TZE_example"]),
+    model:"air", vendor:"Tuya", description:"Air sensor", fromZigbee:[legacy.fromZigbee.tuya_air_quality],
+    toZigbee:[], exposes:[e.temperature(),e.humidity(),e.co2(),e.voc().withUnit("ppb"),e.formaldehyd().withUnit("µg/m³")]};`;
+  const fields=(id,template=source)=>importProfiles(template.replace("_TZE_example",id),empty,[id]).profiles[0].features;
+  const mapping=id=>fields(id).map(f=>[f.dp,f.kind.divisor]);
+  assert.deepEqual(mapping("_TZE200_8ygsuhe1"),[[18,undefined],[19,10],[2,1],[21,1],[22,1]]);
+  assert.deepEqual(mapping("_TZE200_ryfmq5rl"),[[18,undefined],[19,10],[22,1],[21,10],[2,100]]);
+  assert.deepEqual(mapping("_TZE200_mja3fuja"),[[18,undefined],[19,10],[22,1],[21,1],[2,1]]);
+  const pm=source.replace("]};",",e.pm25().withValueMin(0).withValueMax(999).withValueStep(1)]};");
+  assert.deepEqual(fields("_TZE204_dwcarsat",pm).map(f=>f.dp),[18,19,22,21,20,2]);
+  assert.throws(()=>fields("_TZE200_blfcpsxz",pm),/unverified/);
+  assert.throws(()=>fields("_TZE_example",source.replace("ppb","ppm")),/unverified/);
+});
+
+test("legacy relay conversion requires the reviewed binding and write policy", () => {
+  const source = `const device = {
+    fingerprint: tuya.fingerprint("TS0601", ["_TZE_example"]), model:"relay", vendor:"Tuya", description:"relay",
+    exposes:[e.switch().setAccess("state",ea.STATE_SET)],
+    fromZigbee:[legacy.fromZigbee.tuya_switch], toZigbee:[legacy.toZigbee.tuya_switch_state],
+    configure:async (device, coordinatorEndpoint)=>{
+      await tuya.configureMagicPacket(device,coordinatorEndpoint);
+      await reporting.bind(device.getEndpoint(1),coordinatorEndpoint,["genOnOff"]);
+    }};`;
+  const parse = text => importProfiles(text, empty, ["_TZE_example"]).profiles[0];
+  assert.equal(parse(source).legacy_tuya_relay, true);
+  assert.throws(() => parse(source.replace("getEndpoint(1)", "getEndpoint(2)")));
+  assert.throws(() => parse(source.replace("tuya_switch_state", "another_writer")));
+  assert.throws(() => parse(source.replace("ea.STATE_SET", "ea.ALL")));
+});
+
+test("scene buttons do not create extra relays or silently drop options", () => {
+  const source = `const device = {
+    fingerprint:tuya.fingerprint("TS0726",["_TZ3002_example"]),model:"combo",vendor:"Tuya",description:"combo",
+    fromZigbee:[fzLocal.TS0726_action],exposes:[e.action(["scene_1","scene_2","scene_3"])],
+    extend:[tuya.modernExtend.tuyaBase(),tuya.modernExtend.tuyaOnOff({
+      switchMode:true,powerOnBehavior2:true,backlightModeOffOn:true,endpoints:["l1","l2"]})],
+    endpoint:(device)=>{return {l1:1,l2:2,l3:3};},meta:{multiEndpoint:true},
+    configure:async (device, coordinatorEndpoint)=>{
+      await tuya.configureMagicPacket(device,coordinatorEndpoint);
+      for (const ep of [1,2,3]) {await reporting.bind(device.getEndpoint(ep),coordinatorEndpoint,["genOnOff"]);}
+    }};`;
+  const parse = text => importProfiles(text,empty,["_TZ3002_example"]).profiles[0];
+  const [bank,buttons] = parse(source).extends;
+  assert.deepEqual(bank.endpoints,{l1:1,l2:2});
+  assert.deepEqual(Object.values(buttons.endpoints),[1,2,3]);
+  for (const modified of [source.replace("l3:3","l3:4"),source.replace("scene_2","scene_3"),
+      source.replace("switchMode:true","switchMode:true,onOffCountdown:true"),source.replace("[1,2,3]","[1,2]")])
+    assert.throws(() => parse(modified));
+});
+
+test("scene countdown follows channel routing and excludes inching fingerprints", () => {
+  const source = `const device = {
+    fingerprint:tuya.fingerprint("TS0726",["_TZ3002_normal","_TZ300A_inching"]),
+    model:"timer",vendor:"Tuya",description:"timer",
+    fromZigbee:[fzLocal.TS0726_action],exposes:[e.action(["scene_1","scene_2"])],
+    extend:[tuya.modernExtend.tuyaBase(),tuya.modernExtend.tuyaOnOff({
+      switchMode:true,powerOnBehavior2:true,backlightModeOffOn:true,indicatorModeNoneRelayPos:true,
+      onOffCountdown:true,inchingSwitch:(m)=>m==="_TZ300A_inching",endpoints:["l1","l2"]}),
+      tuya.clusters.addTuyaCommonPrivateCluster()],
+    endpoint:(device)=>({l1:1,l2:2}),meta:{multiEndpoint:true},
+    configure:async (device, coordinatorEndpoint)=>{
+      await tuya.configureMagicPacket(device,coordinatorEndpoint);
+      for (const ep of [1,2]) {await reporting.bind(device.getEndpoint(ep),coordinatorEndpoint,["genOnOff"]);}
+    }};`;
+  const parse = (text,id="_TZ3002_normal") => importProfiles(text,empty,[id]).profiles[0];
+  const profile=parse(source);
+  assert.equal(profile.extends[0].tuya_countdown,true);
+  assert.deepEqual(profile.extends[0].endpoints,{l1:1,l2:2});
+  assert.equal(profile.features.find(f=>f.key==="indicator_mode").zcl.attribute,0x8001);
+  assert.throws(()=>parse(source,"_TZ300A_inching"));
+  assert.throws(()=>parse(source.replace("m===","m!==")));
+  assert.throws(()=>parse(source.replace("onOffCountdown:true","onOffCountdown:(m)=>true")));
+});

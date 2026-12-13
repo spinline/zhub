@@ -577,13 +577,40 @@ fn interview_attributes(device: &Device, features: &[Feature], factor_reads: &At
     (reads, reports)
 }
 
+// The three-channel converter binds only endpoints 1 and 2. Two-channel
+// variants also ship as DP-only devices, with no OnOff server to bind.
+fn legacy_relay_binding(channels: usize, endpoint: u8, has_on_off: bool) -> bool {
+    match channels {
+        1 => endpoint == 1,
+        2 => matches!(endpoint, 1 | 2) && has_on_off,
+        3 => matches!(endpoint, 1 | 2),
+        4 => (1..=4).contains(&endpoint),
+        _ => false,
+    }
+}
+
+// TS0726 combines an explicit pre-bind magic packet with tuyaBase's
+// post-bind packet. The latter has exactly six attributes, no swBuildId.
+fn scene_post_bind_read(device: &Device, features: &[Feature]) -> Option<(u8, &'static [u16])> {
+    if device.model.as_deref() != Some("TS0726") ||
+        !features.iter().any(|f| matches!(&f.source, Source::RemoteOnOff(remote) if remote.tuya_scene())) {
+        return None;
+    }
+    device.endpoint_with(cluster::BASIC).map(|ep| (ep, &INTERVIEW_BASIC_ATTRIBUTES[..6]))
+}
+
 fn extra_binding_targets<'a>(device: &'a Device, features: &'a [Feature]) -> impl Iterator<Item = (u8, u16)> + 'a {
     let remote = features.iter().filter_map(|feature| match &feature.source {
         Source::RemoteOnOff(remote) => Some(remote),
         _ => None,
     }).flat_map(|remote| remote.bindings(device).map(|ep| (ep, cluster::ON_OFF)));
     let extra_binds = devices::extra_binds(device);
-    remote.chain((0..extra_binds.len()).filter_map(move |index| {
+    let relay = features.iter().any(|f| matches!(f.source, Source::Tuya { .. }))
+        && devices::catalog::legacy_tuya(device) == Some(devices::catalog::LegacyTuya::Relay);
+    let relay_binds = device.endpoints.iter().filter(move |ep| {
+        relay && legacy_relay_binding(features.len(), ep.id, ep.in_clusters.contains(&cluster::ON_OFF))
+    }).map(|ep| (ep.id, cluster::ON_OFF));
+    remote.chain(relay_binds).chain((0..extra_binds.len()).filter_map(move |index| {
         let cluster = extra_binds[index];
         device.endpoint_with_any(cluster).map(|endpoint| (endpoint, cluster))
     }))
@@ -750,7 +777,8 @@ fn apply_zcl_records_from(device: &mut Device, endpoint: Option<u8>, cluster_id:
             (Some("SNZB-02P" | "SNZB-02D"), "humidity") => device.options.get("humidity_precision"),
             _ => None,
         }.and_then(Json::as_u64);
-        for record in records.iter().filter(|r| r.id == attr) {
+        let timer = matches!(feature.source, Source::Attr { write: Write::TuyaCountdown, .. });
+        for record in records.iter().filter(|r| r.id == attr || timer && r.id == 0x4002) {
             let decoded = match &record.value {
                 Some(Value::Str(text)) => conv.decode_text(text),
                 Some(Value::Float(raw)) if ty == types::FLOAT32 => {
@@ -838,12 +866,13 @@ fn apply_tuya_frame<'a>(device: &mut Device, datapoints: &'a [tuya::Datapoint]) 
 }
 
 fn apply_tuya_report(device: &mut Device, command: u8, payload: &[u8]) -> Option<String> {
-    let legacy = devices::catalog::legacy_tuya_sensor(device);
-    if legacy && !matches!(command, tuya::cmd::DATA_RESPONSE | tuya::cmd::DATA_REPORT) {
+    let legacy = devices::catalog::legacy_tuya(device);
+    if legacy.is_some() && !matches!(command, tuya::cmd::DATA_RESPONSE | tuya::cmd::DATA_REPORT)
+        && !(legacy == Some(devices::catalog::LegacyTuya::Relay) && command == tuya::cmd::ACTIVE_STATUS_REPORT) {
         return None;
     }
     let mut datapoints = tuya::parse_datapoints(payload);
-    if legacy {
+    if legacy.is_some() {
         datapoints.truncate(1);
     }
     let (unknown, action) = apply_tuya_frame(device, &datapoints);
@@ -897,10 +926,19 @@ fn decode_action(device: &Device, endpoint: u8, cluster: u16, header: &zcl::Head
                 } else { None };
                 (feature.key, name, action_group, rate)
             }),
-        Source::RemoteOnOff(remote) => remote.decode(endpoint, cluster, header)
-            .map(|name| (feature.key, name, group.filter(|&id| id != 0), None)),
+        Source::RemoteOnOff(remote) => remote.decode(endpoint, cluster, header, payload)
+            .map(|name| (feature.key, name, group.filter(|&id| id != 0 && !remote.tuya_scene()), None)),
         _ => None,
     })
+}
+
+fn countdown_command(device: &Device, feature: &Feature, value: &Json) -> Result<(u8, CommandFrame)> {
+    let ep = feature.attribute_endpoint(device, cluster::ON_OFF).context("missing timer endpoint")?;
+    let seconds = value.as_f64().filter(|v| v.fract() == 0.0 && (0.0..=43200.0).contains(v))
+        .context("invalid countdown duration")? as u16;
+    let [lo, hi] = seconds.to_le_bytes();
+    Ok((ep, CommandFrame { cluster: cluster::ON_OFF, manufacturer: None, command: 0x42,
+        payload: vec![0, lo, hi, lo, hi] }))
 }
 
 fn switch_command(device: &Device, feature: &Feature, value: Json) -> Result<(u8, CommandFrame, Option<Json>)> {
@@ -956,7 +994,7 @@ fn tuya_needs_initial_state(device: &Device) -> bool {
 }
 
 fn tuya_interview_commands(device: &Device) -> impl Iterator<Item = (u8, u8, &'static [u8])> {
-    let commands = if devices::catalog::legacy_tuya_sensor(device) {
+    let commands = if devices::catalog::legacy_tuya(device).is_some() {
         [None, None]
     } else {
         [
@@ -2821,6 +2859,11 @@ impl Hub {
                 self.bind(ieee, nwk, device_ieee, ep, cluster_id).await;
             }
         }
+        if let Some((ep, attributes)) = scene_post_bind_read(&device, &features)
+            && let Err(error) = self.read_attributes(nwk, ep, cluster::BASIC, None, attributes).await
+        {
+            warn!("{ieee} Tuya post-bind initialization failed: {error:#}");
+        }
         if devices::has_ias_zone(&device)
             && let Some(ep) = device.endpoint_with(cluster::IAS_ZONE)
         {
@@ -2891,9 +2934,14 @@ impl Hub {
         if feature.endpoint.is_some() && matches!(feature.source, Source::Attr { write: Write::OnOff, .. }) {
             let (endpoint, frame, state) = switch_command(&device, &feature, value)?;
             self.cluster_command_at(&device, endpoint, frame).await?;
-            if let Some(state) = state {
-                self.update_device(ieee, |device| { device.state.insert(key.to_owned(), state); });
-            }
+            self.update_device(ieee, |device| {
+                if let Some(state) = state { device.state.insert(key.to_owned(), state); }
+                if let Some(channel) = key.strip_prefix("state_")
+                    && let Some(timer) = device.state.get_mut(&format!("countdown_{channel}"))
+                {
+                    *timer = json!(0);
+                }
+            });
             return Ok(false);
         }
         let value = if matches!(feature.source, Source::Tuya { .. }) { value } else {
@@ -3080,8 +3128,8 @@ impl Hub {
         let (command, payload): (u8, Vec<u8>) = match write {
             Write::OnOff => (u8::from(value.as_bool() == Some(true)), vec![]),
             Write::TuyaCountdown => {
-                let seconds = (number() as u16).to_le_bytes();
-                (0x42, vec![0, seconds[0], seconds[1], seconds[0], seconds[1]])
+                let (ep, frame) = countdown_command(device, feature, value)?;
+                return self.cluster_command_at(device, ep, frame).await;
             }
             Write::Level => {
                 let level = number().clamp(0.0, 254.0) as u8;
@@ -4087,6 +4135,17 @@ mod tests {
     use crate::store::Endpoint;
 
     #[test]
+    fn legacy_relay_binding_respects_dp_only_and_partial_layouts() {
+        let targets = |channels, supported| (1..=6).filter(|ep|
+            legacy_relay_binding(channels, *ep, supported)).collect::<Vec<_>>();
+        assert_eq!(targets(1, true), [1]);
+        assert!(targets(2, false).is_empty());
+        assert_eq!(targets(2, true), [1,2]);
+        assert_eq!(targets(3, true), [1,2]);
+        assert_eq!(targets(4, true), [1,2,3,4]);
+    }
+
+    #[test]
     fn unrelated_zcl_reports_cannot_complete_a_pending_write() {
         use zcl::cmd::*;
         let request = zcl::Header { frame_control: 0, manufacturer: None, seq: 42, command: WRITE_ATTRIBUTES };
@@ -4376,6 +4435,7 @@ mod tests {
             let result: Result<()> = (|| {
                 if let Some(key) = fixture.read_key {
                     match crate::mqtt::get_request(&key, Some((&device, &features))) {
+                        crate::mqtt::GetRequest::StateOnly => bail!("state-only feature"),
                         crate::mqtt::GetRequest::Attributes(cluster, ids) => {
                             let endpoint = device.endpoint_with(cluster).context("missing GET endpoint")?;
                             frames.push(json!({"endpoint":endpoint,"frame_type":0,"cluster":cluster,"command":zcl::cmd::READ_ATTRIBUTES,
@@ -4526,6 +4586,11 @@ mod tests {
                         let feature = features.iter().find(|feature| feature.key == key.as_str()).context("unknown feature")?;
                         let value = value?;
                         let (ep, frame_type, frame) = match feature.source {
+                            Source::Attr { write: Write::TuyaCountdown, .. } => {
+                                let value = feature.validate(&device, value)?;
+                                let (ep, frame) = countdown_command(&device, feature, &value)?;
+                                (ep, 1, frame)
+                            }
                             Source::Attr { write: Write::OnOff, .. } if feature.endpoint.is_some() => {
                                 let (ep, frame, _) = switch_command(&device, feature, value)?;
                                 (ep, 1, frame)
@@ -4714,6 +4779,28 @@ mod tests {
         assert_eq!(device.state["battery"], json!(100));
         assert_eq!(device.state["alarm"], json!(true));
         assert_eq!(device.state["battery_low"], json!(true));
+    }
+
+    #[test]
+    fn countdown_uses_the_selected_channel_and_rejects_invalid_durations() {
+        let mut device = device_with(&[cluster::ON_OFF]);
+        let mut relay = device.endpoints[0].clone();
+        relay.id = 2;
+        device.endpoints.push(relay);
+        let mut timer = devices::common::COUNTDOWN;
+        timer.endpoint = Some(2);
+        for seconds in [0, 1, 255, 256, 43200] {
+            let value = timer.validate(&device, json!(seconds)).unwrap();
+            let (ep, frame) = countdown_command(&device, &timer, &value).unwrap();
+            assert_eq!((ep, frame.cluster, frame.command), (2, cluster::ON_OFF, 0x42));
+            let [lo, hi] = (seconds as u16).to_le_bytes();
+            assert_eq!(frame.payload, [0, lo, hi, lo, hi]);
+        }
+        for bad in [json!(0.5), json!(-1), json!(43201), json!("60"), Json::Null] {
+            assert!(timer.validate(&device, bad).is_err());
+        }
+        timer.endpoint = Some(3);
+        assert!(countdown_command(&device, &timer, &json!(60)).is_err());
     }
 
     #[test]

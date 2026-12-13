@@ -296,7 +296,7 @@ function zclBatteryProof(cases, converters, legacyIasBattery) {
   return reserved;
 }
 
-function tuyaStateProof(feature,cases,converters,numericContracts,legacySensor) {
+export function tuyaStateProof(feature,cases,converters,numericContracts,legacySensor) {
   const wire=cases.filter(test=>test.domain==="tuya_dp_wire" && test.cluster===0xef00);
   if (!wire.length) return;
   const [first]=wire;
@@ -347,6 +347,20 @@ function tuyaStateProof(feature,cases,converters,numericContracts,legacySensor) 
       if (!test) return;
       if (isRejected(test)) continue;
       const producer=test.property_producers?.[key];
+      // The legacy illuminance converter returns undefined for codes 4..255.
+      // Require the actual converter, exact enum byte and both empty results.
+      if (legacySensor && key==="brightness_state" && type===4 && first.data[5]===1) {
+        const labels=["low","middle","high","strong"];
+        const indices=test.converter_indices;
+        if (indices?.length!==1 || converters?.from[indices[0]]?.cluster!=="manuSpecificTuya" ||
+            !converters.from[indices[0]].types.includes(messageType) || test.status!=="matched" ||
+            !isDeepStrictEqual(test.data.slice(5),[1,4,0,1,value])) return;
+        if (value>=labels.length) {
+          if (producer?.length || !isDeepStrictEqual(test.expected,{}) || !isDeepStrictEqual(test.actual,{})) return;
+          continue;
+        }
+        if (test.actual?.[key]!==labels[value] || test.expected?.[key]!==labels[value]) return;
+      }
       // Legacy DP3 always publishes battery_low. Reserved enum bytes omit
       // battery_level from both MQTT messages while retaining the companion bit.
       if (legacySensor && key==="battery_level" && type===4 && value>2 && test.status==="matched" &&
@@ -427,6 +441,134 @@ function legacyBatteryAlarmProof(cases,converters) {
     provided[test.message_type].add(raw);
   }
   return Object.values(provided).every(seen=>seen.size===values.size);
+}
+
+// Require one- and two-DP packets, including ignored commands. Every legacy
+// relay shares EP1 and only the first DP in an accepted packet has an effect.
+export function timerWireProof(feature,direction,cases,proof) {
+  const ep=feature.endpoint_id??1, key=feature.mqtt_property;
+  if (!proof?.verified || proof.endpoint!==ep || proof.identity!==65536 || proof.encoded!==43201 ||
+      proof.rejected!==22335 || feature.path[0]!=="countdown" || feature.type!=="numeric" ||
+      feature.value_min!==0 || feature.value_max!==43200 || feature.value_step!==1 || feature.unit!=="s" ||
+      key!==(feature.endpoint ? "countdown_l"+ep : "countdown")) return false;
+  const seconds=[0,1,60,255,256,43199,43200];
+  if (direction==="state") {
+    for (const read of [true,false]) for (const attr of [1,2]) for (const value of seconds) {
+      const expected={[key]:value};
+      if (!cases.some(t=>t.domain==="timer_report" && t.status==="matched" && t.input===value &&
+          t.endpoint===ep && t.cluster===6 && t.message_type===(read?"readResponse":"attributeReport") &&
+          isDeepStrictEqual(t.data,[24,t.data?.[1],read?1:10,attr,64,...(read?[0]:[]),33,value&255,value>>8]) &&
+          isDeepStrictEqual(t.actual,expected) && isDeepStrictEqual(t.expected,expected))) return false;
+    }
+    return true;
+  }
+  if (direction!=="set") return false;
+  for (const value of seconds) {
+    const frames=[{endpoint:ep,cluster:6,manufacturer:null,command:0x42,frame_type:1,
+      payload:[0,value&255,value>>8,value&255,value>>8]}];
+    if (!cases.some(t=>t.status==="matched" && t.endpoint===ep && isDeepStrictEqual(t.message,{[key]:value}) &&
+        isDeepStrictEqual(t.actual?.frames,frames) && isDeepStrictEqual(t.expected?.frames,frames))) return false;
+  }
+  return [-1,0.5,43201,65535].every(value=>cases.some(t=>t.status==="matched_rejection" &&
+    t.endpoint===ep && isDeepStrictEqual(t.message,{[key]:value}) && t.expected?.rejected && t.actual?.rejected &&
+    !t.expected.frames?.length && t.actual.frames?.length===0));
+}
+
+// TS0726 uses private enum8 encodings, including previous=2 (not 255).
+// Keep thrown upstream lookups in the strict totals. Only a complete matrix
+// with no local publication for any reserved code can prove safe filtering.
+export function sceneStateProof(feature,cases) {
+  const key=feature.mqtt_property, name=feature.path[0];
+  const seen=new Set(), exceptions=[];
+  if (name==="action") {
+    if (!feature.values?.length || feature.values.length>12 || feature.type!=="enum") return;
+    for (const t of cases) {
+      const label="scene_"+t.endpoint;
+      if (t.domain!=="tuya_scene" || t.cluster!==6 || t.feature!==key ||
+          !Number.isInteger(t.endpoint) || t.endpoint<1 || t.endpoint>12 ||
+          !Number.isInteger(t.input) || t.input<0 || t.input>255 ||
+          !feature.values.includes(label) || t.message_type!=="commandTuyaAction" ||
+          !isDeepStrictEqual(t.data,[1,t.data?.[1],0xfd,t.input]) || t.status!=="matched" ||
+          !isDeepStrictEqual(t.expected,{action:label}) || !isDeepStrictEqual(t.actual,t.expected)) return;
+      seen.add(label+"/"+t.input);
+    }
+    if (seen.size===256*feature.values.length) return {count:seen.size,exceptions};
+    return;
+  }
+  const spec=new Map([
+    ["power_on_behavior",[0xe001,0xd010,["off","on","previous"]]],
+    ["switch_mode",[0xe001,0xd020,["switch","scene"]]],
+    ["indicator_mode",[6,0x8001,["none","relay","pos"]]],
+    ["backlight_mode",[6,0x5000,["OFF","ON"]]],
+  ]).get(name);
+  if (!spec || cases.length!==512) return;
+  const [cluster,attr,values]=spec;
+  if (feature.endpoint && (!Number.isInteger(feature.endpoint_id) || feature.endpoint!=="l"+feature.endpoint_id)) return;
+  if (name==="backlight_mode" ? feature.type!=="binary" || feature.value_off!=="OFF" || feature.value_on!=="ON" :
+      feature.type!=="enum" || !isDeepStrictEqual(feature.values?.slice().sort(),values.slice().sort())) return;
+  for (const t of cases) {
+    const raw=t.input, read=t.message_type==="readResponse";
+    if (t.domain!=="tuya_scene_enum" || t.feature!==key || t.cluster!==cluster ||
+        t.endpoint!==(feature.endpoint_id??1) || !Number.isInteger(raw) || raw<0 || raw>255 ||
+        (!read && t.message_type!=="attributeReport") ||
+        !isDeepStrictEqual(t.data,[24,t.data?.[1],read?1:10,attr&255,attr>>8,...(read?[0]:[]),48,raw])) return;
+    const expected=raw<values.length ? {[key]:values[raw]} : {};
+    if (!isDeepStrictEqual(t.actual,expected)) return;
+    if (raw<values.length || name==="power_on_behavior") {
+      if (t.status!=="matched" || !isDeepStrictEqual(t.expected,expected)) return;
+    } else {
+      const reason=name==="switch_mode" ? "Expected one of: 0, 1, got: '"+raw+"'" :
+        "Key '"+raw+"' not found in: ["+values.map((_,i)=>i).join(", ")+"]";
+      if (t.status!=="unverified" || t.expected!==null || t.reason!==reason) return;
+      exceptions.push(t);
+    }
+    seen.add(t.message_type+"/"+raw);
+  }
+  if (seen.size===512) return {count:seen.size,exceptions};
+}
+
+export function legacyRelayStateProof(feature,cases,channels) {
+  const key=feature.mqtt_property;
+  const dp=channels===1 ? 1 : Number(feature.endpoint?.slice(1));
+  if (!Number.isInteger(dp) || dp<1 || dp>channels || feature.type!=="binary" ||
+      key!==(channels===1 ? "state" : "state_l"+dp)) return false;
+  for (const [type,command] of tuyaReportTypes) {
+    const accepted=[1,2,6].includes(command);
+    for (const value of [0,1]) for (const paired of [false,true]) {
+      const domain=paired ? "legacy_relay_first_dp" : accepted ? "tuya_dp_wire" : "legacy_tuya_ignored_report";
+      const test=cases.find(t=>t.domain===domain && t.input===value && t.message_type===type);
+      const payload=[dp,1,0,1,value];
+      if (paired) payload.push(dp%channels+1,1,0,1,1-value);
+      const expected=accepted ? {[key]:value?"ON":"OFF"} : {};
+      if (test?.status!=="matched" || test.endpoint!==1 || test.cluster!==0xef00 ||
+          test.data[2]!==command || !isDeepStrictEqual(test.data.slice(5),payload) ||
+          !isDeepStrictEqual(test.expected,expected) || !isDeepStrictEqual(test.actual,expected) ||
+          !isDeepStrictEqual(test.converter_indices,accepted?[0]:[])) return false;
+    }
+  }
+  return true;
+}
+
+// legacy.toZigbee.tuya_switch_state tests value === "ON" and otherwise
+// writes OFF. Verify the local toggle against the opposite explicit command.
+// Retain both strict mismatches, including the fail-closed unknown state.
+export function legacyToggleProof(feature,cases,proof) {
+  if (!proof?.on_off_verified || proof.endpoint!==1 || feature.value_toggle!=="TOGGLE") return false;
+  const key=feature.mqtt_property, dp=proof.dp;
+  if (key!==(proof.channel ? "state_l"+dp : "state") || (!proof.channel && dp!==1)) return false;
+  const frame=value=>[{endpoint:1,cluster:0xef00,manufacturer:null,frame_type:1,command:0,payload:[dp,1,0,1,value]}];
+  if (cases.length!==5) return false;
+  for (const [scenario,state] of [["unknown",undefined],["on",true],["off",false]]) {
+    const t=cases.find(c=>c.tuya_toggle_case===scenario);
+    if (!t || t.tuya_relay_state!==state || t.tuya_dp!==dp || t.endpoint!==1 ||
+        (t.channel??null)!==proof.channel || !isDeepStrictEqual(t.message,{[key]:"TOGGLE"}) ||
+        t.status!==(state===true?"matched":"different") || t.expected?.rejected ||
+        !isDeepStrictEqual(t.expected?.frames,frame(0))) return false;
+    if (state===undefined) {
+      if (!t.actual?.rejected || !t.actual.reason?.includes("state is unknown") || t.actual.frames?.length!==0) return false;
+    } else if (t.actual?.rejected || !isDeepStrictEqual(t.actual?.frames,frame(Number(!state)))) return false;
+  }
+  return true;
 }
 
 function relaySetEvidence(feature,cases) {
@@ -622,6 +764,11 @@ export function assessBehavior(row, inbound, outbound) {
         (feature.type === "enum" ? feature.values : [feature.value_on,feature.value_off,feature.value_toggle])
           .filter(value=>value !== undefined).every(value=>matched.some(test=>test.domain === "finite" && Object.is(test.message[key],value))) &&
         matched.some(test=>test.domain === "finite");
+      const timerVerified=uniqueWireProperty && row.model==="TS0726" &&
+        timerWireProof(feature,direction,cases,row.scene_timers?.[key]);
+      const sceneState=direction==="state" && uniqueWireProperty && row.model==="TS0726" &&
+        sceneStateProof(feature,cases);
+      if (sceneState) for (const test of sceneState.exceptions) provenRejections.add(test);
       const valveState=direction==="state" && uniqueWireProperty && valveStateContract(row,key,cases);
       if (valveState) for (const t of [...failed,...unresolved]) provenRejections.add(t);
       const valveBytes=direction==="state" && uniqueWireProperty && row.vendor==="SONOFF" &&
@@ -753,17 +900,28 @@ export function assessBehavior(row, inbound, outbound) {
         }
       }
       if (batteryProof) for (const test of batteryProof) provenRejections.add(test);
-      const tuyaState=direction==="state" ? tuyaStateProof(feature,cases,row.converters,
-        row.tuya_numeric_binary_contracts,row.legacy_tuya_sensor) : undefined;
+      const tuyaState=direction!=="state" ? undefined : row.legacy_relay_channels
+        ? (legacyRelayStateProof(feature,cases,row.legacy_relay_channels) ? [] : undefined)
+        : tuyaStateProof(feature,cases,row.converters,
+        row.tuya_numeric_binary_contracts,row.legacy_tuya_sensor);
       const tuyaSet=direction==="set" && tuyaSteppedSetProof(feature,cases,expandedTuya.get(id));
       const relayEvidence=direction==="set" && relaySetEvidence(feature,cases);
+      if (row.legacy_relay_channels && relayEvidence && legacyToggleProof(feature,cases,relayEvidence)) {
+        relayEvidence.legacy_toggle=true;
+        relayEvidence.toggle_verified=true;
+        relayEvidence.toggle_cases=cases.filter(t=>t.tuya_toggle_case).map(t=>t.name);
+        for (const t of failed) if (t.tuya_toggle_case) provenRejections.add(t);
+      }
       const tuyaNegatives=new Set(tuyaState);
       for (const test of tuyaNegatives) if (test.status==="different") provenRejections.add(test);
       const blockingFailures = failed.filter(test=>!provenRejections.has(test));
       const blockingUnverified = unresolved.filter(test=>!provenRejections.has(test) && !tuyaNegatives.has(test)).length - negativeEvidence.length;
       const status = blockingFailures.length ? "different" : blockingUnverified ? "unverified" :
-        valveState || valveBytes || weekVerified || booleanComplete || uint8Complete || unitsVerified || wallActions || sonoffGrid || finiteSetComplete || relayEvidence?.toggle_verified || brightnessComplete || getComplete || temperature || philipsState || philipsSpeed || philipsEffectColor || philipsColorState || gradientVerified || ikeaConfigVerified || meterVerified || batteryProof || measurementVerified || iasWaterLeakVerified || legacyIasVerified || tuyaState || tuyaSet || philipsColorValidSet && invalidSetEvidence.length>0 ? "verified" : matched.length ? "sampled_match" : "untested";
+        timerVerified || sceneState || valveState || valveBytes || weekVerified || booleanComplete || uint8Complete || unitsVerified || wallActions || sonoffGrid || finiteSetComplete || relayEvidence?.toggle_verified || brightnessComplete || getComplete || temperature || philipsState || philipsSpeed || philipsEffectColor || philipsColorState || gradientVerified || ikeaConfigVerified || meterVerified || batteryProof || measurementVerified || iasWaterLeakVerified || legacyIasVerified || tuyaState || tuyaSet || philipsColorValidSet && invalidSetEvidence.length>0 ? "verified" : matched.length ? "sampled_match" : "untested";
       entry.directions[direction] = {status,passed:matched.length,failed:failed.length,unverified:unresolved.length,
+        ...(timerVerified && {timer_domain:row.scene_timers[key]}),
+        ...(sceneState && {scene_wire_cases:sceneState.count,safely_filtered:sceneState.exceptions.length,
+          strict_status:sceneState.exceptions.length?"unverified":"matched"}),
         ...(unitsVerified && {temperature_units_domain:units}),
         ...(valveState && {valve_state:valveState,strict_status:failed.length?"different":unresolved.length?"unverified":"matched"}),
         ...(valveBytes && {raw_bytes_verified:512,reserved_rejections:valveBytes.length}),
@@ -1009,7 +1167,7 @@ export function markdown(report) {
   const relayRows=profiles.flatMap(row=>row.behavior.coverage.flatMap(feature=>{
     const proof=feature.directions.set?.tuya_relay;
     return proof ? [[row.model,row.manufacturer ?? "",proof.channel ?? "state",proof.endpoint,proof.dp,
-      "ON/OFF matched",proof.toggle_verified ? "Verified Zhub extension" :
+      "ON/OFF matched",proof.legacy_toggle ? "Verified inversion and unknown-state rejection (reference always sends OFF)" : proof.toggle_verified ? "Verified Zhub extension" :
         proof.toggle_rejected_by_both ? "Rejected by both" : "Unverified"]] : [];
   }));
   return [

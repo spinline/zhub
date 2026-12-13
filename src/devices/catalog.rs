@@ -138,7 +138,7 @@ impl Compatibility {
         let minimum = version(&self.minimum_zhub_version).context("invalid minimum Zhub version")?;
         ensure!(minimum <= version(env!("CARGO_PKG_VERSION")).expect("numeric Zhub version"),
             "catalog requires Zhub {}", self.minimum_zhub_version);
-        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "legacy_ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1" | "standard_color_v1" | "zigbee_ota_v1" | "ikea_light_v1" | "ikea_via_color_v1" | "philips_light_v1" | "physical_color_temp_range_v1" | "float_measurements_v1" | "legacy_tuya_sensors_v1" | "legacy_measurements_v1" | "hidden_tuya_datapoints_v1" | "tuya_report_only_state_v1" | "tuya_numeric_presets_v1" | "tuya_strict_binary_lookup_v1")),
+        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "legacy_ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1" | "standard_color_v1" | "zigbee_ota_v1" | "ikea_light_v1" | "ikea_via_color_v1" | "philips_light_v1" | "physical_color_temp_range_v1" | "float_measurements_v1" | "legacy_tuya_sensors_v1" | "legacy_tuya_relay_v1" | "tuya_scene_v1" | "tuya_relay_countdown_v1" | "legacy_measurements_v1" | "hidden_tuya_datapoints_v1" | "tuya_report_only_state_v1" | "tuya_numeric_presets_v1" | "tuya_strict_binary_lookup_v1")),
             "catalog requires an unsupported capability");
         Ok(())
     }
@@ -173,7 +173,7 @@ struct LoadedProfile {
     display_model: Option<Shared<str>>,
     revision: [u8; 32],
     query_on_announce: bool,
-    legacy_tuya_sensor: bool,
+    legacy_tuya: Option<LegacyTuya>,
     tuya_state_report_only: bool,
     skip_default_response: bool,
     ota: Option<bool>,
@@ -201,6 +201,8 @@ struct Profile {
     query_on_announce: bool,
     #[serde(default)]
     legacy_tuya_sensor: bool,
+    #[serde(default)]
+    legacy_tuya_relay: bool,
     #[serde(default)]
     tuya_state_report_only: bool,
     #[serde(default)]
@@ -396,6 +398,17 @@ impl Profile {
             ensure!(!profile.legacy_tuya_sensor || (!profile.query_on_announce
                 && profile.features.iter().all(|field| field.dp.is_some() && !field.writable)),
                 "legacy Tuya sensor profiles require passive datapoints");
+            if profile.legacy_tuya_relay {
+                let n = profile.features.len();
+                ensure!(profile.card == Card::Outlet && (1..=4).contains(&n)
+                    && profile.tuya_endpoint == Some(1) && profile.tuya_state_report_only == (n == 1)
+                    && !profile.query_on_announce && profile.binds.is_empty() && profile.extends.is_empty()
+                    && profile.features.iter().enumerate().all(|(i, f)| {
+                        f.dp == Some(i as u8 + 1) && f.writable &&
+                        f.key == if n == 1 { "on".to_string() } else { format!("state_l{}", i+1) } &&
+                        matches!(f.kind, FieldKind::Binary {wire:Some(DiscreteWire::Bool), on:1, off:0, ..})
+                    }), "invalid legacy Tuya relay layout");
+            }
             ensure!(!profile.tuya_state_report_only || (profile.card == Card::Outlet &&
                 profile.features.iter().any(|field| field.key == "on" && field.writable && field.dp.is_some() &&
                     matches!(field.kind, FieldKind::Binary {wire:Some(DiscreteWire::Bool), ..}))),
@@ -503,7 +516,8 @@ impl Profile {
             display_model: self.display_model.map(Shared::owned),
             definition: Shared::Owned(Arc::new(definition)),
             query_on_announce: self.query_on_announce,
-            legacy_tuya_sensor: self.legacy_tuya_sensor,
+            legacy_tuya: if self.legacy_tuya_relay { Some(LegacyTuya::Relay) }
+                else if self.legacy_tuya_sensor { Some(LegacyTuya::Sensor) } else { None },
             tuya_state_report_only: self.tuya_state_report_only,
             skip_default_response: self.skip_default_response,
             ota: self.ota,
@@ -624,8 +638,10 @@ impl Field {
                         && wire.is_none_or(|wire| wire.accepts(*on) && wire.accepts(*off)),
                     "invalid binary values"
                 );
-                ensure!(!strict || matches!(wire, Some(DiscreteWire::Enum | DiscreteWire::Number)),
-                    "strict binary lookup requires a Tuya enum or numeric datapoint");
+                ensure!(!strict || matches!(wire, Some(DiscreteWire::Enum | DiscreteWire::Number))
+                    || self.zcl.as_ref().is_some_and(|z| z.data_type == types::ENUM8 &&
+                        u8::try_from(*on).is_ok() && u8::try_from(*off).is_ok()),
+                    "strict binary lookup requires a ZCL enum8 or Tuya enum or numeric datapoint");
             }
             FieldKind::Enum { wire, options } => {
                 ensure!(!options.is_empty(), "empty enum");
@@ -1237,8 +1253,11 @@ pub(crate) fn query_on_announce(device: &Device) -> bool {
     profile(device).is_some_and(|profile| profile.query_on_announce)
 }
 
-pub(crate) fn legacy_tuya_sensor(device: &Device) -> bool {
-    profile(device).is_some_and(|profile| profile.legacy_tuya_sensor)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LegacyTuya { Sensor, Relay }
+
+pub(crate) fn legacy_tuya(device: &Device) -> Option<LegacyTuya> {
+    profile(device).and_then(|p| p.legacy_tuya)
 }
 
 pub(crate) fn tuya_state_report_only(device: &Device) -> bool {

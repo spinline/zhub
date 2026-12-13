@@ -174,7 +174,7 @@ const relayFixtures = entries.flatMap(profile => {
 for (const {model, manufacturer, name, endpoint} of relayFixtures)
   attribute(model,0x0006,0,0x10,[0,1],manufacturer,{endpoint,generated:true,feature:`state_${name}`});
 
-for (const profile of entries.filter(p=>p.extends?.some(item=>item.type === "remote_on_off")).slice(0,4)) {
+for (const profile of entries.filter(p=>p.extends?.some(item=>item.type === "remote_on_off" && !item.commands.includes("tuya_scene"))).slice(0,4)) {
   const remote = profile.extends.find(item=>item.type === "remote_on_off");
   const endpoint = Object.values(remote.endpoints ?? {}).at(-1) ?? 1;
   for (const [command,payload] of [[0,[]],[1,[]],[2,[]],[0x40,[0,0]]]) {
@@ -758,7 +758,9 @@ async function outboundReference(fixture) {
     state:{state:fixture.initial_off?"OFF":"ON",brightness:fixture.initial_brightness ?? 100,level_config:fixture.on_level == null ? undefined : {on_level:fixture.on_level},effect:fixture.initial_effect,gradient:fixture.initial_gradient?.slice()},options:{transition:fixture.transition_option,...fixture.philips_options},endpoint_name:fixture.channel};
   if (fixture.read_key) {
     const key = alias(fixture.read_key);
-    const index = mapped.toZigbee.findIndex(item=>item.convertGet && item.key?.includes(key));
+    const index = fixture.reference_writer ?? mapped.toZigbee.findIndex(item=>item.convertGet && item.key?.includes(key));
+    if (fixture.reference_writer!=null && !mapped.toZigbee[index]?.key?.includes(key))
+      throw new Error("Wrong channel GET converter");
     if (index < 0) throw new Error(`No GET converter for ${key}`);
     fixture.converter_indices = [index];
     await mapped.toZigbee[index].convertGet(endpoint,key,meta);
@@ -781,9 +783,11 @@ async function outboundReference(fixture) {
     for (const [property,value] of Object.entries(fixture.message)) {
       const key = alias(property);
       if (key === "transition") continue;
-      const converter = mapped.toZigbee.find(item=>item.convertSet && item.key?.includes(key)) ??
+      const converter = fixture.reference_writer!=null ? mapped.toZigbee[fixture.reference_writer] :
+        mapped.toZigbee.find(item=>item.convertSet && item.key?.includes(key)) ??
         (fixture.clusters.includes(0xef00) && mapped.toZigbee.find(item=>item.convertSet && !item.key));
-      if (!converter) throw new ReferenceError(`No converter for ${key}`);
+      if (!converter || fixture.reference_writer!=null && !converter.key?.includes(key))
+        throw new ReferenceError(`No converter for ${key}`);
       if (converters.has(converter)) continue;
       converters.add(converter);
       if (fixture.catalogAudit) (fixture.converter_indices ??= []).push(mapped.toZigbee.indexOf(converter));

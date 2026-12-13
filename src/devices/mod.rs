@@ -668,6 +668,9 @@ impl Feature {
                     bail!("{}: expected a number", self.label);
                 };
                 let (min, max) = self.range(device);
+                if matches!(self.source, Source::Attr { write: Write::TuyaCountdown, .. }) && v.fract() != 0.0 {
+                    bail!("Countdown requires whole seconds");
+                }
                 // LocalTemperatureCalibration is a signed count of tenths. Preserve
                 // both legacy even tenths and the half-step-offset TRVZB grid.
                 if matches!(self.source, Source::Attr { cluster: 0x0201, attr: 0x0010, .. })
