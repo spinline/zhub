@@ -21,7 +21,7 @@ export function tuyaNumericBinaryContracts(mapped, native, tuya) {
 }
 
 export async function tuyaRegistryContract(reference, device, mapped, native, tuya) {
-  const scene=native.model==="TS0726" && native.features.some(f=>f.source.tuya_scene);
+  const scene=native.tuya_switch_channels>0 || native.model==="TS0726" && native.features.some(f=>f.source.tuya_scene);
   if (!mapped.onEvent || typeof native.tuya_query_on_announce!=="boolean" ||
       !native.features.length || !scene && (native.features.some(feature=>feature.source.kind!=="tuya") ||
       mapped.fromZigbee.some(converter=>converter.cluster!=="manuSpecificTuya"))) return;
@@ -48,9 +48,19 @@ export async function tuyaRegistryContract(reference, device, mapped, native, tu
     // also use the private enum attributes and the Tuya action command.
     if (scene) {
       const byId=new Map(clusters.map(({definition:c})=>[c.ID,c]));
+      if (native.tuya_switch_channels && mapped.fromZigbee.some(f=>f.cluster==="manuSpecificTuya4")) {
+        const privateCluster=byId.get(0xe000);
+        if (native.inching_channels) {
+          if (native.inching_channels!==native.tuya_switch_channels ||
+              privateCluster?.name!=="manuSpecificTuya4" || privateCluster.attributes?.inching?.ID!==0xd003 ||
+              privateCluster.attributes.inching.type!==0x42) return;
+        } else if (privateCluster) return;
+      }
       if (byId.size!==clusters.length || byId.get(6)?.commands?.tuyaAction?.ID!==0xfd) return;
       for (const [cluster,name,attribute] of [[6,"tuyaBacklightSwitch",0x5000],[6,"tuyaBacklightMode",0x8001],
-          [0xe001,"powerOnBehavior",0xd010],[0xe001,"switchMode",0xd020]]) {
+          [0xe001,"powerOnBehavior",0xd010],[0xe001,"switchMode",0xd020],
+          ...(native.tuya_switch_channels ? [[0xe001,"switchType",0xd030]] : [])]) {
+        if (native.tuya_switch_channels && !native.features.some(f=>f.source.cluster===cluster && f.source.attribute===attribute)) continue;
         const info=byId.get(cluster)?.attributes?.[name];
         if (info?.ID!==attribute || info.type!==0x30 || !info.write) return;
         if (name==="tuyaBacklightMode" && !native.features.some(f=>f.key==="indicator_mode")) continue;
@@ -64,7 +74,7 @@ export async function tuyaRegistryContract(reference, device, mapped, native, tu
     for (const type of events)
       await mapped.onEvent({type,data:data(probe)});
     if (!isDeepStrictEqual(clusters,expected)) return;
-    return {verified:!announce,scope:scene ? "tuya_scene_registry" : announce ? "tuya_dp_announce_query" : "tuya_dp_registry_only",
+    return {verified:!announce,scope:native.tuya_switch_channels ? "tuya_switch_registry" : scene ? "tuya_scene_registry" : announce ? "tuya_dp_announce_query" : "tuya_dp_registry_only",
       clusters:clusters.map(({name,definition})=>[name,definition.ID])};
   } catch { return undefined; }
 }

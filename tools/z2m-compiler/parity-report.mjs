@@ -477,7 +477,20 @@ export function timerWireProof(feature,direction,cases,proof) {
 // TS0726 uses private enum8 encodings, including previous=2 (not 255).
 // Keep thrown upstream lookups in the strict totals. Only a complete matrix
 // with no local publication for any reserved code can prove safe filtering.
-export function sceneStateProof(feature,cases) {
+export function sceneStateProof(feature,cases,channels=0) {
+  if (channels>1 && ["power_on_behavior","power_outage_memory"].includes(feature.path[0]) &&
+      !feature.endpoint && cases.some(t=>t.cluster===6)) {
+    if (!Number.isInteger(channels) || channels>12 || cases.length!==channels*512) return;
+    for (let ep=1;ep<=channels;ep++) {
+      const subset=cases.filter(t=>t.endpoint===ep);
+      if (!enumWireProof(feature,subset,ep)) return;
+    }
+    return {count:cases.length,exceptions:[]};
+  }
+  return enumWireProof(feature,cases);
+}
+
+function enumWireProof(feature,cases,memoryEndpoint) {
   const key=feature.mqtt_property, name=feature.path[0];
   const seen=new Set(), exceptions=[];
   if (name==="action") {
@@ -496,9 +509,11 @@ export function sceneStateProof(feature,cases) {
     return;
   }
   const spec=new Map([
-    ["power_on_behavior",[0xe001,0xd010,["off","on","previous"]]],
+    ["power_on_behavior",cases[0]?.cluster===6 ? [6,0x8002,["off","on","previous"]] : [0xe001,0xd010,["off","on","previous"]]],
+    ["power_outage_memory",[6,0x8002,["off","on","restore"]]],
+    ["switch_type",[0xe001,0xd030,["toggle","state","momentary"]]],
     ["switch_mode",[0xe001,0xd020,["switch","scene"]]],
-    ["indicator_mode",[6,0x8001,["none","relay","pos"]]],
+    ["indicator_mode",[6,0x8001,feature.values?.includes("off") ? ["off","off/on","on/off","on"] : ["none","relay","pos"]]],
     ["backlight_mode",[6,0x5000,["OFF","ON"]]],
   ]).get(name);
   if (!spec || cases.length!==512) return;
@@ -509,12 +524,14 @@ export function sceneStateProof(feature,cases) {
   for (const t of cases) {
     const raw=t.input, read=t.message_type==="readResponse";
     if (t.domain!=="tuya_scene_enum" || t.feature!==key || t.cluster!==cluster ||
-        t.endpoint!==(feature.endpoint_id??1) || !Number.isInteger(raw) || raw<0 || raw>255 ||
+        t.endpoint!==(memoryEndpoint??feature.endpoint_id??1) || !Number.isInteger(raw) || raw<0 || raw>255 ||
         (!read && t.message_type!=="attributeReport") ||
         !isDeepStrictEqual(t.data,[24,t.data?.[1],read?1:10,attr&255,attr>>8,...(read?[0]:[]),48,raw])) return;
-    const expected=raw<values.length ? {[key]:values[raw]} : {};
+    if (memoryEndpoint && (cluster!==6 || attr!==0x8002)) return;
+    const stateKey=memoryEndpoint ? key+"_l"+memoryEndpoint : key;
+    const expected=raw<values.length ? {[stateKey]:values[raw]} : {};
     if (!isDeepStrictEqual(t.actual,expected)) return;
-    if (raw<values.length || name==="power_on_behavior") {
+    if (raw<values.length || ["power_on_behavior","power_outage_memory","switch_type"].includes(name)) {
       if (t.status!=="matched" || !isDeepStrictEqual(t.expected,expected)) return;
     } else {
       const reason=name==="switch_mode" ? "Expected one of: 0, 1, got: '"+raw+"'" :
@@ -707,6 +724,94 @@ export function valveByteContract(key,cases) {
   if (seen.size===512) return rejected;
 }
 
+// A single successful report is insufficient for this packed, optional
+// attribute. Require both message types, all channels and both timer states.
+export function inchingProof(channels,tests) {
+  if (!Number.isInteger(channels) || channels<1 || channels>6) return false;
+  const remaining=new Set();
+  for (const type of ["attributeReport","readResponse"]) {
+    for (let ep=1;ep<=channels;ep++) for (const enabled of [0,1])
+      for (const time of [0,1,127,128,255,256,32768,65535])
+        remaining.add([type,ep,enabled,time].join("/"));
+    if (channels>1) remaining.add(type+"/combined");
+  }
+  for (const t of tests) {
+    const read=t.message_type==="readResponse";
+    const bytes=Buffer.from(t.input,"base64");
+    if (t.status!=="matched" || t.cluster!==0xe000 || t.endpoint!==1 || !bytes.length ||
+        bytes.length%3 || t.converter_indices?.length!==1 ||
+        !isDeepStrictEqual(t.data,[24,t.data?.[1],read?1:10,3,208,...(read?[0]:[]),66,t.input.length,...Buffer.from(t.input)])) return false;
+    const state={};
+    for (let i=0;i<bytes.length;i+=3) {
+      const tag=bytes[i],enabled=tag&1,time=bytes.readUInt16BE(i+1);
+      const ep=1+[0,2,4,8,16,32].indexOf(tag-enabled);
+      if (!ep || ep>channels || Object.hasOwn(state,"inching_time_"+ep)) return false;
+      state["inching_control_"+ep]=enabled?"ENABLE":"DISABLE";
+      state["inching_time_"+ep]=time;
+      if (bytes.length===3 && !remaining.delete([t.message_type,ep,enabled,time].join("/"))) return false;
+    }
+    if (bytes.length>3 && (bytes.length!==3*channels || !remaining.delete(t.message_type+"/combined"))) return false;
+    if (!isDeepStrictEqual(t.expected,{inching_control_set:state}) || !isDeepStrictEqual(t.actual,t.expected)) return false;
+  }
+  return remaining.size===0;
+}
+
+// An isolated codec result alone says nothing about profile dispatch.
+export function inactiveInchingProof(row,inbound) {
+  const channels=row.tuya_switch_channels;
+  const index=row.converters?.from.filter(c=>c.cluster==="manuSpecificTuya4");
+  const proof=row.dynamic_exposes_validation, lifecycle=row.lifecycle_validation;
+  if (!channels || row.inching_channels || index?.length!==1 ||
+      !isDeepStrictEqual(index[0].types,["attributeReport","readResponse"]) ||
+      !lifecycle?.verified || lifecycle.scope!=="tuya_switch_registry" ||
+      lifecycle.clusters.some(([name,id])=>name==="manuSpecificTuya4" || id===0xe000) ||
+      !proof?.manufacturer_branches?.includes(row.manufacturer) ||
+      !isDeepStrictEqual(proof.inputs,["manufacturerName","modelID","isDummyDevice"]) ||
+      !row.exposes || row.exposes.matching.some(({feature:f})=>f.mqtt_property==="inching_control_set") ||
+      row.exposes.additional.some(({feature:f})=>f.mqtt_property==="inching_control_set")) return;
+  const isolated=inbound.filter(t=>t.domain==="tuya_inching_codec");
+  const live=inbound.filter(t=>t.domain==="tuya_unregistered_inching");
+  if (!inchingProof(channels,isolated) || live.length!==isolated.length) return;
+  const signature=t=>JSON.stringify([t.endpoint,t.cluster,t.message_type,t.input,t.data[0],...t.data.slice(2)]);
+  const expected=new Set(isolated.map(signature));
+  if (isolated.some(t=>t.isolated_inching_codec!==channels || t.converter_indices[0]!==index[0].index) ||
+      live.some(t=>!t.expectNoConverter || t.isolated_inching_codec || t.status!=="matched" ||
+        !isDeepStrictEqual(t.converter_indices,[]) || !isDeepStrictEqual(t.actual,{}) ||
+        !isDeepStrictEqual(t.expected,{}) || !expected.delete(signature(t))) || expected.size) return;
+  return {converter:index[0].index,ignored_frames:live.length,isolated_codec_cases:isolated.length};
+}
+
+// Only the first handler can be selected for this fingerprint. Require
+// GET, ON, OFF and full enum8 coverage before classifying a masked alias.
+export function shadowedBacklight(row,coverage,outbound) {
+  if (row.tuya_switch_channels!==1 || !row.backlight_routes ||
+      !row.dynamic_exposes_validation?.manufacturer_branches?.includes(row.manufacturer) ||
+      !row.lifecycle_validation?.verified || !row.exposes || row.exposes.different.length ||
+      row.exposes.missing.length || row.exposes.additional.length ||
+      row.exposes.matching.some(({feature:f})=>f.path[0]==="indicator_mode")) return;
+  const key="backlight_mode";
+  const writers=row.converters.to.filter(c=>c.keys.includes(key));
+  if (writers.length!==2 || writers.some(c=>!c.get || !c.set) ||
+      !isDeepStrictEqual(writers[0].keys,[key]) || !isDeepStrictEqual(writers[1].keys,[key,"indicator_mode"])) return;
+  const [first,second]=writers.map(w=>w.index);
+  if (first>=second || !isDeepStrictEqual(row.backlight_routes,[
+    {index:first,calls:[["read","genOnOff",["tuyaBacklightSwitch"]],["write","genOnOff",{tuyaBacklightSwitch:0}],
+      ["write","genOnOff",{tuyaBacklightSwitch:1}]],rejected:false},
+    {index:second,calls:[["read","genOnOff",["tuyaBacklightMode"]],["write","genOnOff",{tuyaBacklightMode:0}]],rejected:true}
+  ])) return;
+  const fields=coverage.find(f=>f.property===key)?.directions;
+  if (fields?.state?.scene_wire_cases!==512 || ["state","get","set"].some(d=>fields[d]?.status!=="verified")) return;
+  for (const value of [null,"OFF","ON"]) {
+    const frame={endpoint:1,frame_type:0,cluster:6,command:value===null?0:2,manufacturer:null,
+      payload:value===null?[0,80]:[0,80,48,Number(value==="ON")]};
+    if (!outbound.some(t=>t.status==="matched" && t.reference_writer==null &&
+      (value===null?t.read_key===key:isDeepStrictEqual(t.message,{[key]:value})) &&
+      isDeepStrictEqual(t.converter_indices,[first]) && isDeepStrictEqual(t.expected,{frames:[frame]}) &&
+      isDeepStrictEqual(t.actual,t.expected))) return;
+  }
+  return {selected:first,shadowed:second,property:key,attribute:0x5000};
+}
+
 export function assessBehavior(row, inbound, outbound) {
   const differences = [], untested = [], coverage = [];
   const provenRejections=new Set();
@@ -764,10 +869,10 @@ export function assessBehavior(row, inbound, outbound) {
         (feature.type === "enum" ? feature.values : [feature.value_on,feature.value_off,feature.value_toggle])
           .filter(value=>value !== undefined).every(value=>matched.some(test=>test.domain === "finite" && Object.is(test.message[key],value))) &&
         matched.some(test=>test.domain === "finite");
-      const timerVerified=uniqueWireProperty && row.model==="TS0726" &&
+      const timerVerified=uniqueWireProperty && (row.model==="TS0726" || row.tuya_switch_channels>0) &&
         timerWireProof(feature,direction,cases,row.scene_timers?.[key]);
-      const sceneState=direction==="state" && uniqueWireProperty && row.model==="TS0726" &&
-        sceneStateProof(feature,cases);
+      const sceneState=direction==="state" && uniqueWireProperty && (row.model==="TS0726" || row.tuya_switch_channels>0) &&
+        sceneStateProof(feature,cases,row.tuya_switch_channels);
       if (sceneState) for (const test of sceneState.exceptions) provenRejections.add(test);
       const valveState=direction==="state" && uniqueWireProperty && valveStateContract(row,key,cases);
       if (valveState) for (const t of [...failed,...unresolved]) provenRejections.add(t);
@@ -961,11 +1066,17 @@ export function assessBehavior(row, inbound, outbound) {
     if (!differences.some(item=>item.cases.includes(test.name)))
       differences.push({property:test.audit_property ?? test.feature ?? null,direction:test.read_key?"get":test.data?"state":"set",cases:[test.name]});
   }
-  const fromSeen = new Set(inbound.filter(test=>test.status === "matched").flatMap(test=>test.converter_indices ?? []));
+  const inactiveInching=inactiveInchingProof(row,inbound);
+  const fromSeen = new Set(inbound.filter(test=>test.status === "matched" && !test.isolated_inching_codec && test.domain!=="tuya_inching_codec").flatMap(test=>test.converter_indices ?? []));
   const toSeen = new Set(outbound.filter(test=>test.status === "matched").flatMap(test=>test.converter_indices ?? []));
+  if (inactiveInching) fromSeen.add(inactiveInching.converter);
   const fromUntested = row.converters?.from.filter(converter=>!fromSeen.has(converter.index)) ?? [];
-  const toUntested = row.converters?.to.filter(converter=>converter.required&&!toSeen.has(converter.index)) ?? [];
+  const backlight=shadowedBacklight(row,coverage,outbound);
+  const toUntested = row.converters?.to.filter(converter=>converter.required&&!toSeen.has(converter.index)
+    && converter.index!==backlight?.shadowed) ?? [];
   const prerequisites = [];
+  if (row.inching_channels && !inchingProof(row.inching_channels,inbound.filter(t=>t.domain==="tuya_inching_report")))
+    prerequisites.push("Incomplete Tuya inching report coverage");
   const snapshotEndpoint=tuyaSnapshotEndpoint(row.setup);
   const snapshots=outbound.filter(test=>test.tuya_snapshot);
   const snapshotRead=(scenario)=>snapshots.some(test=>{
@@ -1040,6 +1151,8 @@ export function assessBehavior(row, inbound, outbound) {
   const status = fully ? "Fully Supported" : differences.length || row.setup?.status === "different" ? "Differences found" :
     inbound.length || outbound.length ? "Partially validated" : "Unverified";
   return {
+    ...(inactiveInching && {inactive_inching:inactiveInching}),
+    ...(backlight && {shadowed_backlight:backlight}),
     commissioning_note:commissioningEvidence(row),
     status, simulated:true, physical_hardware:"not_tested", prerequisites, blockers,
     coverage, untested, differences, intentional_extensions:intentionalExtensions, unexercised_converters:{from:fromUntested,to:toUntested},
@@ -1179,6 +1292,8 @@ export function markdown(report) {
     `Catalog ${report.catalog_version}. Upstream ${provenance.commit}, converters ${provenance.converter}, herdsman ${provenance.herdsman}.`,
     `**${s.compared}/${s.profiles}** profiles compared, **${s.matched_features}/${s.expected_features}** reference fields matched (${number(s.exposes_percentage)}). **${s.exact_exposes}** profiles have exact Exposes parity, **${s.fully_supported}** satisfy the modeled converter criteria, **0** physically tested.`,
     `Generated checks: ${cases.inbound} inbound and ${cases.outbound} outbound. ${cases.matched} matched, ${cases.different} differed and ${cases.unverified} were unverified. Both converters explicitly rejected ${cases.matched_rejection ?? 0} cases without sending frames. Zhub intentional extensions verified independently: ${cases.intentional_extension ?? 0}.`,
+    ...(profiles.some(r=>r.behavior?.inactive_inching || r.behavior?.shadowed_backlight) ? [
+      `Tuya routing checks covered ${profiles.filter(r=>r.behavior?.inactive_inching).length} profiles with inactive inching and ${profiles.filter(r=>r.behavior?.shadowed_backlight).length} with a shadowed backlight writer. Matched checks include ${profiles.reduce((n,r)=>n+(r.behavior?.inactive_inching?.isolated_codec_cases??0),0)} isolated codec vectors. Those vectors do not demonstrate device support for timed switching.`] : []),
     `Configure scenarios: ${s.configure.sampled_match ?? 0} sampled matches, ${s.configure.different ?? 0} differences, ${s.configure.incomplete ?? 0} incomplete, ${s.configure.not_applicable ?? 0} without expected operations.`,
     ...report.profiles.flatMap(row=>row.setup?.reporting_comparison?.scope==="optional_availability_reporting"
       ? [`${row.model}: ${row.setup.reporting_comparison.operations.length} bind/report operations matched byte-for-byte with optional availability reporting enabled. Default Configure still differs.`]

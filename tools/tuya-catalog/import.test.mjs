@@ -456,3 +456,38 @@ test("scene countdown follows channel routing and excludes inching fingerprints"
   assert.throws(()=>parse(source.replace("m===","m!==")));
   assert.throws(()=>parse(source.replace("onOffCountdown:true","onOffCountdown:(m)=>true")));
 });
+
+test("Tuya ZCL relays keep per-fingerprint options and ordered channel bindings",()=>{
+  const source=`const device={
+    fingerprint:tuya.fingerprint("TS0002",["_TZ3000_a","_TZ3000_b","_TZ3000_c"]),
+    vendor:"Tuya",model:"dual",description:"Dual switch",
+    extend:[tuya.modernExtend.tuyaBase(),tuya.modernExtend.tuyaOnOff({
+      endpoints:["l1","l2"],onOffCountdown:true,switchType:true,
+      powerOnBehavior2:m=>m==="_TZ3000_a"||m==="_TZ3000_c",
+      backlightModeOffOn:m=>m!=="_TZ3000_a",indicatorMode:m=>["_TZ3000_b"].includes(m),
+      inchingSwitch:m=>m==="_TZ3000_c"})],
+    meta:{multiEndpoint:true},endpoint:(device)=>{return {l1:1,l2:2};},
+    configure:async (device,coordinatorEndpoint)=>{
+      await tuya.configureMagicPacket(device,coordinatorEndpoint);
+      await reporting.bind(device.getEndpoint(1),coordinatorEndpoint,["genOnOff"]);
+      await reporting.bind(device.getEndpoint(2),coordinatorEndpoint,["genOnOff"]);
+    }};`;
+  const parse=(text,id="a")=>importProfiles(text,empty,["_TZ3000_"+id]).profiles[0];
+  const a=parse(source);
+  assert.equal(a.tuya_switch_channels,2);
+  assert.equal(a.tuya_inching_reports,undefined);
+  const registered=source.replace("})],","}),tuya.clusters.addTuyaCommonPrivateCluster()],")
+    .replace('["_TZ3000_b"].includes(m)','!["_TZ3000_a"].includes(m)');
+  assert.equal(parse(registered).tuya_inching_reports,true);
+  assert.throws(()=>parse(registered,"c"));
+  const reporting=registered.replace(/await reporting.bind[\s\S]*?;\s*await reporting.bind[^;]+;/,
+    'for (const endpoint of [device.getEndpoint(1),device.getEndpoint(2)]) {await reporting.bind(endpoint,coordinatorEndpoint,["genOnOff"]);await reporting.onOff(endpoint);}');
+  assert.deepEqual(parse(reporting).extends[0].report,{min:0,max:3600,change:0});
+  assert.throws(()=>parse(reporting.replace("reporting.onOff(endpoint)","reporting.onOff(device.getEndpoint(1))")));
+  assert.deepEqual(a.features.map(f=>[f.key,f.zcl.endpoint]),[["switch_type",1],["power_on_behavior_l1",1],["power_on_behavior_l2",2]]);
+  assert.deepEqual(parse(source,"b").features.map(f=>f.key),["switch_type","indicator_mode","backlight_mode"]);
+  assert.throws(()=>parse(source,"c"));
+  for(const change of [["l2:2","l2:3"],["getEndpoint(2)","getEndpoint(1)"],["||m===","||unknown(m)||m==="],
+      ["powerOnBehavior2","powerOnBehavior3"],["onOffCountdown:true","onOffCountdown:m=>m!==\"other\""]])
+    assert.throws(()=>parse(source.replace(...change)));
+});

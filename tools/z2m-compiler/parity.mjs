@@ -35,6 +35,92 @@ if (!packagePath || !upstreamPath || !output || coverageBaseline && (focused || 
     changesPath && (profilesPath || options.has("--catalog-report")))
   throw new Error("usage: parity.mjs <device-catalog.zpc> <built upstream checkout> <output directory> [--vendor <vendor>] [--model <model>] [--manufacturer <manufacturer>] [--profiles <fingerprints.json>] [--coverage-baseline <parity.json>] [--catalog-report <report.json> | --changed-from-report <report.json>]");
 
+// Probe both handlers, including the one masked by the first-match lookup.
+// Never dispatch an undocumented indicator command to a real device.
+async function backlightRoutes(mapped,tuya,registry) {
+  const writers=mapped.toZigbee.filter(c=>c.key?.includes("backlight_mode"));
+  if (writers.length!==2 || writers[0]!==tuya.tz.backlight_indicator_mode_2 ||
+      writers[1]!==tuya.tz.backlight_indicator_mode_1) return;
+  const attrs=registry.genOnOff?.attributes;
+  if (attrs?.tuyaBacklightSwitch?.ID!==0x5000 || attrs?.tuyaBacklightMode?.ID!==0x8001) return;
+  const probes=[];
+  for (const writer of writers) {
+    const calls=[];
+    const endpoint={
+      read(cluster,keys){calls.push(["read",cluster,keys]);},
+      write(cluster,data){calls.push(["write",cluster,data]);},
+    };
+    const key="backlight_mode";
+    await writer.convertGet(endpoint,key,{mapped});
+    await writer.convertSet(endpoint,key,"OFF",{mapped});
+    let rejected=false;
+    try { await writer.convertSet(endpoint,key,"ON",{mapped}); }
+    catch (error) {
+      if (!error.message.includes("not found in")) return;
+      rejected=true;
+    }
+    probes.push({index:mapped.toZigbee.indexOf(writer),calls,rejected});
+  }
+  return probes;
+}
+
+// Run the individual callbacks too: the upstream wrapper catches expose
+// exceptions and can otherwise silently omit a manufacturer's options.
+async function switchFingerprintProof(reference,native,primary,alternate,local) {
+  const variants=new Map();
+  const inching=primary.mapped.fromZigbee.some(f=>f.cluster==="manuSpecificTuya4");
+  try {
+    for (const {mapped,adapter,endpointMap,schema} of [primary,alternate]) {
+      const raw=await reference.findDefinition(adapter);
+      const list=raw?.extend?.flatMap(e=>e.exposes??[]);
+      if (raw?.exposes || !list?.some(e=>typeof e==="function") || !raw.fingerprint?.length) return;
+      const names=new Set(raw.fingerprint.filter(fp=>fp.modelID===native.model).map(fp=>fp.manufacturerName));
+      if (!names.has(native.manufacturer) || names.has(undefined)) return;
+      const comparison=compareExposes(schema,local);
+      if (comparison.matching.length!==comparison.total ||
+          comparison.duplicates.zhub.length || comparison.duplicates.zigbee2mqtt.length) return;
+      // Only accept additional read-only mirrors of the exact memory enum.
+      // sceneStateProof separately requires every byte on every endpoint.
+      if (comparison.additional.length) {
+        const memory=comparison.matching.find(({feature:f})=>!f.endpoint &&
+          ["power_on_behavior","power_outage_memory"].includes(f.mqtt_property))?.feature;
+        if (!memory || memory.type!=="enum" || memory.access!==7 ||
+            comparison.additional.length!==native.tuya_switch_channels-1) return;
+        for (let ep=2;ep<=native.tuya_switch_channels;ep++) {
+          const endpoint="l"+ep;
+          const mirror=comparison.additional.find(({feature:f})=>f.endpoint===endpoint)?.feature;
+          if (!isDeepStrictEqual(mirror,{...memory,endpoint,endpoint_id:ep,access:1,
+              mqtt_property:memory.mqtt_property+"_"+endpoint})) return;
+        }
+      }
+      for (const manufacturerName of [...names,"_Zhub_unlisted_fingerprint"]) {
+        const reads=new Set();
+        const probe=new Proxy({manufacturerName,modelID:native.model},{
+          get(target,key){reads.add(key);return target[key];},
+          has(target,key){reads.add(key);return key in target;}
+        });
+        const exposed=list.flatMap(item=>typeof item==="function"?item(probe,{}):[item]);
+        if (!reads.has("manufacturerName")) return;
+        if (inching) {
+          if (adapter.modelID!==native.model || reads.size!==3 || !reads.has("modelID") || !reads.has("isDummyDevice")) return;
+          // This importer accepts only predicates of manufacturerName. Verify
+          // the raw callbacks also agree for a dummy device without modelID.
+          const dummy=list.flatMap(item=>typeof item==="function"?item({manufacturerName,isDummyDevice:true},{}):[item]);
+          if (!isDeepStrictEqual(normalizeExposes(dummy,endpointMap).features,normalizeExposes(exposed,endpointMap).features)) return;
+        } else if (reads.size!==1) return;
+        const expected=normalizeExposes(exposed,endpointMap).features;
+        const actual=normalizeExposes(mapped.exposes({...adapter,manufacturerName},{}),endpointMap).features;
+        if (!isDeepStrictEqual(actual,expected) ||
+            manufacturerName===native.manufacturer && !isDeepStrictEqual(schema.features,actual) ||
+            variants.has(manufacturerName) && !isDeepStrictEqual(variants.get(manufacturerName),actual)) return;
+        variants.set(manufacturerName,actual);
+      }
+    }
+  } catch { return; }
+  return {scope:"tuya_fingerprint_expose_predicate",manufacturer_branches:[...variants.keys()],
+    device_types:[primary.deviceType,alternate.deviceType],hidden_features:[],inputs:inching?["manufacturerName","modelID","isDummyDevice"]:["manufacturerName"]};
+}
+
 async function verifyFingerprintExposes(reference, native, primary, alternate, local) {
   if (!native.manufacturer || typeof primary.mapped.exposes!=="function" ||
       typeof alternate.mapped?.exposes!=="function") return;
@@ -322,7 +408,9 @@ try {
     }
     if (native.features.some(f=>f.source.timer_domain))
       row.scene_timers=await sceneTimerContracts(native,mapped,primary.adapter,tuya);
-    if (row.tuya_datapoints || native.features.some(f=>f.source.tuya_scene)) {
+    if (native.inching_channels) row.inching_channels=native.inching_channels;
+    if (native.tuya_switch_channels) row.tuya_switch_channels=native.tuya_switch_channels;
+    if (row.tuya_datapoints || native.tuya_switch_channels || native.features.some(f=>f.source.tuya_scene)) {
       const lifecycle=await tuyaRegistryContract(reference,primary.adapter,mapped,native,tuya);
       if (lifecycle) row.lifecycle_validation=lifecycle;
     }
@@ -330,7 +418,8 @@ try {
     const localSchema = normalizeExposes(native.exposes,localMap,"zhub");
     row.exposes = compareExposes(schema,localSchema);
     if (row.vendor==="Tuya" && row.dynamic_exposes && !row.context_conflict) {
-      const proof=await verifyFingerprintExposes(reference,native,primary,alternate,localSchema);
+      const proof= native.tuya_switch_channels ? await switchFingerprintProof(reference,native,primary,alternate,localSchema) :
+        await verifyFingerprintExposes(reference,native,primary,alternate,localSchema);
       if (proof) row.dynamic_exposes_validation=proof;
     }
     if (native.legacy_tuya_sensor && row.dynamic_exposes && !row.context_conflict) {
@@ -389,6 +478,8 @@ try {
         set:Boolean(converter.convertSet),required:converter.key ? converter.key.some(key=>keys.has(key)) : keys.size>0})),
       on_event:Boolean(mapped.onEvent),ota:Boolean(mapped.ota),configure:Boolean(mapped.configure),
     };
+    if (native.tuya_switch_channels===1 && keys.has("backlight_mode") && !keys.has("indicator_mode"))
+      row.backlight_routes=await backlightRoutes(mapped,tuya,referenceSetup.customClusters);
     if (profile.extends?.some(ext=>ext.type==="hue_white") && row.vendor==="Philips") {
       row.setup.reporting_comparison=await verifyHueReporting(native,row.setup,require(join(upstream,"dist/lib/reporting.js")),
         Zcl,require("zigbee-herdsman").Zdo);
@@ -495,6 +586,7 @@ try {
   await compareOtaPolicies(otaRows,work,require(join(dirname(require.resolve("zigbee-herdsman")),"controller/model/device.js")).Device,
     protocolByVendor,otaManufacturers);
   const classify = test => {
+    if (test.status === "matched" && test.isolated_inching_codec) return "isolated_codec_match";
     if (test.status === "matched") return "strict_match";
     if (test.status === "matched_rejection") return "both_rejected";
     if (test.status === "intentional_extension") return "intentional_extension";

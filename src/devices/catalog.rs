@@ -138,7 +138,7 @@ impl Compatibility {
         let minimum = version(&self.minimum_zhub_version).context("invalid minimum Zhub version")?;
         ensure!(minimum <= version(env!("CARGO_PKG_VERSION")).expect("numeric Zhub version"),
             "catalog requires Zhub {}", self.minimum_zhub_version);
-        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "legacy_ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1" | "standard_color_v1" | "zigbee_ota_v1" | "ikea_light_v1" | "ikea_via_color_v1" | "philips_light_v1" | "physical_color_temp_range_v1" | "float_measurements_v1" | "legacy_tuya_sensors_v1" | "legacy_tuya_relay_v1" | "tuya_scene_v1" | "tuya_relay_countdown_v1" | "legacy_measurements_v1" | "hidden_tuya_datapoints_v1" | "tuya_report_only_state_v1" | "tuya_numeric_presets_v1" | "tuya_strict_binary_lookup_v1")),
+        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "legacy_ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1" | "standard_color_v1" | "zigbee_ota_v1" | "ikea_light_v1" | "ikea_via_color_v1" | "philips_light_v1" | "physical_color_temp_range_v1" | "float_measurements_v1" | "legacy_tuya_sensors_v1" | "legacy_tuya_relay_v1" | "tuya_inching_reports_v1" | "tuya_switch_setup_v1" | "tuya_scene_v1" | "tuya_relay_countdown_v1" | "legacy_measurements_v1" | "hidden_tuya_datapoints_v1" | "tuya_report_only_state_v1" | "tuya_numeric_presets_v1" | "tuya_strict_binary_lookup_v1")),
             "catalog requires an unsupported capability");
         Ok(())
     }
@@ -173,6 +173,9 @@ struct LoadedProfile {
     display_model: Option<Shared<str>>,
     revision: [u8; 32],
     query_on_announce: bool,
+    tuya_switch_channels: u8,
+    countdown_state_set: bool,
+    tuya_inching_reports: bool,
     legacy_tuya: Option<LegacyTuya>,
     tuya_state_report_only: bool,
     skip_default_response: bool,
@@ -199,6 +202,12 @@ struct Profile {
     tuya_time_since_2000: bool,
     #[serde(default)]
     query_on_announce: bool,
+    #[serde(default)]
+    tuya_switch_channels: u8,
+    #[serde(default)]
+    countdown_state_set: bool,
+    #[serde(default)]
+    tuya_inching_reports: bool,
     #[serde(default)]
     legacy_tuya_sensor: bool,
     #[serde(default)]
@@ -442,6 +451,23 @@ impl Profile {
             let mut native_attrs = BTreeSet::new();
             ensure!(profile.extends.iter().filter(|module| matches!(module, super::native_extend::NativeExtend::IasZone { .. })).count() <= 1,
                 "only one native IAS zone module is supported per profile");
+            ensure!(!profile.tuya_inching_reports || ((1..=6).contains(&profile.tuya_switch_channels)
+                && !profile.features.iter().any(|f| f.key == "inching_control_set" ||
+                    f.zcl.as_ref().is_some_and(|z| z.cluster == 0xe000 && z.attribute == 0xd003))),
+                "invalid Tuya inching report mapping");
+            ensure!(!profile.countdown_state_set || (profile.tuya_switch_channels == 1 &&
+                matches!(profile.extends.as_slice(), [super::native_extend::NativeExtend::OnOff { tuya_countdown: true, .. }])),
+                "invalid Tuya countdown access");
+            if profile.tuya_switch_channels != 0 {
+                use super::native_extend::NativeExtend;
+                let count = profile.tuya_switch_channels;
+                ensure!(profile.manufacturer.is_some() && count <= 12 && match profile.extends.as_slice() {
+                    [NativeExtend::OnOff { .. }] => count == 1,
+                    [NativeExtend::RelayBank { endpoints, .. }] => count > 1 && endpoints.len() == count as usize
+                        && (1..=count).all(|id| endpoints.get(&format!("l{id}")) == Some(&id)),
+                    _ => false,
+                }, "invalid Tuya switch topology");
+            }
             for extension in &profile.extends {
                 extension.validate()?;
                 extension.append(&mut native);
@@ -516,6 +542,9 @@ impl Profile {
             display_model: self.display_model.map(Shared::owned),
             definition: Shared::Owned(Arc::new(definition)),
             query_on_announce: self.query_on_announce,
+            tuya_switch_channels: self.tuya_switch_channels,
+            countdown_state_set: self.countdown_state_set,
+            tuya_inching_reports: self.tuya_inching_reports,
             legacy_tuya: if self.legacy_tuya_relay { Some(LegacyTuya::Relay) }
                 else if self.legacy_tuya_sensor { Some(LegacyTuya::Sensor) } else { None },
             tuya_state_report_only: self.tuya_state_report_only,
@@ -1247,6 +1276,18 @@ pub(super) fn definition_with_source(device: &Device) -> Option<(Shared<Definiti
 
 pub(super) fn definition(device: &Device) -> Option<Shared<Definition>> {
     profile(device).map(|profile| profile.for_device(device))
+}
+
+pub(crate) fn inching_channels(device: &Device) -> u8 {
+    profile(device).filter(|p| p.tuya_inching_reports).map_or(0, |p| p.tuya_switch_channels)
+}
+
+pub(crate) fn countdown_state_set(device: &Device) -> bool {
+    profile(device).is_some_and(|p| p.countdown_state_set)
+}
+
+pub(crate) fn tuya_switch_channels(device: &Device) -> u8 {
+    profile(device).map_or(0, |p| p.tuya_switch_channels)
 }
 
 pub(crate) fn query_on_announce(device: &Device) -> bool {

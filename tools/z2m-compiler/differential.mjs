@@ -363,7 +363,21 @@ async function runReference(fixture, options = {}) {
     : await inboundDefinition(fixture, device);
   if (!mapped) throw new Error(`No Zigbee2MQTT definition for ${fixture.name}`);
   const wire = Buffer.from(fixture.data);
-  const frame = Zcl.Frame.fromBuffer(fixture.cluster, Zcl.Header.fromBuffer(wire), wire, customClusters(fixture));
+  let registry=customClusters(fixture);
+  if (fixture.isolated_inching_codec) {
+    // A converter can be present in fromZigbee without its cluster being
+    // registered. Exercise its codec in isolation, never change the device.
+    assert.equal(fixture.domain,"tuya_inching_codec");
+    assert.equal(fixture.cluster,0xe000);
+    assert.equal(registry.manuSpecificTuya4,undefined);
+    assert.ok(mapped.fromZigbee.includes(tuya.fz.inchingSwitch));
+    const isolated={};
+    for (const callback of tuya.clusters.addTuyaCommonPrivateCluster().onEvent)
+      await callback({type:"start",data:{device:{addCustomCluster(name,definition){isolated[name]=definition;}}}});
+    assert.equal(isolated.manuSpecificTuya4.attributes.inching.ID,0xd003);
+    registry=isolated;
+  }
+  const frame = Zcl.Frame.fromBuffer(fixture.cluster, Zcl.Header.fromBuffer(wire), wire, registry);
   const type = frame.command.name === "report" ? "attributeReport" : frame.command.name === "readRsp" ? "readResponse" :
     `command${frame.command.name[0].toUpperCase()}${frame.command.name.slice(1)}`;
   const data = ["attributeReport","readResponse"].includes(type) ? Object.fromEntries(frame.payload

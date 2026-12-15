@@ -713,10 +713,27 @@ fn common_fields(config: &mut Map<String, Json>, cfg: &MqttSettings, state_topic
     config.insert("origin".into(), json!({"name": "zhub", "sw_version": env!("CARGO_PKG_VERSION")}));
 }
 
+// Tuya uses an unsuffixed command on EP1 and channel-specific reports.
+// Keep the UI's writable EP1 value and MQTT discovery tied to the same state.
+fn first_relay_memory(view: &DeviceView) -> Option<&str> {
+    let field = view.features.iter().find(|f| f.endpoint == Some(1)
+        && matches!(f.key.as_str(), "power_on_behavior" | "power_outage_memory")
+        && matches!(f.source, Source::Attr { cluster: 6, attr: 0x8002, ty: 0x30, .. }))?;
+    let key = field.key.as_str();
+    view.features.iter().any(|f| f.endpoint == Some(2) && f.key.strip_suffix("_l2") == Some(key)
+        && matches!(f.source, Source::Attr { cluster: 6, attr: 0x8002, ty: 0x30,
+            write: crate::devices::Write::ReportOnly, .. })).then_some(key)
+}
+
 /// The device's state, with Zigbee2MQTT's names for light state and brightness. The last
 /// action goes to its own topic, not into the retained state.
 pub fn device_payload(view: &DeviceView) -> Json {
     let mut out: Map<String, Json> = view.device.state.iter().filter(|(k, _)| *k != "action").map(|(k, v)| (k.clone(), v.clone())).collect();
+    if let Some(key) = first_relay_memory(view)
+        && let Some(value) = out.remove(key)
+    {
+        out.insert(format!("{key}_l1"), value);
+    }
     if view.ota_supported && !out.contains_key("update") {
         out.insert("update".into(),json!({"state":"idle","installed_version":view.device.ota_file_version}));
     }
@@ -952,11 +969,16 @@ fn device_discovery(view: &DeviceView, cfg: &MqttSettings, state_topic: &str) ->
         add("climate", "climate", climate);
     }
 
+    let memory = first_relay_memory(view);
     for f in view.features.iter() {
         if covered.contains(&f.key.as_str()) || f.place == Place::Hidden {
             continue;
         }
-        let value = format!("value_json.{}", f.key);
+        let value = if memory == Some(f.key.as_str()) {
+            format!("value_json.{}_l1", f.key)
+        } else {
+            format!("value_json.{}", f.key)
+        };
         // A binary feature's truth, for those published as words
         let truthy = binary_words(f.key.as_str(), Some(&view.device)).map_or(value.clone(), |(on, _)| format!("{value} == '{on}'"));
         let mut config = Map::new();
@@ -1368,7 +1390,7 @@ pub fn exposes(view: &DeviceView) -> Vec<Json> {
             // Edited in the hub's UI
             Kind::Schedule { .. } => continue,
         };
-        if philips2 && f.key == "effect" {
+        if (philips2 && f.key == "effect") || (f.key == "countdown" && crate::devices::catalog::countdown_state_set(&view.device)) {
             expose["access"] = json!(3);
         }
         if !f.description.is_empty() {
@@ -2311,6 +2333,38 @@ mod tests {
             host: "pi".into(),
             ..MqttSettings::default()
         }
+    }
+
+    #[test]
+    fn relay_memory_commands_and_report_keys_are_distinct() {
+        let mut view = view("TS0003", json!({"power_on_behavior":"previous","power_on_behavior_l2":"off"}));
+        view.card = Card::Outlet;
+        let field = |key, endpoint, write| {
+            let mut f = Feature::new(key, key, Kind::Enum {
+                values: devices::EnumLabels::Static(&["off", "on", "previous"]),
+            }, Place::Config, Source::Attr {
+                cluster: 6, attr: 0x8002, ty: 0x30, write, manufacturer: None, report: None,
+                conv: devices::Conv::Enum(&[(0, "off"), (1, "on"), (2, "previous")]),
+            });
+            f.endpoint = Some(endpoint);
+            f
+        };
+        view.features = devices::Shared::Owned(vec![
+            field("power_on_behavior", 1, devices::Write::Attribute),
+            field("power_on_behavior_l2", 2, devices::Write::ReportOnly),
+        ].into());
+        let payload = device_payload(&view);
+        assert_eq!(payload["power_on_behavior_l1"], "previous");
+        assert_eq!(payload["power_on_behavior_l2"], "off");
+        assert!(payload.get("power_on_behavior").is_none());
+        let discovery = device_discovery(&view, &cfg(), "zigbee2mqtt/relay");
+        let select = discovery.iter().find(|(topic, _)| topic.ends_with("/power_on_behavior/config")).unwrap().1;
+        assert_eq!(select["value_template"], "{{ value_json.power_on_behavior_l1 }}");
+        assert_eq!(select["command_template"], r#"{"power_on_behavior": "{{ value }}"}"#);
+        let second = discovery.iter().find(|(topic, _)| topic.ends_with("/power_on_behavior_l2/config")).unwrap().1;
+        assert!(second.get("command_topic").is_none());
+        view.features = devices::Shared::Owned(vec![field("power_on_behavior", 1, devices::Write::Attribute)].into());
+        assert_eq!(device_payload(&view)["power_on_behavior"], "previous");
     }
 
     #[test]

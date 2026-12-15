@@ -3,7 +3,7 @@ import { hueAvailabilityVerified, compareSetup } from "./parity-setup.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { normalizeExposes, compareExposes } from "./parity-schema.mjs";
-import { sceneStateProof, timerWireProof, legacyToggleProof, tuyaStateProof, valveStateContract, batteryAccessExtension, valveByteContract, sonoffGridComplete, assessBehavior, brightnessContractComplete, markdown, summarize } from "./parity-report.mjs";
+import { inactiveInchingProof, shadowedBacklight, sceneStateProof, timerWireProof, legacyToggleProof, tuyaStateProof, valveStateContract, batteryAccessExtension, valveByteContract, sonoffGridComplete, assessBehavior, brightnessContractComplete, markdown, summarize } from "./parity-report.mjs";
 import { measurementContracts } from "./measurement-contract.mjs";
 import { createHash } from "node:crypto";
 
@@ -799,4 +799,69 @@ test("timer write proof needs full domain evidence, correct wire target and safe
   assert(!timerWireProof(feature,"set",writes.slice(0,-1),proof));
   writes[0].actual.frames[0].endpoint=1;
   assert(!timerWireProof(feature,"set",writes,proof));
+});
+
+test("Tuya global memory commands require independent channel reports for all enum8 values",()=>{
+  for (const key of ["power_on_behavior","power_outage_memory"]) {
+    const values=["off","on",key==="power_on_behavior"?"previous":"restore"];
+    const f={path:[key],mqtt_property:key,type:"enum",values};
+    const cases=[1,2,3].flatMap(endpoint=>Array.from({length:512},(_,i)=>{
+      const input=i%256,read=i>=256;
+      const actual=input<3 ? {[key+"_l"+endpoint]:values[input]} : {};
+      return {feature:key,domain:"tuya_scene_enum",cluster:6,endpoint,input,status:"matched",
+        data:[24,0,read?1:10,2,128,...(read?[0]:[]),48,input],actual,expected:actual,
+        message_type:read?"readResponse":"attributeReport"};
+    }));
+    assert.equal(sceneStateProof(f,cases,3).count,1536);
+    assert.equal(sceneStateProof(f,cases.slice(0,512),3),undefined);
+    for(const patch of [{endpoint:1},{actual:{[key+"_l1"]:"on"}},{actual:{[key]:"on"}},{status:"unverified"}])
+      assert.equal(sceneStateProof(f,cases.with(513,{...cases[513],...patch}),3),undefined);
+  }
+});
+
+test("inactive inching needs both full codec coverage and matching ignored device frames",()=>{
+  const row={manufacturer:"test",tuya_switch_channels:1,exposes:{matching:[],additional:[]},
+    converters:{from:[{index:8,cluster:"manuSpecificTuya4",types:["attributeReport","readResponse"]}]},
+    lifecycle_validation:{verified:true,scope:"tuya_switch_registry",clusters:[["genOnOff",6]]},
+    dynamic_exposes_validation:{manufacturer_branches:["test"],inputs:["manufacturerName","modelID","isDummyDevice"]}};
+  const frames=[];
+  for (const read of [true,false]) for (const flag of [0,1]) for (const secs of [0,1,127,128,255,256,32768,65535]) {
+    const input=Buffer.from([flag,secs>>8,secs&255]).toString("base64");
+    const test={endpoint:1,cluster:0xe000,input,status:"matched",message_type:read?"readResponse":"attributeReport",
+      data:[24,1,read?1:10,3,208,...(read?[0]:[]),66,4,...Buffer.from(input)]};
+    const actual={inching_control_set:{inching_control_1:flag?"ENABLE":"DISABLE",inching_time_1:secs}};
+    frames.push({...test,domain:"tuya_inching_codec",converter_indices:[8],isolated_inching_codec:1,expected:actual,actual},
+      {...test,domain:"tuya_unregistered_inching",converter_indices:[],expectNoConverter:true,expected:{},actual:{}});
+  }
+  assert.equal(inactiveInchingProof(row,frames).ignored_frames,32);
+  for (const [i,patch] of [[0,{actual:{}}],[1,{actual:{unexpected:true}}],[1,{converter_indices:[8]}],
+      [1,{status:"unverified"}],[0,{converter_indices:[7]}],[1,{endpoint:2}]])
+    assert.equal(inactiveInchingProof(row,frames.with(i,{...frames[i],...patch})),undefined);
+  assert.equal(inactiveInchingProof(row,frames.slice(2)),undefined);
+  row.lifecycle_validation.clusters.push(["manuSpecificTuya4",0xe000]);
+  assert.equal(inactiveInchingProof(row,frames),undefined);
+});
+
+test("a masked indicator handler requires verified GET and both SET routes on the backlight attribute",()=>{
+  const key="backlight_mode";
+  const row={manufacturer:"test",tuya_switch_channels:1,lifecycle_validation:{verified:true},
+    dynamic_exposes_validation:{manufacturer_branches:["test"]},
+    exposes:{matching:[{feature:{path:[key]}}],additional:[],different:[],missing:[]},
+    converters:{to:[{index:1,keys:[key],get:true,set:true},{index:2,keys:[key,"indicator_mode"],get:true,set:true}]},
+    backlight_routes:[
+      {index:1,rejected:false,calls:[["read","genOnOff",["tuyaBacklightSwitch"]],["write","genOnOff",{tuyaBacklightSwitch:0}],["write","genOnOff",{tuyaBacklightSwitch:1}]]},
+      {index:2,rejected:true,calls:[["read","genOnOff",["tuyaBacklightMode"]],["write","genOnOff",{tuyaBacklightMode:0}]]}
+    ]};
+  const coverage=[{property:key,directions:{state:{status:"verified",scene_wire_cases:512},get:{status:"verified"},set:{status:"verified"}}}];
+  const cases=[null,"OFF","ON"].map(value=>{
+    const actual={frames:[{endpoint:1,frame_type:0,cluster:6,command:value?2:0,manufacturer:null,
+      payload:value?[0,80,48,Number(value==="ON")]:[0,80]}]};
+    return {status:"matched",actual,expected:actual,converter_indices:[1],...(value?{message:{[key]:value}}:{read_key:key})};
+  });
+  assert.equal(shadowedBacklight(row,coverage,cases).shadowed,2);
+  assert.equal(shadowedBacklight(row,coverage,cases.slice(1)),undefined);
+  for (const patch of [{converter_indices:[2]},{reference_writer:1},{status:"different"},{actual:{frames:[]}}])
+    assert.equal(shadowedBacklight(row,coverage,cases.with(2,{...cases[2],...patch})),undefined);
+  row.exposes.matching.push({feature:{path:["indicator_mode"]}});
+  assert.equal(shadowedBacklight(row,coverage,cases),undefined);
 });

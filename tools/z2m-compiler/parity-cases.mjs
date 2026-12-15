@@ -174,7 +174,7 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
           input === 1 ? "unphysical_mired" : colorRange && (input < colorRange[0] || input > colorRange[1]) ? "outside_profile_range" : "reported_mired",
       }), ...extra});
   }
-  const sceneSwitch = profile.features.some(f=>f.source.tuya_scene);
+  const sceneSwitch = profile.tuya_switch_channels>0 || profile.features.some(f=>f.source.tuya_scene);
   const zclSources = new Map();
   for (const converter of mapped.fromZigbee) {
     try {
@@ -211,6 +211,28 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
             [0x19,0,command,0,1,...encode(a,125),...encode(b,75)],"two_datapoints",type,"legacy_tuya_first_datapoint");
         }
       }
+    }
+  }
+  if (profile.tuya_switch_channels && mapped.fromZigbee.some(f=>f.cluster==="manuSpecificTuya4")) {
+    const channels=profile.tuya_switch_channels;
+    const registered=zclSources.has(0xe000);
+    const source={endpoint:1,cluster:0xe000,attribute:0xd003,data_type:0x42};
+    const optional=topology.map(ep=>ep.id===1 ? {...ep,in_clusters:[...new Set([...ep.in_clusters,0xe000])]} : ep);
+    const groups=[];
+    for (let i=0;i<channels;i++) {
+      for (const enabled of [0,1]) for (const secs of [0,1,127,128,255,256,32768,65535])
+        groups.push([[(i===0?0:2**i)+enabled,secs]]);
+    }
+    if (channels>1)
+      groups.push(Array.from({length:channels},(_,i)=>[(i===0?0:2**i)+(i%2),257+i]).reverse());
+    for (const type of ["attributeReport","readResponse"]) for (const group of groups) {
+      const ascii=Buffer.from(Buffer.from(group.flatMap(([tag,secs])=>[tag,secs>>8,secs&255])).toString("base64"));
+      const frame=wireAttribute(source,[ascii.length,...ascii],type==="readResponse");
+      pushInbound({key:"inching_control_set"},source,frame,ascii.toString(),type,
+        registered?"tuya_inching_report":"tuya_unregistered_inching",{topology:optional,expectNoConverter:!registered});
+      if (!registered) pushInbound({key:"inching_control_set"},source,frame.slice(),ascii.toString(),type,
+        "tuya_inching_codec",{topology:optional,isolated_inching_codec:channels,
+          name:model+"/codec/"+type+"/"+ascii.toString()});
     }
   }
   // Test the optional MCU separately. Its presence must not change the
@@ -408,8 +430,11 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
                   samples.push({value,wire:Buffer.from([value & 255,value >> 8])});
             }
           }
+          const channelMemory = profile.tuya_switch_channels>1 && source.cluster===6 &&
+            source.attribute===0x8002 && source.data_type===0x30;
+          const propertyName = channelMemory ? feature.key.replace(/_l[0-9]+$/,"") : mqttNames[feature.key] ?? feature.key;
           const wireProperty = [...schema.features.values()].find(expose =>
-            expose.mqtt_property === (mqttNames[feature.key] ?? feature.key) &&
+            expose.mqtt_property === propertyName &&
             (expose.endpoint == null || endpointMap[expose.endpoint] === source.endpoint));
           const powerOn = wireProperty?.path[0] === "power_on_behavior" && source.cluster === 6 &&
             source.attribute === 0x4003 && !source.manufacturer && [0x20,0x30].includes(source.data_type);
@@ -423,8 +448,8 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
             ((source.cluster===0xfc11 && [0x18,0x20,0x30].includes(source.data_type)) ||
              (source.cluster===513 && source.attribute===28 && source.data_type===0x30));
           const sceneEnum = sceneSwitch && source.data_type===0x30 && wireProperty &&
-            (source.cluster===6 && [0x5000,0x8001].includes(source.attribute) ||
-             source.cluster===0xe001 && [0xd010,0xd020].includes(source.attribute));
+            (source.cluster===6 && [0x5000,0x8001,0x8002].includes(source.attribute) ||
+             source.cluster===0xe001 && [0xd010,0xd020,0xd030].includes(source.attribute));
           const exhaustive = sceneEnum || valveByte || wallMode || (finiteLight || standardBrightness) && (powerOn || brightness) || extendedPowerOn || ikeaBrightness;
           const zclBattery = wireProperty?.mqtt_property==="battery" && wireProperty.endpoint==null &&
             source.cluster===1 && source.attribute===0x21 && source.data_type===0x20 &&

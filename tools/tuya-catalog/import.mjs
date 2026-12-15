@@ -676,6 +676,105 @@ function sameConfigure(node,body) {
     JSON.stringify(syntax(expected.statements[0].declarationList.declarations[0].initializer));
 }
 
+// Only evaluate the small, pure manufacturer predicates used by tuyaOnOff.
+function manufacturerFlag(node,manufacturer) {
+  if (node.kind===ts.SyntaxKind.TrueKeyword) return true;
+  requireThat(ts.isArrowFunction(node) && !node.modifiers?.length && node.parameters.length===1 &&
+    ts.isIdentifier(node.parameters[0].name) && node.parameters[0].getText()===node.parameters[0].name.text,"unknown switch flag");
+  const param=node.parameters[0].name.text;
+  function test(expr) {
+    if (ts.isPrefixUnaryExpression(expr) && expr.operator===ts.SyntaxKind.ExclamationToken)
+      return !test(expr.operand);
+    if (ts.isBinaryExpression(expr)) {
+      const op=expr.operatorToken.getText();
+      if (op==="||" || op==="&&") {
+        const left=test(expr.left),right=test(expr.right);
+        return op==="||" ? left||right : left&&right;
+      }
+      if (expr.left.getText()===param && ts.isStringLiteral(expr.right) && ["===","!=="].includes(op))
+        return (op==="===")===(manufacturer===expr.right.text);
+    }
+    if (ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression) &&
+        expr.expression.name.text==="includes" && expr.arguments.length===1 && expr.arguments[0].getText()===param) {
+      const list=items(expr.expression.expression,"manufacturer list");
+      requireThat(list.every(ts.isStringLiteral),"nonliteral manufacturer list");
+      return list.some(n=>n.text===manufacturer);
+    }
+    throw new Error("unknown switch predicate");
+  }
+  return test(node.body);
+}
+
+function zclSwitch(definition,manufacturer,model) {
+  const fields=new Set(["fingerprint","vendor","model","description","extend","endpoint","meta","configure","whiteLabel","version"]);
+  requireThat(manufacturer && definition.properties.every(p=>ts.isPropertyAssignment(p) && fields.delete(p.name.getText())),
+    "unexpected ZCL switch behavior");
+  const extensions=items(property(definition,"extend"),"switch extensions");
+  const [base,relay]=extensions;
+  const registered=extensions.length===3 && call(extensions[2],"tuya.clusters.addTuyaCommonPrivateCluster") &&
+    !extensions[2].arguments.length;
+  requireThat((!property(definition,"version") || ts.isStringLiteral(property(definition,"version"))) &&
+    (extensions.length===2 || registered) && call(base,"tuya.modernExtend.tuyaBase") && !base.arguments.length &&
+    call(relay,"tuya.modernExtend.tuyaOnOff") && relay.arguments.length===1 && ts.isObjectLiteralExpression(relay.arguments[0]),
+    "additional ZCL switch extensions");
+  const flags=new Set(["onOffCountdown","indicatorMode","switchType","backlightModeOffOn","powerOutageMemory","powerOnBehavior2","inchingSwitch","endpoints"]);
+  const opts={};
+  for (const entry of relay.arguments[0].properties) {
+    const key=entry.name?.getText();
+    requireThat(ts.isPropertyAssignment(entry) && flags.delete(key),"unverified switch option "+key);
+    opts[key]=key==="endpoints" ? items(entry.initializer,"channels").map(n=>literal(n,"channel")) :
+      manufacturerFlag(entry.initializer,manufacturer);
+  }
+  requireThat(!opts.inchingSwitch && (!("inchingSwitch" in opts) || (opts.endpoints?.length??1)<=6) && !(opts.powerOutageMemory && opts.powerOnBehavior2),"additional switch functions");
+  const channels=opts.endpoints??[""], single=!opts.endpoints;
+  const endpoint=property(definition,"endpoint"),meta=property(definition,"meta");
+  if (single) requireThat(!endpoint && !meta,"unexpected single relay mapping");
+  else {
+    requireThat(endpoint && ts.isArrowFunction(endpoint) && !endpoint.modifiers?.length && ts.isBlock(endpoint.body) &&
+      endpoint.body.statements.length===1 && ts.isReturnStatement(endpoint.body.statements[0]),"unknown endpoint function");
+    const map=endpoint.body.statements[0].expression;
+    requireThat(channels.length>=2 && channels.length<=12 && map?.properties?.length===channels.length &&
+      meta?.properties?.length===1 && property(meta,"multiEndpoint")?.kind===ts.SyntaxKind.TrueKeyword &&
+      channels.every((ch,i)=>ch==="l"+(i+1) && property(map,ch)?.getText()===String(i+1)),"unverified relay mapping");
+    requireThat(!opts.onOffCountdown || property(relay.arguments[0],"onOffCountdown").kind===ts.SyntaxKind.TrueKeyword,
+      "ambiguous countdown endpoint");
+  }
+  const reporting=!single && sameConfigure(property(definition,"configure"),
+    'for (const endpoint of ['+channels.map((_,i)=>'device.getEndpoint('+(i+1)+')').join(',')+
+    ']) { await reporting.bind(endpoint, coordinatorEndpoint, ["genOnOff"]); await reporting.onOff(endpoint); }');
+  requireThat(reporting || sameConfigure(property(definition,"configure"),channels.map((_,i)=>
+    'await reporting.bind(device.getEndpoint('+(i+1)+'), coordinatorEndpoint, ["genOnOff"]);').join(" ")),"unexpected switch binding policy");
+  const features=[];
+  function config(key,label,cluster,attribute,values,endpoint=1) {
+    features.push({key,label,place:"config",writable:true,kind:enumeration(undefined,values),zcl:{endpoint,cluster,attribute,data_type:0x30}});
+  }
+  if (opts.switchType) config("switch_type","Switch type",0xe001,0xd030,["toggle","state","momentary"]);
+  if (opts.indicatorMode) config("indicator_mode","Indicator mode",6,0x8001,["off","off/on","on/off","on"]);
+  if (opts.backlightModeOffOn) features.push({key:"backlight_mode",label:"Backlight mode",place:"config",writable:true,
+    mqtt_on_off:true,kind:{type:"binary",on:1,off:0,strict:true},zcl:{endpoint:1,cluster:6,attribute:0x5000,data_type:0x30}});
+  if (opts.powerOnBehavior2) channels.forEach((ch,i)=>config(single?"power_on_behavior":"power_on_behavior_"+ch,
+    ("Power-on behavior "+ch).trim(),0xe001,0xd010,["off","on","previous"],i+1));
+  // moesStartUpOnOff has one global GET/SET (EP1), but incoming reports
+  // carry the sending channel. Never broadcast a setting to the other relays.
+  if (opts.powerOutageMemory || !("powerOnBehavior2" in opts || "powerOutageMemory" in opts)) {
+    const [key,label,last]=opts.powerOutageMemory ? ["power_outage_memory","Power outage memory","restore"] :
+      ["power_on_behavior","Power-on behavior","previous"];
+    const values=["off","on",last];
+    config(key,label,6,0x8002,values);
+    for (let i=1;i<channels.length;i++) features.push({key:key+"_"+channels[i],label:label+" "+channels[i],
+      place:"diagnostic",writable:false,kind:enumeration(undefined,values),
+      zcl:{endpoint:i+1,cluster:6,attribute:0x8002,data_type:0x30,report_only:true}});
+  }
+  const bank=single ? {type:"on_off"} : {type:"relay_bank",endpoints:Object.fromEntries(channels.map((ch,i)=>[ch,i+1]))};
+  return {model,manufacturer,vendor:"Tuya",name:displayName(definition,manufacturer,model),
+    description:literal(property(definition,"description"),"description"),card:"outlet",tuya_time_since_2000:false,
+    tuya_switch_channels:channels.length,features,
+    // The predicate gates SET. Inbound messages also require the private
+    // cluster registration to resolve the attribute name in herdsman.
+    ...(registered && "inchingSwitch" in opts && {tuya_inching_reports:true}),
+    ...(opts.onOffCountdown && ts.isArrowFunction(property(relay.arguments[0],"onOffCountdown")) && {countdown_state_set:true}),extends:[{...bank,...(reporting && {report:{min:0,max:3600,change:0}}),...(opts.onOffCountdown && {tuya_countdown:true})}]};
+}
+
 function sceneSwitch(definition,manufacturer,model) {
   const fields=new Set(["fingerprint","vendor","model","description","fromZigbee","exposes","extend","endpoint","meta","configure","whiteLabel"]);
   requireThat(model==="TS0726" && manufacturer && definition.properties.every(p=>
@@ -784,6 +883,9 @@ function legacyRelay(definition,manufacturer,model) {
 }
 
 function convert(definition, manufacturer, zigbeeModel, {generated=false}={}) {
+  if (!property(definition,"fromZigbee") && property(definition,"configure") &&
+      property(definition,"extend")?.elements?.some(e=>call(e,"tuya.modernExtend.tuyaOnOff")))
+    return zclSwitch(definition,manufacturer,zigbeeModel);
   if (property(definition,"fromZigbee")) {
     const from = property(definition,"fromZigbee");
     if (ts.isArrayLiteralExpression(from) && from.elements.length===1 && from.elements[0].getText()==="fzLocal.TS0726_action")

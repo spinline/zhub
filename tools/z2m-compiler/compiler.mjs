@@ -340,6 +340,8 @@ function main([action, ...args]) {
   if (profiles.some(p=>p.extends?.some(e=>e.type==="remote_on_off" && e.commands.includes("tuya_scene")))) {
     metadata.compatibility.required_capabilities.push("tuya_scene_v1");
   }
+  if (profiles.some(p=>p.tuya_inching_reports)) metadata.compatibility.required_capabilities.push("tuya_inching_reports_v1");
+  if (profiles.some(p=>p.tuya_switch_channels)) metadata.compatibility.required_capabilities.push("tuya_switch_setup_v1");
   if (profiles.some(p=>p.extends?.some(e=>e.tuya_countdown))) {
     metadata.compatibility.required_capabilities.push("tuya_relay_countdown_v1");
   }

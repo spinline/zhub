@@ -220,9 +220,57 @@ pub fn encode_schedule(
     Ok(data)
 }
 
+// Tuya 0xe000 / 0xd003 is a base64 string of fixed three-byte records.
+// Bit zero enables the timer, the remaining one-hot bits select relays 2..6.
+pub fn inching_report(text: &str, channels: u8) -> Option<Json> {
+    fn digit(c: u8) -> Option<u8> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        })
+    }
+    if !(1..=6).contains(&channels) || text.is_empty() || text.len() > usize::from(channels)*4 ||
+        !text.len().is_multiple_of(4) { return None; }
+    let mut seen = 0u8;
+    let mut result = serde_json::Map::new();
+    for chunk in text.as_bytes().chunks_exact(4) {
+        let (a,b,c,d) = (digit(chunk[0])?, digit(chunk[1])?, digit(chunk[2])?, digit(chunk[3])?);
+        let header = a << 2 | b >> 4;
+        let mask = match header & !1 {
+            0 => 1,
+            bits if bits.is_power_of_two() => bits,
+            _ => return None,
+        };
+        let id = mask.trailing_zeros() + 1;
+        if id > u32::from(channels) || seen & mask != 0 { return None; }
+        seen |= mask;
+        let seconds = u16::from_be_bytes([b << 4 | c >> 2, c << 6 | d]);
+        result.insert(format!("inching_control_{id}"), Json::from(if header & 1 == 1 { "ENABLE" } else { "DISABLE" }));
+        result.insert(format!("inching_time_{id}"), Json::from(seconds));
+    }
+    Some(Json::Object(result))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inching_reports_are_atomic_and_channel_bounded() {
+        assert_eq!(inching_report("Bf//AAAB",3), Some(json!({
+            "inching_control_3":"ENABLE","inching_time_3":65535,
+            "inching_control_1":"DISABLE","inching_time_1":1
+        })));
+        assert_eq!(inching_report("IQCA",6).unwrap()["inching_time_6"],128);
+        for bad in ["","AQ","AQ==","AAABAAAA","AAAB!AAA","BgAB","BQAB","/wAA","AAABAgABBAAB"] {
+            assert!(inching_report(bad,2).is_none(),"{bad}");
+        }
+        assert!(inching_report("AAAB",0).is_none());
+    }
 
     #[test]
     fn parses_multiple_datapoints() {

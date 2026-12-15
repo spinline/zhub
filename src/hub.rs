@@ -592,8 +592,8 @@ fn legacy_relay_binding(channels: usize, endpoint: u8, has_on_off: bool) -> bool
 // TS0726 combines an explicit pre-bind magic packet with tuyaBase's
 // post-bind packet. The latter has exactly six attributes, no swBuildId.
 fn scene_post_bind_read(device: &Device, features: &[Feature]) -> Option<(u8, &'static [u16])> {
-    if device.model.as_deref() != Some("TS0726") ||
-        !features.iter().any(|f| matches!(&f.source, Source::RemoteOnOff(remote) if remote.tuya_scene())) {
+    if devices::catalog::tuya_switch_channels(device) == 0 && (device.model.as_deref() != Some("TS0726") ||
+        !features.iter().any(|f| matches!(&f.source, Source::RemoteOnOff(remote) if remote.tuya_scene()))) {
         return None;
     }
     device.endpoint_with(cluster::BASIC).map(|ep| (ep, &INTERVIEW_BASIC_ATTRIBUTES[..6]))
@@ -610,7 +610,10 @@ fn extra_binding_targets<'a>(device: &'a Device, features: &'a [Feature]) -> imp
     let relay_binds = device.endpoints.iter().filter(move |ep| {
         relay && legacy_relay_binding(features.len(), ep.id, ep.in_clusters.contains(&cluster::ON_OFF))
     }).map(|ep| (ep.id, cluster::ON_OFF));
-    remote.chain(relay_binds).chain((0..extra_binds.len()).filter_map(move |index| {
+    let switches = (1..=devices::catalog::tuya_switch_channels(device))
+        .filter(|&id| device.endpoints.iter().any(|ep| ep.id == id && ep.in_clusters.contains(&cluster::ON_OFF)))
+        .map(|id| (id, cluster::ON_OFF));
+    remote.chain(switches).chain(relay_binds).chain((0..extra_binds.len()).filter_map(move |index| {
         let cluster = extra_binds[index];
         device.endpoint_with_any(cluster).map(|endpoint| (endpoint, cluster))
     }))
@@ -719,6 +722,16 @@ fn apply_zcl_records_from(device: &mut Device, endpoint: Option<u8>, cluster_id:
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+    if cluster_id == 0xe000 && endpoint == Some(1) && manufacturer.is_none() {
+        let channels = devices::catalog::inching_channels(device);
+        for record in records.iter().filter(|r| r.id == 0xd003 && r.status == 0) {
+            if let Some(state) = record.value.as_ref().and_then(Value::as_str)
+                .and_then(|s| crate::tuya::inching_report(s, channels))
+            {
+                device.state.insert("inching_control_set".into(), state);
             }
         }
     }
@@ -3237,8 +3250,10 @@ impl Hub {
 
     async fn write_attribute_within(&self, device: &Device, feature: &Feature, value: &Json, wait: Option<Duration>) -> Result<()> {
         let (ep, frame) = attribute_write_frame(device, feature, value)?;
+        let control = if frame.cluster == 0xe001 && feature.key == "switch_type" &&
+            devices::catalog::tuya_switch_channels(device) > 0 { 0x10 } else { 0 };
         let (header, body) = self
-            .zcl_request_within(device.nwk, ep, frame.cluster, 0x00, frame.manufacturer, frame.command, &frame.payload, wait)
+            .zcl_request_within(device.nwk, ep, frame.cluster, control, frame.manufacturer, frame.command, &frame.payload, wait)
             .await?;
         if header.command != zcl::cmd::WRITE_ATTRIBUTES_RSP || !zcl::all_success(&body) {
             bail!("the device rejected the value ({body:02x?})");
@@ -4183,6 +4198,7 @@ mod tests {
             firmware: Option<String>,
             meter_factors: Option<[u16; 2]>,
             meter_override: Option<BTreeMap<u16, u32>>,
+            isolated_inching_codec: Option<u8>,
             color_sync: Option<bool>,
         }
         let directory = std::path::PathBuf::from(std::env::var("ZHUB_DIFFERENTIAL_DIR")?);
@@ -4215,6 +4231,24 @@ mod tests {
             anyhow::ensure!(devices::definition(&device).is_some(), "missing profile for {}", fixture.name);
             let (header, body) = zcl::Header::parse(&fixture.data).context("invalid test ZCL frame")?;
             let mut action = None;
+            // Separate codec unit vectors from real profile dispatch. The
+            // unregistered cluster must still be ignored by the normal path.
+            if let Some(channels) = fixture.isolated_inching_codec {
+                anyhow::ensure!(fixture.cluster == 0xe000 && fixture.endpoint == Some(1) &&
+                    channels == devices::catalog::tuya_switch_channels(&device) &&
+                    devices::catalog::inching_channels(&device) == 0);
+                let records = match header.command {
+                    zcl::cmd::REPORT_ATTRIBUTES => zcl::parse_report(body),
+                    zcl::cmd::READ_ATTRIBUTES_RSP => zcl::parse_read_response(body),
+                    _ => bail!("unexpected inching command"),
+                };
+                let record = records.first().context("missing inching attribute")?;
+                anyhow::ensure!(records.len() == 1 && record.id == 0xd003 && record.status == 0);
+                let value = record.value.as_ref().and_then(Value::as_str)
+                    .and_then(|s| tuya::inching_report(s, channels));
+                results.push(json!({"inching_control_set":value}));
+                continue;
+            }
             if fixture.cluster == tuya::CLUSTER && header.command == tuya::cmd::MCU_VERSION_RESPONSE {
                 device.application_version = fixture.application_version;
                 apply_tuya_firmware_response(&mut device, fixture.endpoint.unwrap_or(1), body);

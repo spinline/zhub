@@ -90,7 +90,7 @@ fn inventory(device: &Device, features: &[Feature], measurement_cache: &mut Meas
                 "manufacturer": manufacturer, "endpoint": feature.attribute_endpoint(device, cluster),
                 "on_off_command": matches!(write, Write::OnOff),
                 "tuya_countdown": matches!(write, Write::TuyaCountdown),
-                "timer_domain": if matches!(write, Write::TuyaCountdown) && device.model.as_deref()==Some("TS0726") {
+                "timer_domain": if matches!(write, Write::TuyaCountdown) && (device.model.as_deref()==Some("TS0726") || devices::catalog::tuya_switch_channels(device)>0) {
                     timer_domain(device, feature)
                 } else { None },
                 "units_domain": if feature.key == "temperature_units" && cluster == 0xfc11 && attr == 7 &&
@@ -336,6 +336,8 @@ fn catalog_inventory() -> Result<()> {
                 "server_only_rejected":server_only_rejected},
             "model":view.device.model,"firmware":view.device.firmware,"manufacturer":view.device.manufacturer,"source":view.definition.as_ref().unwrap().source,
             "allows_ota":devices::catalog::allows_ota(&view.device),
+            "inching_channels":devices::catalog::inching_channels(&view.device),
+            "tuya_switch_channels":devices::catalog::tuya_switch_channels(&view.device),
             "tuya_query_on_announce":devices::catalog::query_on_announce(&view.device),
             "legacy_tuya_sensor":legacy == Some(devices::catalog::LegacyTuya::Sensor),
             "legacy_tuya_relay":legacy == Some(devices::catalog::LegacyTuya::Relay),
