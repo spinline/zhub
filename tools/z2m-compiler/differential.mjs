@@ -881,6 +881,13 @@ try {
         Object.keys(actual).length===0 && Object.keys(expected ?? {}).length===1 && expected.battery===fixture.input/2) {
       diagnosis = {category:"reference_publishes_out_of_range_battery"};
     }
+    if (fixture.catalogAudit && !matched && !error && fixture.feature==="pm25" &&
+        fixture.cluster===0xef00 && fixture.endpoint===1 && fixture.input<0 &&
+        fixture.data.length===13 && fixture.data[5]===2 && fixture.data[6]===2 &&
+        Buffer.from(fixture.data).readInt32BE(9)===fixture.input &&
+        Object.keys(actual).length===0 && Object.keys(expected ?? {}).length===1 && expected.pm25===fixture.input) {
+      diagnosis={category:"reference_publishes_negative_pm25"};
+    }
     if (!matched && !error && fixture.tuya_signed8 && (fixture.input < -128 || fixture.input > 255) &&
         Object.keys(actual).length===0 && Object.keys(expected ?? {}).length===1 &&
         expected[fixture.feature]===(fixture.input>=128 ? fixture.input-256 : fixture.input)) {

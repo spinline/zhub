@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import {addStandardColorWrites} from "./color-contract.mjs";
 
 // Representative inputs cover common wire values and range boundaries.
@@ -213,8 +214,9 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
       }
     }
   }
-  if (profile.tuya_switch_channels && mapped.fromZigbee.some(f=>f.cluster==="manuSpecificTuya4")) {
-    const channels=profile.tuya_switch_channels;
+  if (sceneSwitch && mapped.fromZigbee.some(f=>f.cluster==="manuSpecificTuya4")) {
+    const channels=profile.tuya_switch_channels || profile.inching_channels;
+    assert.ok(channels>=1 && channels<=6);
     const registered=zclSources.has(0xe000);
     const source={endpoint:1,cluster:0xe000,attribute:0xd003,data_type:0x42};
     const optional=topology.map(ep=>ep.id===1 ? {...ep,in_clusters:[...new Set([...ep.in_clusters,0xe000])]} : ep);
@@ -516,7 +518,12 @@ export function buildCases(profile, mapped, schema, deviceType, Zcl, standard, {
         for (const [messageType,command] of tuyaReportTypes) {
           const upstreamHandlesReport = zclSources.get(0xef00)?.has(messageType);
           if (!upstreamHandlesReport && !profile.legacy_tuya_sensor && !profile.legacy_tuya_relay) continue;
-          for (const value of tuyaWireValues(source.dp_type,expose.type,profile.legacy_tuya_sensor,signed8(expose))) {
+          const values=tuyaWireValues(source.dp_type,expose.type,profile.legacy_tuya_sensor,signed8(expose));
+          if (profile.legacy_tuya_sensor && expose.mqtt_property==="pm25" && source.dp===2 && source.dp_type===2) {
+            const existing=new Set(values);
+            for (let raw=0;raw<=1000;raw++) if (!existing.has(raw)) values.push(raw);
+          }
+          for (const value of values) {
             const bytes=Buffer.alloc(source.dp_type===2 ? 4 : 1);
             if (source.dp_type===2) bytes.writeInt32BE(value); else bytes[0]=value;
             pushInbound({key:expose.mqtt_property,audit_property:id},{...source,cluster:0xef00},

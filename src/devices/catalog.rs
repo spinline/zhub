@@ -138,7 +138,7 @@ impl Compatibility {
         let minimum = version(&self.minimum_zhub_version).context("invalid minimum Zhub version")?;
         ensure!(minimum <= version(env!("CARGO_PKG_VERSION")).expect("numeric Zhub version"),
             "catalog requires Zhub {}", self.minimum_zhub_version);
-        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "legacy_ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1" | "standard_color_v1" | "zigbee_ota_v1" | "ikea_light_v1" | "ikea_via_color_v1" | "philips_light_v1" | "physical_color_temp_range_v1" | "float_measurements_v1" | "legacy_tuya_sensors_v1" | "legacy_tuya_relay_v1" | "tuya_inching_reports_v1" | "tuya_switch_setup_v1" | "tuya_scene_v1" | "tuya_relay_countdown_v1" | "legacy_measurements_v1" | "hidden_tuya_datapoints_v1" | "tuya_report_only_state_v1" | "tuya_numeric_presets_v1" | "tuya_strict_binary_lookup_v1")),
+        ensure!(self.required_capabilities.iter().all(|capability| matches!(capability.as_str(), "declarative_encode_v1" | "attribute_endpoints_v1" | "electricity_meter_v1" | "ias_zone_v1" | "legacy_ias_zone_v1" | "scaled_meter_reporting_v1" | "relay_bank_v1" | "remote_on_off_v1" | "standard_color_v1" | "zigbee_ota_v1" | "ikea_light_v1" | "ikea_via_color_v1" | "philips_light_v1" | "physical_color_temp_range_v1" | "float_measurements_v1" | "legacy_tuya_sensors_v1" | "legacy_tuya_relay_v1" | "tuya_inching_reports_v1" | "tuya_scene_inching_v1" | "tuya_switch_setup_v1" | "tuya_startup_read_v1" | "tuya_scene_v1" | "tuya_relay_countdown_v1" | "legacy_measurements_v1" | "hidden_tuya_datapoints_v1" | "tuya_report_only_state_v1" | "tuya_numeric_presets_v1" | "tuya_strict_binary_lookup_v1")),
             "catalog requires an unsupported capability");
         Ok(())
     }
@@ -174,8 +174,9 @@ struct LoadedProfile {
     revision: [u8; 32],
     query_on_announce: bool,
     tuya_switch_channels: u8,
+    tuya_startup_read: bool,
     countdown_state_set: bool,
-    tuya_inching_reports: bool,
+    inching_channels: u8,
     legacy_tuya: Option<LegacyTuya>,
     tuya_state_report_only: bool,
     skip_default_response: bool,
@@ -204,6 +205,8 @@ struct Profile {
     query_on_announce: bool,
     #[serde(default)]
     tuya_switch_channels: u8,
+    #[serde(default)]
+    tuya_startup_read: bool,
     #[serde(default)]
     countdown_state_set: bool,
     #[serde(default)]
@@ -451,10 +454,15 @@ impl Profile {
             let mut native_attrs = BTreeSet::new();
             ensure!(profile.extends.iter().filter(|module| matches!(module, super::native_extend::NativeExtend::IasZone { .. })).count() <= 1,
                 "only one native IAS zone module is supported per profile");
-            ensure!(!profile.tuya_inching_reports || ((1..=6).contains(&profile.tuya_switch_channels)
+            ensure!(!profile.tuya_inching_reports || ((1..=6).contains(&profile.inching_channels())
                 && !profile.features.iter().any(|f| f.key == "inching_control_set" ||
                     f.zcl.as_ref().is_some_and(|z| z.cluster == 0xe000 && z.attribute == 0xd003))),
                 "invalid Tuya inching report mapping");
+            ensure!(!profile.tuya_startup_read || (profile.tuya_switch_channels == 1 &&
+                matches!(profile.extends.as_slice(), [super::native_extend::NativeExtend::OnOff { report: None, .. }]) &&
+                profile.features.iter().any(|f| f.zcl.as_ref().is_some_and(|z| z.endpoint == Some(1) &&
+                    z.cluster == 6 && z.attribute == 0x8002 && z.data_type == 0x30 &&
+                    z.manufacturer.is_none() && !z.report_only && z.report.is_none()))), "invalid Tuya startup read");
             ensure!(!profile.countdown_state_set || (profile.tuya_switch_channels == 1 &&
                 matches!(profile.extends.as_slice(), [super::native_extend::NativeExtend::OnOff { tuya_countdown: true, .. }])),
                 "invalid Tuya countdown access");
@@ -504,7 +512,26 @@ impl Profile {
         Ok(())
     }
 
+    // Scene switches use their own binding plan. Only reuse the report
+    // decoder, without enabling the ordinary switch setup or a writer.
+    fn inching_channels(&self) -> u8 {
+        use super::native_extend::NativeExtend;
+        if !self.tuya_inching_reports { return 0; }
+        if self.tuya_switch_channels != 0 { return self.tuya_switch_channels; }
+        if self.manufacturer.is_none() { return 0; }
+        match self.extends.as_slice() {
+            [NativeExtend::OnOff { tuya_countdown: true, .. }, NativeExtend::RemoteOnOff(remote)]
+                if remote.tuya_scene() => 1,
+            [NativeExtend::RelayBank { endpoints, tuya_countdown: true, .. }, NativeExtend::RemoteOnOff(remote)]
+                if remote.tuya_scene() && (2..=6).contains(&endpoints.len()) &&
+                    (1..=endpoints.len() as u8).all(|id| endpoints.get(&format!("l{id}")) == Some(&id)) =>
+                endpoints.len() as u8,
+            _ => 0,
+        }
+    }
+
     fn compile(self) -> LoadedProfile {
+        let inching_channels = self.inching_channels();
         let mut mqtt_on_off: Vec<_> = self.features.iter().filter(|field| field.mqtt_on_off)
             .map(|field| Shared::owned(field.key.clone())).collect();
         let mut features: Vec<_> = self.features.into_iter().map(Field::compile).collect();
@@ -543,8 +570,9 @@ impl Profile {
             definition: Shared::Owned(Arc::new(definition)),
             query_on_announce: self.query_on_announce,
             tuya_switch_channels: self.tuya_switch_channels,
+            tuya_startup_read: self.tuya_startup_read,
             countdown_state_set: self.countdown_state_set,
-            tuya_inching_reports: self.tuya_inching_reports,
+            inching_channels,
             legacy_tuya: if self.legacy_tuya_relay { Some(LegacyTuya::Relay) }
                 else if self.legacy_tuya_sensor { Some(LegacyTuya::Sensor) } else { None },
             tuya_state_report_only: self.tuya_state_report_only,
@@ -1279,11 +1307,15 @@ pub(super) fn definition(device: &Device) -> Option<Shared<Definition>> {
 }
 
 pub(crate) fn inching_channels(device: &Device) -> u8 {
-    profile(device).filter(|p| p.tuya_inching_reports).map_or(0, |p| p.tuya_switch_channels)
+    profile(device).map_or(0, |p| p.inching_channels)
 }
 
 pub(crate) fn countdown_state_set(device: &Device) -> bool {
     profile(device).is_some_and(|p| p.countdown_state_set)
+}
+
+pub(crate) fn tuya_startup_read(device: &Device) -> bool {
+    profile(device).is_some_and(|p| p.tuya_startup_read)
 }
 
 pub(crate) fn tuya_switch_channels(device: &Device) -> u8 {
@@ -1571,6 +1603,32 @@ mod tests {
         serde_json::from_slice(&bytes).unwrap()
     }
     use serde_json::json;
+
+    #[test]
+    fn scene_inching_follows_relay_count_without_enabling_switch_setup() {
+        let mut data = json!({
+            "model":"TS0726","manufacturer":"_test","vendor":"Tuya","card":"outlet",
+            "description":"Scene switch","features":[],"tuya_inching_reports":true,
+            "extends":[
+                {"type":"relay_bank","endpoints":{"l1":1,"l2":2},"tuya_countdown":true},
+                {"type":"remote_on_off","commands":["tuya_scene"],"bind":true,"endpoints":{"1":1,"2":2,"3":3}}
+            ]
+        });
+        let decode = |value: &serde_json::Value| serde_json::from_value::<Profile>(value.clone()).unwrap();
+        let profile = decode(&data);
+        profile.validate().unwrap();
+        let loaded = profile.compile();
+        assert_eq!(loaded.inching_channels, 2);
+        assert_eq!(loaded.tuya_switch_channels, 0);
+        data["extends"][0]["endpoints"] = json!({"l1":1,"l2":3});
+        assert!(decode(&data).validate().is_err());
+        data["extends"][0] = json!({"type":"on_off","tuya_countdown":true});
+        assert_eq!(decode(&data).inching_channels(), 1);
+        data["extends"][0]["tuya_countdown"] = json!(false);
+        assert!(decode(&data).validate().is_err());
+        data["tuya_inching_reports"] = json!(false);
+        assert_eq!(decode(&data).inching_channels(), 0);
+    }
 
     #[test]
     fn numeric_presets_are_wire_values_and_preserve_validation() {

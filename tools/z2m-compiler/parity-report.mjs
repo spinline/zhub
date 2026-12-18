@@ -312,6 +312,28 @@ export function tuyaStateProof(feature,cases,converters,numericContracts,legacyS
   if (!values.length || wire.some(test=>test.data[5]!==first.data[5] || test.data[6]!==type ||
       test.data[2]!==tuyaReportTypes.get(test.message_type))) return;
   const key=feature.mqtt_property;
+  // Smart Air Housekeeper DP2: the upstream legacy handler discards >1000
+  // but its signed JS accumulator passes negative concentrations through.
+  // Check the actual four wire bytes, producer and complete output on both paths.
+  const pm25=legacySensor && key==="pm25" && type===2 && first.data[5]===2 &&
+    feature.type==="numeric" && feature.value_min===0 && feature.value_max===999 &&
+    feature.value_step===1 && feature.unit==="µg/m³" && feature.access===1;
+  const validPmFrame=t=>Number.isInteger(t.input) && t.input>=-2147483648 && t.input<=2147483647 &&
+    t.endpoint===1 && t.cluster===0xef00 && t.feature===key && t.data?.length===13 &&
+    t.data[0]===0x19 && t.data[2]===tuyaReportTypes.get(t.message_type) &&
+    isDeepStrictEqual(t.data.slice(3),[0,1,2,2,0,4,t.input>>>24,t.input>>>16&255,t.input>>>8&255,t.input&255]);
+  const pmRejected=t=>pm25 && t.diagnosis?.category==="reference_publishes_negative_pm25" && t.input<0 && ["sample","tuya_dp_wire"].includes(t.domain) &&
+    ["commandDataResponse","commandDataReport"].includes(t.message_type) && validPmFrame(t) &&
+    t.status==="different" && isDeepStrictEqual(t.converter_indices,[0]) &&
+    isDeepStrictEqual(t.property_producers,{pm25:[0]}) && isDeepStrictEqual(t.expected,{pm25:t.input}) &&
+    isDeepStrictEqual(t.actual,{});
+  if (pm25) {
+    if (converters?.from.length!==1 || converters.from[0].cluster!=="manuSpecificTuya" ||
+        !isDeepStrictEqual(converters.from[0].types.toSorted(),["commandDataReport","commandDataResponse"]) ||
+        wire.some(t=>!validPmFrame(t))) return;
+    const existing=new Set(values);
+    for (let raw=0;raw<=1000;raw++) if (!existing.has(raw)) values.push(raw);
+  }
   const strictBinary=type===4 && feature.type==="binary" && first.tuya_strict_binary;
   if (strictBinary && (strictBinary.length!==2 || new Set(strictBinary).size!==2 ||
       !strictBinary.every(value=>Number.isInteger(value) && value>=0 && value<=255) ||
@@ -326,7 +348,7 @@ export function tuyaStateProof(feature,cases,converters,numericContracts,legacyS
     test.status==="different" && test.diagnosis?.category==="reference_publishes_invalid_tuya_signed8" &&
     Object.keys(test.actual ?? {}).length===0 &&
     test.expected?.[key]===(test.input>=128 ? test.input-256 : test.input);
-  const isRejected=test=>invalidSigned8(test) || (feature.type==="enum" || isReservedBinary(test)) && test.status==="unverified" &&
+  const isRejected=test=>pmRejected(test) || invalidSigned8(test) || (feature.type==="enum" || isReservedBinary(test)) && test.status==="unverified" &&
     test.diagnosis?.category==="reference_rejects_raw_enum" && test.actual &&
     Object.keys(test.actual).length===0;
   const proof=new Map(wire.map(test=>[JSON.stringify([test.message_type,test.input]),test]));
@@ -336,7 +358,7 @@ export function tuyaStateProof(feature,cases,converters,numericContracts,legacyS
     if (legacySensor && !["commandDataResponse","commandDataReport"].includes(messageType)) {
       for (const value of values) {
         const test=ignored.get(JSON.stringify([messageType,value]));
-        if (test?.status!=="matched" || test.data[5]!==first.data[5] || test.data[6]!==type ||
+        if (test?.status!=="matched" || pm25 && (!validPmFrame(test) || !isDeepStrictEqual(test.expected,{}) || !isDeepStrictEqual(test.actual,{}) || !isDeepStrictEqual(test.converter_indices,[])) || test.data[5]!==first.data[5] || test.data[6]!==type ||
             test.data[2]!==tuyaReportTypes.get(messageType) || Object.keys(test.actual ?? {}).length) return;
       }
       continue;
@@ -347,6 +369,12 @@ export function tuyaStateProof(feature,cases,converters,numericContracts,legacyS
       if (!test) return;
       if (isRejected(test)) continue;
       const producer=test.property_producers?.[key];
+      if (pm25) {
+        const expected=value>1000 ? {} : {pm25:value};
+        if (value<0 || test.status!=="matched" || !isDeepStrictEqual(test.converter_indices,[0]) ||
+            !isDeepStrictEqual(test.expected,expected) || !isDeepStrictEqual(test.actual,expected)) return;
+        if (value>1000) continue;
+      }
       // The legacy illuminance converter returns undefined for codes 4..255.
       // Require the actual converter, exact enum byte and both empty results.
       if (legacySensor && key==="brightness_state" && type===4 && first.data[5]===1) {
@@ -378,7 +406,7 @@ export function tuyaStateProof(feature,cases,converters,numericContracts,legacyS
     if (feature.type==="binary" && ![feature.value_on,feature.value_off].every(value=>outputs.has(value))) return;
     if (feature.type==="numeric" && [...outputs].some(value=>!Number.isFinite(value))) return;
   }
-  return wire.filter(isRejected);
+  return pm25 ? cases.filter(pmRejected) : wire.filter(isRejected);
 }
 
 function tuyaSteppedSetProof(feature,cases, expansion) {

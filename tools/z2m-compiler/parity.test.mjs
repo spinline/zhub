@@ -865,3 +865,32 @@ test("a masked indicator handler requires verified GET and both SET routes on th
   row.exposes.matching.push({feature:{path:["indicator_mode"]}});
   assert.equal(shadowedBacklight(row,coverage,cases),undefined);
 });
+
+test("legacy PM2.5 needs both full ranges and a proven rejection of each negative DP2 frame",()=>{
+  const feature={mqtt_property:"pm25",type:"numeric",access:1,unit:"µg/m³",value_min:0,value_max:999,value_step:1};
+  const converters={from:[{cluster:"manuSpecificTuya",types:["commandDataResponse","commandDataReport"]}]};
+  const cases=[];
+  for (const [message_type,cmd] of tuyaReportTypes) {
+    const active=converters.from[0].types.includes(message_type);
+    for (const input of [-2147483648,-65536,-257,-1,...Array.from({length:1002},(_,i)=>i),8191,8192,8193,65534,65535,2147483647]) {
+      const bytes=Buffer.alloc(4);
+      bytes.writeInt32BE(input);
+      const invalid=active && input<0;
+      const expected=active && input<=1000 ? {pm25:input} : {};
+      cases.push({message_type,input,cluster:0xef00,feature:"pm25",endpoint:1,
+        data:[25,1,cmd,0,1,2,2,0,4,...bytes],domain:active?"tuya_dp_wire":"legacy_tuya_ignored_report",
+        status:invalid?"different":"matched",expected,actual:invalid?{}:{...expected},
+        diagnosis:invalid?{category:"reference_publishes_negative_pm25"}:undefined,
+        property_producers:active && input<=1000?{pm25:[0]}:{},converter_indices:active?[0]:[]});
+    }
+  }
+  const proof=rows=>tuyaStateProof(feature,rows,converters,null,true);
+  assert.equal(proof(cases).length,8);
+  assert.equal(proof(cases.filter(t=>t.input!==502)),undefined);
+  for (const patch of [{actual:{pm25:0}},{diagnosis:null},{endpoint:2},{data:cases[2].data},{expected:{pm25:-1}}])
+    assert.equal(proof(cases.with(0,{...cases[0],...patch})),undefined);
+  for (const input of [0,999,1000,1001]) {
+    const i=cases.findIndex(t=>t.input===input);
+    assert.equal(proof(cases.with(i,{...cases[i],actual:{pm25:42}})),undefined);
+  }
+});

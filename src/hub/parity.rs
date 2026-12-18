@@ -218,7 +218,7 @@ fn catalog_inventory() -> Result<()> {
                 device.metering_factors.insert(devices::meter::factor_key(ep, cluster, attr), 10);
             }
         }
-        let (reads, reports) = interview_attributes(&device, &features, &factors);
+        let (mut reads, reports) = interview_attributes(&device, &features, &factors);
         let mut configuration = Vec::new();
         let mut reporting_wire = Vec::new();
         if let Some(endpoint) = device.endpoint_with(cluster::BASIC) {
@@ -256,6 +256,12 @@ fn catalog_inventory() -> Result<()> {
         for (endpoint, cluster) in extra_binding_targets(&device, &features) {
             if bound.insert((endpoint, cluster), ()).is_none() {
                 configuration.push(json!({"kind":"bind","endpoint":endpoint,"cluster":cluster,"target_endpoint":HUB_ENDPOINT}));
+            }
+        }
+        if let Some(ids) = take_tuya_startup_read(&device, &mut reads) {
+            for attribute in ids {
+                configuration.push(json!({"kind":"read","endpoint":1,"cluster":cluster::ON_OFF,
+                    "manufacturer":null,"attribute":attribute}));
             }
         }
         if let Some((endpoint, attributes)) = scene_post_bind_read(&device, &features) {

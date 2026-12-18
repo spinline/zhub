@@ -72,8 +72,11 @@ async function switchFingerprintProof(reference,native,primary,alternate,local) 
   try {
     for (const {mapped,adapter,endpointMap,schema} of [primary,alternate]) {
       const raw=await reference.findDefinition(adapter);
-      const list=raw?.extend?.flatMap(e=>e.exposes??[]);
-      if (raw?.exposes || !list?.some(e=>typeof e==="function") || !raw.fingerprint?.length) return;
+      const actions=raw?.exposes ?? [];
+      if (!Array.isArray(actions) || raw?.exposes && (!native.features.some(f=>f.source.tuya_scene) ||
+          actions.length!==1 || actions[0].property!=="action" || actions[0].access!==1)) return;
+      const list=[...actions,...(raw?.extend??[]).flatMap(e=>e.exposes??[])];
+      if (!list?.some(e=>typeof e==="function") || !raw.fingerprint?.length) return;
       const names=new Set(raw.fingerprint.filter(fp=>fp.modelID===native.model).map(fp=>fp.manufacturerName));
       if (!names.has(native.manufacturer) || names.has(undefined)) return;
       const comparison=compareExposes(schema,local);
@@ -103,10 +106,19 @@ async function switchFingerprintProof(reference,native,primary,alternate,local) 
         if (!reads.has("manufacturerName")) return;
         if (inching) {
           if (adapter.modelID!==native.model || reads.size!==3 || !reads.has("modelID") || !reads.has("isDummyDevice")) return;
-          // This importer accepts only predicates of manufacturerName. Verify
-          // the raw callbacks also agree for a dummy device without modelID.
-          const dummy=list.flatMap(item=>typeof item==="function"?item({manufacturerName,isDummyDevice:true},{}):[item]);
-          if (!isDeepStrictEqual(normalizeExposes(dummy,endpointMap).features,normalizeExposes(exposed,endpointMap).features)) return;
+          // A dummy has no modelID. Check its own resolved schema, then
+          // isolate the model-dependent inching branch of other fingerprints.
+          const dummyDevice={manufacturerName,isDummyDevice:true};
+          const dummy=list.flatMap(item=>typeof item==="function"?item(dummyDevice,{}):[item]);
+          const dummyFields=normalizeExposes(dummy,endpointMap).features;
+          if (!isDeepStrictEqual(dummyFields,normalizeExposes(mapped.exposes(dummyDevice,{}),endpointMap).features)) return;
+          const realFields=normalizeExposes(exposed,endpointMap).features;
+          if (!isDeepStrictEqual(dummyFields,realFields)) {
+            if (manufacturerName===native.manufacturer || !names.has(manufacturerName)) return;
+            const added=exposed.filter(item=>item.property==="inching_control_set");
+            if (added.length!==1 || dummy.some(item=>item.property==="inching_control_set") ||
+                !isDeepStrictEqual(dummyFields,normalizeExposes(exposed.filter(item=>item!==added[0]),endpointMap).features)) return;
+          }
         } else if (reads.size!==1) return;
         const expected=normalizeExposes(exposed,endpointMap).features;
         const actual=normalizeExposes(mapped.exposes({...adapter,manufacturerName},{}),endpointMap).features;
@@ -418,7 +430,7 @@ try {
     const localSchema = normalizeExposes(native.exposes,localMap,"zhub");
     row.exposes = compareExposes(schema,localSchema);
     if (row.vendor==="Tuya" && row.dynamic_exposes && !row.context_conflict) {
-      const proof= native.tuya_switch_channels ? await switchFingerprintProof(reference,native,primary,alternate,localSchema) :
+      const proof= native.tuya_switch_channels || native.inching_channels ? await switchFingerprintProof(reference,native,primary,alternate,localSchema) :
         await verifyFingerprintExposes(reference,native,primary,alternate,localSchema);
       if (proof) row.dynamic_exposes_validation=proof;
     }
@@ -595,7 +607,7 @@ try {
     if (diagnosis === "reference_color_sync_error" && test.temperature_domain === "reported_mired")
       return "unverified";
     if (["reference_color_sync_error","reference_publishes_invalid_zcl_sentinel","reference_publishes_out_of_range_battery","reference_rejects_raw_enum","reference_transmits_reserved_color_transition",
-        "reference_transmits_invalid_rgb","reference_publishes_invalid_tuya_signed8"].includes(diagnosis))
+        "reference_transmits_invalid_rgb","reference_publishes_invalid_tuya_signed8","reference_publishes_negative_pm25"].includes(diagnosis))
       return "invalid_input";
     if (diagnosis === "reference_color_sync_error_after_transmit" || diagnosis === "reference_advertises_get_without_converter")
       return "upstream_bug";

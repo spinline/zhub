@@ -48,10 +48,11 @@ export async function tuyaRegistryContract(reference, device, mapped, native, tu
     // also use the private enum attributes and the Tuya action command.
     if (scene) {
       const byId=new Map(clusters.map(({definition:c})=>[c.ID,c]));
-      if (native.tuya_switch_channels && mapped.fromZigbee.some(f=>f.cluster==="manuSpecificTuya4")) {
+      if (mapped.fromZigbee.some(f=>f.cluster==="manuSpecificTuya4")) {
         const privateCluster=byId.get(0xe000);
         if (native.inching_channels) {
-          if (native.inching_channels!==native.tuya_switch_channels ||
+          const relays=native.features.filter(f=>f.source.cluster===6 && f.source.attribute===0);
+          if (native.inching_channels!==(native.tuya_switch_channels || relays.length) ||
               privateCluster?.name!=="manuSpecificTuya4" || privateCluster.attributes?.inching?.ID!==0xd003 ||
               privateCluster.attributes.inching.type!==0x42) return;
         } else if (privateCluster) return;
@@ -224,7 +225,9 @@ export async function captureConfigure(mapped, fixture, topology, Zcl, addCustom
   const device = createDevice(fixture, topology, hooks, customClusters);
   // Real herdsman merges custom definitions into standard clusters.
   device.addCustomCluster = addCustomCluster;
-  if (mapped.onEvent && ((mapped.vendor==="Philips" && ["RDM001","RDM004","9290030171"].includes(fixture.model)) ||
+  // Some tuyaBase setups read private attributes before any bind. Merge
+  // the real start registrations before resolving names or encoding reads.
+  if (mapped.onEvent && (fixture.tuya_switch_channels>0 || (mapped.vendor==="Philips" && ["RDM001","RDM004","9290030171"].includes(fixture.model)) ||
       (mapped.vendor==="SONOFF" && ["SNZB-02P","SNZB-02D","TRVZB"].includes(fixture.model)))) {
     await mapped.onEvent({type:"start",data:{device,state:{},options:{}}});
   }

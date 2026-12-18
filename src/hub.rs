@@ -599,6 +599,16 @@ fn scene_post_bind_read(device: &Device, features: &[Feature]) -> Option<(u8, &'
     device.endpoint_with(cluster::BASIC).map(|ep| (ep, &INTERVIEW_BASIC_ATTRIBUTES[..6]))
 }
 
+// Read the relay and startup memory before the second Basic request.
+// Remove them from the later interview batch to avoid duplicate radio traffic.
+fn take_tuya_startup_read(device: &Device, reads: &mut AttributeReads) -> Option<&'static [u16]> {
+    const IDS: &[u16] = &[0, 0x8002];
+    let batch = reads.get_mut(&(1, cluster::ON_OFF, None))?;
+    if !batch.contains(&0x8002) || !devices::catalog::tuya_startup_read(device) { return None; }
+    batch.retain(|attr| !IDS.contains(attr));
+    Some(IDS)
+}
+
 fn extra_binding_targets<'a>(device: &'a Device, features: &'a [Feature]) -> impl Iterator<Item = (u8, u16)> + 'a {
     let remote = features.iter().filter_map(|feature| match &feature.source {
         Source::RemoteOnOff(remote) => Some(remote),
@@ -610,7 +620,9 @@ fn extra_binding_targets<'a>(device: &'a Device, features: &'a [Feature]) -> imp
     let relay_binds = device.endpoints.iter().filter(move |ep| {
         relay && legacy_relay_binding(features.len(), ep.id, ep.in_clusters.contains(&cluster::ON_OFF))
     }).map(|ep| (ep.id, cluster::ON_OFF));
-    let switches = (1..=devices::catalog::tuya_switch_channels(device))
+    let count = devices::catalog::tuya_switch_channels(device);
+    let bind_count = if count == 1 && devices::catalog::tuya_startup_read(device) { 0 } else { count };
+    let switches = (1..=bind_count)
         .filter(|&id| device.endpoints.iter().any(|ep| ep.id == id && ep.in_clusters.contains(&cluster::ON_OFF)))
         .map(|id| (id, cluster::ON_OFF));
     remote.chain(switches).chain(relay_binds).chain((0..extra_binds.len()).filter_map(move |index| {
@@ -2806,7 +2818,7 @@ impl Hub {
                 apply_zcl_records(&mut device, Some(ep), cluster_id, manufacturer, &records);
             }
         }
-        let (reads, reports) = interview_attributes(&device, &features, &factor_reads);
+        let (mut reads, reports) = interview_attributes(&device, &features, &factor_reads);
 
         let mut bound = HashSet::new();
         for (&(ep, cluster_id, manufacturer), entries) in &reports {
@@ -2871,6 +2883,11 @@ impl Hub {
             if bound.insert((ep, cluster_id)) {
                 self.bind(ieee, nwk, device_ieee, ep, cluster_id).await;
             }
+        }
+        if let Some(ids) = take_tuya_startup_read(&device, &mut reads)
+            && let Err(error) = self.read_attributes(nwk, 1, cluster::ON_OFF, None, ids).await
+        {
+            warn!("{ieee} Tuya startup read failed: {error:#}");
         }
         if let Some((ep, attributes)) = scene_post_bind_read(&device, &features)
             && let Err(error) = self.read_attributes(nwk, ep, cluster::BASIC, None, attributes).await

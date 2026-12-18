@@ -328,3 +328,36 @@ test("Hue compatibility reads the physical range and rejects unimplemented chang
   assert.equal(convert(source.replace("454","500")).length,0);
   assert.equal(convert(source.replace("m.identify()","m.battery()")).length,0);
 });
+
+test("Tuya fingerprint spreads respect both identifiers and preserve the exact setup policy",()=>{
+  const source=`const devices=[{
+    fingerprint:[...tuya.fingerprint("TS0001",["_A","_B"]),...tuya.fingerprint("TS000F",["_A"])],
+    vendor:"Tuya",model:"Relay",description:"Relay",
+    extend:[tuya.modernExtend.tuyaBase(),tuya.modernExtend.tuyaOnOff({
+      switchType:true,onOffCountdown:true,inchingSwitch:(m,id)=>m==="_A" && id==="TS0001"
+    }),tuya.clusters.addTuyaCommonPrivateCluster()],
+    configure:async(device,coordinatorEndpoint)=>{
+      await tuya.configureMagicPacket(device,coordinatorEndpoint);
+      const endpoint=device.getEndpoint(1);
+      await reporting.bind(endpoint,coordinatorEndpoint,["genOnOff"]);
+      await reporting.onOff(endpoint);
+    }}];`;
+  const parse=text=>compile(definitions(text),[]).profiles;
+  const profiles=parse(source);
+  assert.deepEqual(profiles.map(p=>[p.model,p.manufacturer]),[["TS0001","_B"],["TS000F","_A"]]);
+  for (const p of profiles) {
+    assert.equal(p.tuya_inching_reports,true);
+    assert.deepEqual(p.extends[0].report,{min:0,max:3600,change:0});
+  }
+  for(const bad of [source.replace('["_A","_B"]','unknown'),source.replace('...tuya.fingerprint','...other.fingerprint'),
+    source.replace('id===','unknown==='),source.replace('reporting.onOff','other.onOff')]) assert.deepEqual(parse(bad),[]);
+  const startup=source.replace(/switchType:true,.*TS0001"/,'indicatorMode:true')
+    .replace(/await reporting.bind[^;]+;\s+await reporting.onOff\(endpoint\);/,
+      'await endpoint.read<"genOnOff",tuya.TuyaGenOnOff>("genOnOff",["onOff","moesStartUpOnOff"]);');
+  assert.equal(parse(startup).length,3);
+  for(const p of parse(startup)) {
+    assert.equal(p.tuya_startup_read,true);
+    assert.equal(p.extends[0].report,undefined);
+  }
+  assert.deepEqual(parse(startup.replace('"moesStartUpOnOff"','"other"')),[]);
+});

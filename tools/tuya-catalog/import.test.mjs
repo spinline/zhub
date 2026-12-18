@@ -449,6 +449,7 @@ test("scene countdown follows channel routing and excludes inching fingerprints"
     }};`;
   const parse = (text,id="_TZ3002_normal") => importProfiles(text,empty,[id]).profiles[0];
   const profile=parse(source);
+  assert.equal(profile.tuya_inching_reports,true);
   assert.equal(profile.extends[0].tuya_countdown,true);
   assert.deepEqual(profile.extends[0].endpoints,{l1:1,l2:2});
   assert.equal(profile.features.find(f=>f.key==="indicator_mode").zcl.attribute,0x8001);

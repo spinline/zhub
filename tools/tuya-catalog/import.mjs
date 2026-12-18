@@ -677,11 +677,13 @@ function sameConfigure(node,body) {
 }
 
 // Only evaluate the small, pure manufacturer predicates used by tuyaOnOff.
-function manufacturerFlag(node,manufacturer) {
+function manufacturerFlag(node,manufacturer,model) {
   if (node.kind===ts.SyntaxKind.TrueKeyword) return true;
-  requireThat(ts.isArrowFunction(node) && !node.modifiers?.length && node.parameters.length===1 &&
-    ts.isIdentifier(node.parameters[0].name) && node.parameters[0].getText()===node.parameters[0].name.text,"unknown switch flag");
+  requireThat(ts.isArrowFunction(node) && !node.modifiers?.length && (node.parameters.length===1 || model && node.parameters.length===2) &&
+    node.parameters.every(p=>ts.isIdentifier(p.name) && p.getText()===p.name.text),"unknown switch flag");
   const param=node.parameters[0].name.text;
+  const modelParam=node.parameters[1]?.name.text;
+  requireThat(modelParam!==param,"duplicate switch predicate parameter");
   function test(expr) {
     if (ts.isPrefixUnaryExpression(expr) && expr.operator===ts.SyntaxKind.ExclamationToken)
       return !test(expr.operand);
@@ -691,6 +693,8 @@ function manufacturerFlag(node,manufacturer) {
         const left=test(expr.left),right=test(expr.right);
         return op==="||" ? left||right : left&&right;
       }
+      if (expr.left.getText()===modelParam && ts.isStringLiteral(expr.right) && ["===","!=="].includes(op))
+        return (op==="===")===(model===expr.right.text);
       if (expr.left.getText()===param && ts.isStringLiteral(expr.right) && ["===","!=="].includes(op))
         return (op==="===")===(manufacturer===expr.right.text);
     }
@@ -706,7 +710,7 @@ function manufacturerFlag(node,manufacturer) {
 }
 
 function zclSwitch(definition,manufacturer,model) {
-  const fields=new Set(["fingerprint","vendor","model","description","extend","endpoint","meta","configure","whiteLabel","version"]);
+  const fields=new Set(["fingerprint","zigbeeModel","vendor","model","description","extend","endpoint","meta","configure","whiteLabel","version"]);
   requireThat(manufacturer && definition.properties.every(p=>ts.isPropertyAssignment(p) && fields.delete(p.name.getText())),
     "unexpected ZCL switch behavior");
   const extensions=items(property(definition,"extend"),"switch extensions");
@@ -723,7 +727,7 @@ function zclSwitch(definition,manufacturer,model) {
     const key=entry.name?.getText();
     requireThat(ts.isPropertyAssignment(entry) && flags.delete(key),"unverified switch option "+key);
     opts[key]=key==="endpoints" ? items(entry.initializer,"channels").map(n=>literal(n,"channel")) :
-      manufacturerFlag(entry.initializer,manufacturer);
+      manufacturerFlag(entry.initializer,manufacturer,key==="inchingSwitch"?model:undefined);
   }
   requireThat(!opts.inchingSwitch && (!("inchingSwitch" in opts) || (opts.endpoints?.length??1)<=6) && !(opts.powerOutageMemory && opts.powerOnBehavior2),"additional switch functions");
   const channels=opts.endpoints??[""], single=!opts.endpoints;
@@ -739,10 +743,14 @@ function zclSwitch(definition,manufacturer,model) {
     requireThat(!opts.onOffCountdown || property(relay.arguments[0],"onOffCountdown").kind===ts.SyntaxKind.TrueKeyword,
       "ambiguous countdown endpoint");
   }
-  const reporting=!single && sameConfigure(property(definition,"configure"),
+  const reporting=single ? sameConfigure(property(definition,"configure"),
+    'const endpoint = device.getEndpoint(1); await reporting.bind(endpoint, coordinatorEndpoint, ["genOnOff"]); await reporting.onOff(endpoint);') : sameConfigure(property(definition,"configure"),
     'for (const endpoint of ['+channels.map((_,i)=>'device.getEndpoint('+(i+1)+')').join(',')+
     ']) { await reporting.bind(endpoint, coordinatorEndpoint, ["genOnOff"]); await reporting.onOff(endpoint); }');
-  requireThat(reporting || sameConfigure(property(definition,"configure"),channels.map((_,i)=>
+  const startupRead=single && opts.indicatorMode===true && Object.keys(opts).length===1 &&
+    sameConfigure(property(definition,"configure"),
+      'const endpoint = device.getEndpoint(1); await endpoint.read<"genOnOff", tuya.TuyaGenOnOff>("genOnOff", ["onOff", "moesStartUpOnOff"]);');
+  requireThat(startupRead || reporting || sameConfigure(property(definition,"configure"),channels.map((_,i)=>
     'await reporting.bind(device.getEndpoint('+(i+1)+'), coordinatorEndpoint, ["genOnOff"]);').join(" ")),"unexpected switch binding policy");
   const features=[];
   function config(key,label,cluster,attribute,values,endpoint=1) {
@@ -769,6 +777,7 @@ function zclSwitch(definition,manufacturer,model) {
   return {model,manufacturer,vendor:"Tuya",name:displayName(definition,manufacturer,model),
     description:literal(property(definition,"description"),"description"),card:"outlet",tuya_time_since_2000:false,
     tuya_switch_channels:channels.length,features,
+    ...(startupRead && {tuya_startup_read:true}),
     // The predicate gates SET. Inbound messages also require the private
     // cluster registration to resolve the attribute name in herdsman.
     ...(registered && "inchingSwitch" in opts && {tuya_inching_reports:true}),
@@ -835,6 +844,7 @@ function sceneSwitch(definition,manufacturer,model) {
   }
   return {model,manufacturer,vendor:"Tuya",name:displayName(definition,manufacturer,model),
     description:literal(property(definition,"description"),"description"),card:"outlet",tuya_time_since_2000:false,features,
+    ...(inching && {tuya_inching_reports:true}),
     extends:[single ? {type:"on_off",tuya_countdown:true} : {type:"relay_bank",...(countdown && {tuya_countdown:true}),endpoints:Object.fromEntries(channels.map((name,i)=>[name,i+1]))},
       {type:"remote_on_off",commands:["tuya_scene"],bind:true,endpoints:Object.fromEntries(ids.map(id=>[String(id),id]))}]};
 }

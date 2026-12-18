@@ -16,15 +16,27 @@ import { profileDigests } from "./regression.mjs";
 const key = ({model, manufacturer}) => JSON.stringify([model, manufacturer ?? null]);
 const scalar = value => typeof value === "string" && value.length > 0;
 
+const tuyaCall = node => node && ts.isCallExpression(node) && node.expression.getText()==="tuya.fingerprint" &&
+  !node.questionDotToken;
+const tuyaSpread = node => node && ts.isArrayLiteralExpression(node) && node.elements.some(e=>
+  ts.isSpreadElement(e) && tuyaCall(e.expression));
+
 function identities(node, value) {
   const fingerprints = property(node, "fingerprint");
   const models = property(node, "zigbeeModel");
   const results = [];
-  if (fingerprints && ts.isCallExpression(fingerprints) && fingerprints.expression.getText() === "tuya.fingerprint") {
+  function appendTuya(fingerprints) {
     const [model, manufacturers] = fingerprints.arguments.map(item => value(item));
-    if (!scalar(model) || !Array.isArray(manufacturers) || !manufacturers.every(scalar) || fingerprints.arguments.length !== 2)
+    if (!scalar(model) || !Array.isArray(manufacturers) || !manufacturers.length || !manufacturers.every(scalar) || fingerprints.arguments.length !== 2)
       throw new Error("nonliteral Tuya fingerprint");
     results.push(...manufacturers.map(manufacturer => ({ model, manufacturer })));
+  }
+  if (tuyaCall(fingerprints)) appendTuya(fingerprints);
+  else if (tuyaSpread(fingerprints)) {
+    for (const entry of fingerprints.elements) {
+      if (!ts.isSpreadElement(entry) || !tuyaCall(entry.expression)) throw new Error("mixed fingerprint array");
+      appendTuya(entry.expression);
+    }
   } else if (fingerprints) {
     const values = value(fingerprints);
     if (!Array.isArray(values)) throw new Error("nonliteral fingerprints");
@@ -158,7 +170,8 @@ export function compile(sources, manual, { audit = false } = {}) {
           const fingerprints = property(node, "fingerprint");
           if (fingerprints && ts.isArrayLiteralExpression(fingerprints)) {
             for (const entry of fingerprints.elements) {
-              const model = property(entry, "modelID");
+              const model = ts.isSpreadElement(entry) && tuyaCall(entry.expression)
+                ? entry.expression.arguments[0] : property(entry, "modelID");
               if (model && ts.isStringLiteral(model)) ambiguousModels.add(model.text);
             }
           }
@@ -198,7 +211,7 @@ export function compile(sources, manual, { audit = false } = {}) {
     }
     const [{row, node, modernAliases, constants}] = group;
     const f = property(node, "fingerprint");
-    const tuya = f && ts.isCallExpression(f) && f.expression.getText() === "tuya.fingerprint";
+    const tuya = tuyaCall(f) || tuyaSpread(f);
     try {
       const value = staticResolver(constants).value;
       const from = property(node, "fromZigbee");
@@ -215,6 +228,11 @@ export function compile(sources, manual, { audit = false } = {}) {
               ? legacySensorProfile(node, modernAliases, constants)
               : standardProfile(node, modernAliases, constants)),
           });
+      // A spread of Tuya fingerprints identifies a protocol, not a brand.
+      if (!adapted && tuyaSpread(f) && !legacy && row.vendor!=="Tuya") {
+        if (!scalar(row.vendor) || row.vendor==="(dynamic)") throw new Error("unresolved Tuya vendor");
+        profile.vendor=row.vendor;
+      }
       if (![profile.vendor ?? "Tuya", profile.name ?? (adapted && profile.model), profile.description].every(scalar)) throw new Error("invalid profile metadata");
       profiles.push(profile);
       row.status = "Fully converted";
@@ -340,7 +358,9 @@ function main([action, ...args]) {
   if (profiles.some(p=>p.extends?.some(e=>e.type==="remote_on_off" && e.commands.includes("tuya_scene")))) {
     metadata.compatibility.required_capabilities.push("tuya_scene_v1");
   }
+  if (profiles.some(p=>p.tuya_inching_reports && !p.tuya_switch_channels)) metadata.compatibility.required_capabilities.push("tuya_scene_inching_v1");
   if (profiles.some(p=>p.tuya_inching_reports)) metadata.compatibility.required_capabilities.push("tuya_inching_reports_v1");
+  if (profiles.some(p=>p.tuya_startup_read)) metadata.compatibility.required_capabilities.push("tuya_startup_read_v1");
   if (profiles.some(p=>p.tuya_switch_channels)) metadata.compatibility.required_capabilities.push("tuya_switch_setup_v1");
   if (profiles.some(p=>p.extends?.some(e=>e.tuya_countdown))) {
     metadata.compatibility.required_capabilities.push("tuya_relay_countdown_v1");
